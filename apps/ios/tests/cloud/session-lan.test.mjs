@@ -1312,3 +1312,192 @@ test('HTTP fallback does not advance confirmation sequence before consumeSyncOrY
     'confirmTurn must stay pending while consumeSyncOrYield is yielded mid-import',
   );
 });
+
+test('confirmTurn stays pending across multi-frame yield when frame 1 has the pending turn and frame 2 advances history', async (t) => {
+  let perfNow = 0;
+  let forceYieldOnImport = false;
+  const origPerfNow = performance.now.bind(performance);
+  t.mock.method(performance, 'now', () => {
+    if (!forceYieldOnImport) return origPerfNow();
+    perfNow += 20;
+    return perfNow;
+  });
+
+  const frameOf = (payload) => {
+    const out = new Uint8Array(4 + payload.length);
+    new DataView(out.buffer).setUint32(0, payload.length, false);
+    out.set(payload, 4);
+    return out;
+  };
+  const concatBytes = (...parts) => {
+    const total = parts.reduce((sum, part) => sum + part.length, 0);
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const part of parts) {
+      out.set(part, offset);
+      offset += part.length;
+    }
+    return out;
+  };
+
+  let nextPollResolve;
+  let capturedTurnFrame;
+  let confirmCatchupResolve;
+  const dispatchCalls = [];
+  const baseDoc = new LoroDoc();
+  const baseSnap = baseDoc.export({ mode: 'snapshot' });
+
+  globalThis.__sessionClient = class {
+    async bootstrap() {
+      return {
+        ok: true,
+        result: {
+          snapshotOffset: '1',
+          snapshot: { body: baseSnap },
+          updates: [],
+          nextOffset: '1',
+          cursor: 'c1',
+          upToDate: true,
+        },
+      };
+    }
+    async readOnce(request) {
+      if (!request.live) {
+        return new Promise((resolve) => {
+          confirmCatchupResolve = resolve;
+        });
+      }
+      return new Promise((resolve) => {
+        nextPollResolve = resolve;
+      });
+    }
+    async append({ part }) {
+      capturedTurnFrame = part.body;
+      return { ok: false, result: { code: 'timeout' } };
+    }
+  };
+
+  const runtime = await loadRuntime();
+  t.after(() => {
+    confirmCatchupResolve?.({ ok: false, result: { code: 'timeout' } });
+    runtime.stopSessions();
+    delete globalThis.__sessionClient;
+  });
+
+  const events = [];
+  await runtime.openSession(
+    's-yield-undispatched',
+    'w1',
+    async () => ({ token: 'synthetic', gatewayBaseUrl: 'https://x.invalid' }),
+    (event) => {
+      if (event.session) events.push(JSON.parse(event.session));
+    },
+    async (...args) => {
+      dispatchCalls.push(args);
+    },
+  );
+  await settled(() => events.at(-1)?.status === 'live' && nextPollResolve);
+
+  const preAttemptPoll = nextPollResolve;
+  nextPollResolve = undefined;
+  const turnId = '44444444-4444-4444-8444-444444444444';
+  const sent = await runtime.sendTurn({
+    sessionId: 's-yield-undispatched',
+    id: turnId,
+    machineId: 'm1',
+    userId: 'u1',
+    text: 'first frame pending turn',
+    cliType: 'builtin',
+    agentType: 'codex',
+  });
+  assert.equal(sent.state, 'unknown');
+  assert.ok(capturedTurnFrame);
+
+  preAttemptPoll({
+    ok: true,
+    result: { nextOffset: '2', cursor: 'c2', upToDate: true },
+  });
+  await settled(() => Boolean(nextPollResolve));
+
+  // Frame 1 is the uncertain user turn (still status: 'pending').
+  // Frame 2 appends a newer turn on top of frame 1.
+  const followUpDoc = LoroDoc.fromSnapshot(baseSnap);
+  followUpDoc.import(capturedTurnFrame.subarray(4));
+  const afterFrame1Version = followUpDoc.oplogVersion();
+  followUpDoc.getList('history').push({
+    id: 'newer-turn-after-frame-1',
+    role: 'assistant',
+    finished: false,
+    items: [],
+  });
+  followUpDoc.commit();
+  const newerTurnFrame = frameOf(
+    followUpDoc.export({ mode: 'update', from: afterFrame1Version }),
+  );
+  afterFrame1Version.free();
+  followUpDoc.free();
+  const combined = concatBytes(capturedTurnFrame, newerTurnFrame);
+
+  // Intercept the macrotask yield inside consumeSyncOrYield right between frame 1
+  // and frame 2: frame 1 is already in state.doc with status 'pending', while
+  // frame 2 (the newer turn) has not been imported yet.
+  const verdictsDuringYield = [];
+  const origSetTimeout = globalThis.setTimeout;
+  let intercepted = false;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...rest) => {
+    if (forceYieldOnImport && ms === 0 && !intercepted) {
+      intercepted = true;
+      return origSetTimeout(
+        () => {
+          verdictsDuringYield.push(
+            runtime.confirmTurn({
+              sessionId: 's-yield-undispatched',
+              id: turnId,
+            }),
+          );
+          fn();
+        },
+        0,
+        ...rest,
+      );
+    }
+    return origSetTimeout(fn, ms, ...rest);
+  });
+
+  forceYieldOnImport = true;
+  const postAttemptPoll = nextPollResolve;
+  nextPollResolve = undefined;
+  postAttemptPoll({
+    ok: true,
+    result: {
+      payload: { body: combined },
+      nextOffset: '3',
+      cursor: 'c3',
+      upToDate: true,
+    },
+  });
+
+  const finalVerdict = await settled(() => {
+    const value = runtime.confirmTurn({
+      sessionId: 's-yield-undispatched',
+      id: turnId,
+    });
+    return value.state === 'pending' ? undefined : value;
+  });
+  forceYieldOnImport = false;
+  assert.ok(
+    verdictsDuringYield.length >= 1,
+    'expected consumeSyncOrYield to yield between frame 1 and frame 2',
+  );
+  assert.deepEqual(
+    verdictsDuringYield[0],
+    { state: 'pending' },
+    'confirmTurn must stay pending between frame 1 and frame 2 rather than returning undispatched: true',
+  );
+  assert.deepEqual(finalVerdict, { state: 'uploaded', undispatched: false });
+  assert.equal(
+    dispatchCalls.length,
+    0,
+    'old pointer repair must not be triggered',
+  );
+});

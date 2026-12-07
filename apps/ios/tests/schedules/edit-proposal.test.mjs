@@ -544,4 +544,132 @@ test('schedule_proposal aligns boardId, second same-machine Role instance, empty
   await assert.rejects(call('decideProposal', { decision: 'accept' }), {
     message: 'schedule_target_unavailable',
   });
+
+  // Registry Agent with a `model` select capability: desktop `scheduleAgentOfRoleInstance`
+  // preserves top-level `modelId` and `modeId` directly from `roleTarget.runConfig`
+  // (only filtering sensitive keys) rather than moving `modelId` into `configOptionValues.model`.
+  machine.set(['agentConfig', 'registry-gemini'], {
+    id: 'registry-gemini',
+    name: 'Registry Gemini',
+    machineId: 'm1',
+    cliType: 'registry',
+    agentType: 'gemini',
+  });
+  machine.set(['acpCapability', 'registry-gemini'], {
+    cliType: 'registry',
+    agentType: 'gemini',
+    fetchedAt: 1000,
+    configOptions: [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: 'gemini-2.5-flash',
+        options: [
+          { value: 'gemini-2.5-flash', name: 'Flash' },
+          { value: 'gemini-2.5-pro', name: 'Pro' },
+        ],
+      },
+      {
+        id: 'thought_level',
+        name: 'Thought Level',
+        category: 'thought_level',
+        type: 'select',
+        currentValue: 'medium',
+        options: [
+          { value: 'medium', name: 'Medium' },
+          { value: 'high', name: 'High' },
+        ],
+      },
+    ],
+  });
+  wsFlock.set(['agentRole', 'role-registry'], {
+    v: 2,
+    id: 'role-registry',
+    ownerUserId: OWNER,
+    visibility: 'private',
+    name: 'Registry Reviewer',
+    revision: 1,
+    createdAt: 1000,
+    updatedAt: 2000,
+    targets: [
+      {
+        id: 'inst-reg',
+        machineId: 'm1',
+        agentConfigId: 'registry-gemini',
+        runConfig: {
+          modelId: 'gemini-2.5-pro',
+          modeId: 'auto',
+          configOptionValues: {
+            thought_level: 'high',
+            api_token: 'must-be-stripped',
+          },
+          memory: { providerId: 'nowledge-mem', memoryId: 'mem-1' },
+        },
+      },
+    ],
+  });
+  globalThis.__notices.set(`${NOTICE.entryId}/${NOTICE.itemId}`, {
+    name: 'schedule_proposal',
+    meta: {
+      proposalId: 'prop-registry-role',
+      title: 'Registry role check',
+      prompt: 'Check registry agent parity',
+      rule: { kind: 'daily', hour: 10, minute: 0 },
+      destination: { kind: 'own_session' },
+      target: {
+        agentRoleId: 'role-registry',
+        agentRoleInstanceId: 'inst-reg',
+        machineId: 'm1',
+      },
+    },
+  });
+  assert.deepEqual(await call('decideProposal', { decision: 'accept' }), {
+    outcome: 'created',
+    scheduleId: 'prop-registry-role',
+  });
+  const registryDoc = (await streams.read('prop-registry-role')).document;
+  assert.ok(registryDoc);
+  const expectedDesktopAgent = {
+    agentConfigId: 'registry-gemini',
+    modelId: 'gemini-2.5-pro',
+    modeId: 'auto',
+    configOptionValues: { thought_level: 'high' },
+    memory: { providerId: 'nowledge-mem', memoryId: 'mem-1' },
+  };
+  assert.deepEqual(registryDoc.definition.agent, expectedDesktopAgent);
+  const registryRow = (await streams.list()).rows.find(
+    (entry) => entry.scheduleId === 'prop-registry-role',
+  );
+  assert.ok(registryRow);
+  const expectedDesktopFingerprint =
+    await runtime.scheduleDefinitionFingerprint({
+      ...registryDoc,
+      definition: {
+        ...registryDoc.definition,
+        agent: expectedDesktopAgent,
+      },
+    });
+  const mismatchedCanonicalFingerprint =
+    await runtime.scheduleDefinitionFingerprint({
+      ...registryDoc,
+      definition: {
+        ...registryDoc.definition,
+        agent: {
+          agentConfigId: 'registry-gemini',
+          modeId: 'auto',
+          configOptionValues: {
+            model: 'gemini-2.5-pro',
+            thought_level: 'high',
+          },
+          memory: { providerId: 'nowledge-mem', memoryId: 'mem-1' },
+        },
+      },
+    });
+  assert.equal(registryRow.definitionFingerprint, expectedDesktopFingerprint);
+  assert.notEqual(
+    registryRow.definitionFingerprint,
+    mismatchedCanonicalFingerprint,
+  );
 });

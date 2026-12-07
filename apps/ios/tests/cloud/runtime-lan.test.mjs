@@ -20,6 +20,7 @@ async function harness(
     meta = new Flock('catalog'),
     history = new LoroDoc(),
     machine = new Flock('machine'),
+    onHead,
     onBootstrap,
     onRead,
     onAppend,
@@ -39,6 +40,11 @@ async function harness(
   globalThis.__lanRuntimeClient = class {
     constructor({ url }) {
       this.stream = decodeURIComponent(url).split('/ds/lody/')[1];
+    }
+    async head() {
+      if (closed) return new Promise(() => {});
+      if (onHead) return onHead(this.stream);
+      return failure('not_found');
     }
     async bootstrap() {
       if (closed) return new Promise(() => {});
@@ -679,4 +685,151 @@ test('HTTP fallback retries after initial bootstrap catalog_limit and recovers o
       f.events.some((e) => e.method === 'catalog'),
   );
   assert.equal(metaBootstrapCount, 2);
+});
+
+test('HTTP preparedBootstrap uses refresh-start sequence and cannot settle a later uncertain createSession as absent', async (t) => {
+  const meta = new Flock('prepared-bootstrap-meta');
+  const machine = new Flock('prepared-bootstrap-machine');
+  meta.set(['e', 'machine-m'], true);
+  meta.set(['m', 'machine-m'], { name: 'Fixture' });
+  meta.commit();
+  machine.set(['agentConfig', 'a'], {
+    id: 'a',
+    machineId: 'm',
+    name: 'Agent',
+    cliType: 'builtin',
+    agentType: 'codex',
+  });
+  machine.commit();
+  const staleSnapshot = meta.exportFile();
+
+  const livePolls = [];
+  const confirmReads = [];
+  let refreshBootstrapGate;
+  let metaBootstraps = 0;
+
+  const f = await harness(
+    {
+      meta,
+      machine,
+      onHead(stream) {
+        if (stream !== 'w:meta') return failure('not_found');
+        return ok({ snapshotOffset: '400000', nextOffset: '400000' });
+      },
+      onBootstrap(stream) {
+        if (stream !== 'w:meta') return undefined;
+        metaBootstraps += 1;
+        if (metaBootstraps === 1) {
+          return ok({
+            snapshotOffset: '7',
+            snapshot: { body: staleSnapshot },
+            updates: [],
+            nextOffset: '7',
+            cursor: 'cursor-7',
+            upToDate: true,
+          });
+        }
+        // Hold readCatalogRefresh's bootstrap so createSession finishes after refresh started.
+        return new Promise((resolve) => {
+          refreshBootstrapGate = resolve;
+        });
+      },
+      onRead(request) {
+        return new Promise((resolve) => {
+          if (request.live === 'long-poll') livePolls.push(resolve);
+          else confirmReads.push(resolve);
+        });
+      },
+      onAppend: () => failure('timeout'),
+    },
+    t,
+  );
+
+  await until(() =>
+    f.events.some(
+      (e) =>
+        e.method === 'agentProvidersChanged' && e.payload.machineId === 'm',
+    ),
+  );
+  await until(() => livePolls.length === 1);
+
+  // Trigger readCatalogRefresh on the meta watcher while live.
+  livePolls[0](ok({ nextOffset: '8', cursor: 'cursor-8', upToDate: false }));
+  await until(() => Boolean(refreshBootstrapGate));
+
+  // Uncertain createSession finishes AFTER readCatalogRefresh started.
+  const sessionId = crypto.randomUUID();
+  const created = await f.call('createSession', {
+    workspaceId: 'w',
+    sessionId,
+    machineId: 'm',
+    agentConfigId: 'a',
+    userId: 'local:hub',
+    title: 'After Refresh Start',
+    billingEntitlement: null,
+  });
+  assert.equal(created.payload.state, 'unknown');
+
+  // Resolve readCatalogRefresh with the pre-creation snapshot (sessionId absent).
+  // The watcher reuses preparedBootstrap on the next loop iteration.
+  const rebootstrapCount = f.events.filter(
+    (e) =>
+      e.method === 'diagnostic' && e.payload.stage === 'catalog_rebootstrap',
+  ).length;
+  refreshBootstrapGate(
+    ok({
+      snapshotOffset: '400000',
+      snapshot: { body: staleSnapshot },
+      updates: [],
+      nextOffset: '400000',
+      cursor: 'cursor-400000',
+      upToDate: true,
+    }),
+  );
+  await until(
+    () =>
+      f.events.filter(
+        (e) =>
+          e.method === 'diagnostic' &&
+          e.payload.stage === 'catalog_rebootstrap',
+      ).length > rebootstrapCount && livePolls.length === 2,
+  );
+
+  // Reused preparedBootstrap must NOT prove absence because its refreshSeq predates createSession.
+  const confirmPromise = f.call('confirmSessionCreation', {
+    workspaceId: 'w',
+    sessionId,
+  });
+  let settledEarly = false;
+  void confirmPromise.then(() => {
+    settledEarly = true;
+  });
+  await until(() => confirmReads.length === 1);
+  assert.equal(
+    settledEarly,
+    false,
+    'reused preparedBootstrap sampled before createSession ended must not return absent',
+  );
+
+  // The fresh post-attempt confirmation read delivers the session that landed on the hub.
+  const delta = new Flock('hub-delta');
+  delta.set(['e', `session-${sessionId}`], true);
+  delta.set(['m', `session-${sessionId}`], {
+    title: 'After Refresh Start',
+    machineId: 'm',
+    agentConfigId: 'a',
+    createdAt: new Date().toISOString(),
+  });
+  delta.commit();
+  confirmReads[0](
+    ok({
+      payload: {
+        body: new TextEncoder().encode(JSON.stringify(delta.exportJson())),
+      },
+      nextOffset: '400001',
+      cursor: 'cursor-400001',
+      upToDate: true,
+    }),
+  );
+  assert.deepEqual((await confirmPromise).payload, { state: 'seen' });
 });

@@ -921,3 +921,105 @@ test('askGitState retries automatically after mid-flight timeout when the machin
   await new Promise((resolve) => setTimeout(resolve, 100));
   assert.equal(rpcAttempt, 2);
 });
+
+test('askGitState automatically retries after cooldown expires while machine stays online and catalog is quiet', async (t) => {
+  const meta = new Flock('git-cooldown-meta');
+  meta.set(['e', 'machine-m1'], true);
+  meta.set(['m', 'machine-m1'], { name: 'Quiet Mac' });
+  meta.commit();
+
+  const m1Flock = new Flock('mf-m1-quiet');
+  m1Flock.set(['localProject', 'p-quiet'], {
+    id: 'p-quiet',
+    name: 'QuietRepo',
+    path: '/tmp/quiet',
+  });
+  m1Flock.commit();
+
+  const wsFlock = new Flock('ws-quiet');
+  wsFlock.commit();
+
+  let rpcAttempt = 0;
+  let clockOffset = 0;
+  const realNow = Date.now;
+  t.mock.method(Date, 'now', () => realNow() + clockOffset);
+
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  let captureRetryTimer = false;
+  const capturedRetryTimers = [];
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...rest) => {
+    const handle = origSetTimeout(fn, ms, ...rest);
+    if (captureRetryTimer && typeof ms === 'number' && ms >= 25_000) {
+      handle.unref?.();
+      capturedRetryTimers.push({ handle, fn, ms });
+    }
+    return handle;
+  });
+
+  const f = await lanRuntimeHarness(
+    {
+      meta,
+      machines: new Map([['m1', m1Flock]]),
+      streams: new Map([['lw_hub1:wf:workspace', wsFlock.exportFile()]]),
+      onMachineRpc({ machineId, method, params }) {
+        assert.equal(method, 'local-project/git-state');
+        assert.equal(machineId, 'm1');
+        assert.equal(params.localProjectId, 'p-quiet');
+        rpcAttempt += 1;
+        if (rpcAttempt === 1) {
+          return Promise.reject(new Error('timeout'));
+        }
+        return {
+          result: {
+            success: true,
+            state: {
+              git: true,
+              githubRepoFullName: 'acme/cooldown-recovered',
+            },
+          },
+        };
+      },
+    },
+    t,
+  );
+
+  await until(() => {
+    const latest = f.events.filter((e) => e.method === 'catalog').at(-1);
+    const catalog = latest ? JSON.parse(latest.payload.catalog) : undefined;
+    return catalog?.projects?.some((p) => p.id === 'm1:local:p-quiet');
+  });
+
+  // Machine stays continuously online; first git-state RPC fails and schedules cooldown retry.
+  captureRetryTimer = true;
+  f.emitPresence({ state: 'live', onlineMachineIds: ['m1'] });
+  await until(() => rpcAttempt === 1 && capturedRetryTimers.length === 1);
+  assert.ok(
+    capturedRetryTimers[0].ms >= 29_000 && capturedRetryTimers[0].ms <= 30_000,
+    `expected ~30s cooldown timer, got ${capturedRetryTimers[0].ms}ms`,
+  );
+
+  // Mid-cooldown: no retry fires while machine remains online and catalog stays quiet.
+  clockOffset += 15_000;
+  await new Promise((resolve) => origSetTimeout(resolve, 100));
+  assert.equal(rpcAttempt, 1);
+
+  // Cooldown expires with zero presence changes and zero catalog updates:
+  // the scheduled retry timer automatically triggers the second git-state RPC.
+  clockOffset += 16_000;
+  const retryTimer = capturedRetryTimers[0];
+  origClearTimeout(retryTimer.handle);
+  retryTimer.fn();
+
+  await until(() => rpcAttempt === 2);
+  await until(() => {
+    const latest = f.events.filter((e) => e.method === 'catalog').at(-1);
+    const catalog = latest ? JSON.parse(latest.payload.catalog) : undefined;
+    return catalog?.projects?.some(
+      (p) =>
+        p.id === 'm1:local:p-quiet' &&
+        p.repoFullName === 'acme/cooldown-recovered',
+    );
+  });
+  assert.equal(rpcAttempt, 2);
+});

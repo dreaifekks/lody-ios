@@ -235,6 +235,8 @@ setSessionWorkspaceRepo(async (workspaceId, signal) => {
 async function resetWorkspaceRepo() {
   workspaceRepoGen += 1;
   workspaceRepoCooldownUntil = 0;
+  clearGitStateRetryTimer();
+  gitStateRetryAfter.clear();
   lastCreationOptionsSignature = '';
   lastMetaProjectedFlock = undefined;
   lastMetaProjectedVersion = '';
@@ -692,15 +694,63 @@ const gitStateRetryAfter = new Map<
 >();
 const gitStateMachineEpoch = new Map<string, number>();
 let gitStateQueue = Promise.resolve();
+let gitStateRetryTimer: ReturnType<typeof setTimeout> | undefined;
+
+function clearGitStateRetryTimer() {
+  if (gitStateRetryTimer !== undefined) {
+    clearTimeout(gitStateRetryTimer);
+    gitStateRetryTimer = undefined;
+  }
+}
+
+function scheduleGitStateRetry() {
+  clearGitStateRetryTimer();
+  const workspace = state.workspace;
+  if (!foreground || !workspace || !gitStateRetryAfter.size) return;
+  const prefix = `${workspace}\0`;
+  let earliest = Infinity;
+  for (const [key, entry] of gitStateRetryAfter) {
+    if (key.startsWith(prefix) && entry.until < earliest) {
+      earliest = entry.until;
+    }
+  }
+  if (!Number.isFinite(earliest)) return;
+  const waitMs = Math.max(0, earliest - Date.now());
+  gitStateRetryTimer = setTimeout(() => {
+    gitStateRetryTimer = undefined;
+    const now = Date.now();
+    let shouldPublish = false;
+    for (const [key, entry] of [...gitStateRetryAfter]) {
+      if (entry.until > now) continue;
+      gitStateRetryAfter.delete(key);
+      if (
+        foreground &&
+        state.workspace === workspace &&
+        key.startsWith(prefix) &&
+        state.presence.state === 'live' &&
+        state.presence.onlineMachineIds.includes(entry.machineId)
+      ) {
+        shouldPublish = true;
+      }
+    }
+    scheduleGitStateRetry();
+    if (shouldPublish) publish();
+  }, waitMs);
+}
 
 function clearGitStateCooldown(machineId: string) {
   gitStateMachineEpoch.set(
     machineId,
     (gitStateMachineEpoch.get(machineId) ?? 0) + 1,
   );
+  let removed = false;
   for (const [key, entry] of gitStateRetryAfter) {
-    if (entry.machineId === machineId) gitStateRetryAfter.delete(key);
+    if (entry.machineId === machineId) {
+      gitStateRetryAfter.delete(key);
+      removed = true;
+    }
   }
+  if (removed) scheduleGitStateRetry();
 }
 
 // ponytail: one confirmed ask per project per runtime once its machine is online;
@@ -724,7 +774,7 @@ function askGitState(project: Project) {
     return;
   const cooldown = gitStateRetryAfter.get(askedKey);
   if (cooldown && Date.now() < cooldown.until) return;
-  gitStateRetryAfter.delete(askedKey);
+  if (gitStateRetryAfter.delete(askedKey)) scheduleGitStateRetry();
   gitStateInFlight.add(askedKey);
   gitStateQueue = gitStateQueue.then(() => {
     if (
@@ -751,6 +801,7 @@ function askGitState(project: Project) {
         until: Date.now() + GIT_STATE_FAILURE_COOLDOWN_MS,
         machineId: project.machineId,
       });
+      scheduleGitStateRetry();
     };
     return machineRpc(
       workspace,
@@ -774,7 +825,7 @@ function askGitState(project: Project) {
             return;
           }
           gitStateResolved.add(askedKey);
-          gitStateRetryAfter.delete(askedKey);
+          if (gitStateRetryAfter.delete(askedKey)) scheduleGitStateRetry();
           const repo = result.state?.git
             ? String(result.state.githubRepoFullName ?? '').trim()
             : '';
@@ -1267,7 +1318,12 @@ function watch(mode: string) {
       let providerSignature = '';
       let roleSignature = '';
       let mcpSignature = '';
-      let preparedBootstrap: Awaited<ReturnType<typeof readCatalogRefresh>>;
+      let preparedBootstrap:
+        | {
+            data: NonNullable<Awaited<ReturnType<typeof readCatalogRefresh>>>;
+            seq: number;
+          }
+        | undefined;
       const streamNameFor = () => {
         if (mode === 'meta') return `${state.workspace}:meta`;
         if (workspaceStream) return `${state.workspace}:wf:workspace`;
@@ -1786,11 +1842,14 @@ function watch(mode: string) {
             if (caughtUp) startCatchUp();
           });
           channel.emit('diagnostic', { stage: 'bootstrap', stream: mode });
-          const bootstrapSeq = mode === 'meta' ? ++metaNextReadSeq : 0;
-          const initial = preparedBootstrap
-            ? { ok: true as const, result: preparedBootstrap }
-            : await client.bootstrap({ signal });
+          const reusedBootstrap = preparedBootstrap;
           preparedBootstrap = undefined;
+          let bootstrapSeq = 0;
+          if (reusedBootstrap) bootstrapSeq = reusedBootstrap.seq;
+          else if (mode === 'meta') bootstrapSeq = ++metaNextReadSeq;
+          const initial = reusedBootstrap
+            ? { ok: true as const, result: reusedBootstrap.data }
+            : await client.bootstrap({ signal });
           channel.emit('diagnostic', {
             stage: initial.ok ? 'bootstrap_ok' : initial.result.code,
             stream: mode,
@@ -1964,6 +2023,7 @@ function watch(mode: string) {
               (!next.upToDate || (next.payload?.body.length ?? 0) >= 256 * 1024)
             ) {
               checkedWindow = true;
+              const refreshSeq = mode === 'meta' ? ++metaNextReadSeq : 0;
               const refreshed = await readCatalogRefresh(
                 client,
                 offset,
@@ -1972,7 +2032,7 @@ function watch(mode: string) {
                 signal,
               );
               if (refreshed) {
-                preparedBootstrap = refreshed;
+                preparedBootstrap = { data: refreshed, seq: refreshSeq };
                 throw new Error('catalog_rebootstrap');
               }
             }
@@ -2094,7 +2154,12 @@ const ctx: RuntimeContext = {
   syncClock: () => serverClock.sync(undefined, 60_000),
   setForeground(active) {
     foreground = active;
-    if (!active) scheduleStatusRefresh(null);
+    if (!active) {
+      scheduleStatusRefresh(null);
+      clearGitStateRetryTimer();
+    } else {
+      scheduleGitStateRetry();
+    }
   },
   watch,
   nextMetaReadSeq: () => ++metaNextReadSeq,

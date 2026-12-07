@@ -2167,22 +2167,26 @@ export function confirmTurn(args: { sessionId: string; id: string }) {
   }
   const history = (raw.history ?? []) as any[];
   const index = history.findIndex((entry) => entry?.id === args.id);
-  if (index >= 0) {
-    state.uncertainConfirmSeq.delete(args.id);
-    return {
-      state: 'uploaded' as const,
-      // Only the newest turn, still untouched by the machine, may need its pointer.
-      // Any client viewing the session marks it `seen`; only the machine moves it on.
-      undispatched:
-        ['pending', 'seen'].includes(history[index].status) &&
-        !history
-          .slice(index + 1)
-          .some(
-            (entry) => entry?.role === 'user' || entry?.role === 'assistant',
-          ),
-    };
-  }
   const requiredSeq = state.uncertainConfirmSeq.get(args.id);
+  if (index >= 0) {
+    // Only the newest turn, still untouched by the machine, may need its pointer.
+    // Any client viewing the session marks it `seen`; only the machine moves it on.
+    const undispatched =
+      ['pending', 'seen'].includes(history[index].status) &&
+      !history
+        .slice(index + 1)
+        .some((entry) => entry?.role === 'user' || entry?.role === 'assistant');
+    if (!undispatched) {
+      state.uncertainConfirmSeq.delete(args.id);
+      return { state: 'uploaded' as const, undispatched: false };
+    }
+    if (requiredSeq !== undefined && state.lastCompletedReadSeq < requiredSeq) {
+      ensureConfirmTurnCatchup(state, requiredSeq);
+      return { state: 'pending' as const };
+    }
+    state.uncertainConfirmSeq.delete(args.id);
+    return { state: 'uploaded' as const, undispatched: true };
+  }
   if (requiredSeq !== undefined && state.lastCompletedReadSeq < requiredSeq) {
     ensureConfirmTurnCatchup(state, requiredSeq);
     return { state: 'pending' as const };
