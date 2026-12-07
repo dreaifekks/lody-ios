@@ -62,6 +62,8 @@ export type ProposalRule = {
 
 export type ScheduleProposal = {
   kind: 'schedule';
+  boardId?: string;
+  mcpServerIds?: string[];
   proposalId: string;
   title: string;
   prompt: string;
@@ -71,6 +73,7 @@ export type ScheduleProposal = {
   target?: {
     agentConfigId?: string;
     agentRoleId?: string;
+    agentRoleInstanceId?: string;
     machineId?: string;
   };
   outcome?: 'created' | 'dismissed';
@@ -238,20 +241,47 @@ export function proposalRule(value: unknown): ProposalRule | undefined {
 
 export function scheduleProposal(meta: unknown): ScheduleProposal | undefined {
   if (!record(meta) || !id(meta.proposalId)) return undefined;
+  let boardId: string | undefined;
+  if (meta.boardId !== undefined) {
+    if (!id(meta.boardId)) return undefined;
+    boardId = meta.boardId;
+  }
+  let mcpServerIds: string[] | undefined;
+  if (meta.mcpServerIds !== undefined) {
+    if (
+      !Array.isArray(meta.mcpServerIds) ||
+      meta.mcpServerIds.length > 256 ||
+      !meta.mcpServerIds.every(
+        (entry) =>
+          typeof entry === 'string' &&
+          entry.trim().length > 0 &&
+          entry.length <= 256,
+      )
+    )
+      return undefined;
+    mcpServerIds = [...meta.mcpServerIds];
+  }
   const title = bounded(meta.title, 200)?.trim();
   const prompt = bounded(meta.prompt, 32768);
   const rule = proposalRule(meta.rule);
   if (!title || !prompt || !rule) return undefined;
+  if (meta.destination !== undefined && !record(meta.destination))
+    return undefined;
   const destination = record(meta.destination) ? meta.destination : undefined;
-  let kind: ScheduleProposal['destination'] = 'new_session';
+  let kind: ScheduleProposal['destination'] = boardId
+    ? 'own_session'
+    : 'new_session';
   let destinationSessionId: string | undefined;
   if (destination?.kind === 'own_session') kind = 'own_session';
   else if (destination?.kind === 'existing_session') {
     if (!id(destination.sessionId)) return undefined;
     kind = 'existing_session';
     destinationSessionId = destination.sessionId;
-  } else if (destination && destination.kind !== 'new_session')
+  } else if (destination?.kind === 'new_session') {
+    kind = 'new_session';
+  } else if (destination) {
     return undefined;
+  }
   const named = record(meta.target) ? meta.target : undefined;
   const target = named
     ? {
@@ -259,6 +289,9 @@ export function scheduleProposal(meta: unknown): ScheduleProposal | undefined {
           ? { agentConfigId: named.agentConfigId }
           : {}),
         ...(id(named.agentRoleId) ? { agentRoleId: named.agentRoleId } : {}),
+        ...(id(named.agentRoleInstanceId)
+          ? { agentRoleInstanceId: named.agentRoleInstanceId }
+          : {}),
         ...(id(named.machineId) ? { machineId: named.machineId } : {}),
       }
     : undefined;
@@ -268,6 +301,8 @@ export function scheduleProposal(meta: unknown): ScheduleProposal | undefined {
       : undefined;
   return {
     kind: 'schedule',
+    ...(boardId ? { boardId } : {}),
+    ...(mcpServerIds !== undefined ? { mcpServerIds } : {}),
     proposalId: meta.proposalId,
     title,
     prompt,

@@ -2,7 +2,7 @@ diff --git a/dist/storage/indexeddb.cjs b/dist/storage/indexeddb.cjs
 index 7cf722974e32a662158240fb7a8e27abb0cce491..a702c1edb1ad0a8e566baad0e3411d8536710d6a 100644
 --- a/dist/storage/indexeddb.cjs
 +++ b/dist/storage/indexeddb.cjs
-@@ -12,6 +12,35 @@ let loro_crdt = require("loro-crdt");
+@@ -12,6 +12,41 @@ let loro_crdt = require("loro-crdt");
  loro_crdt = require_chunk.__toESM(loro_crdt);
  
  //#region src/storage/indexeddb.ts
@@ -15,7 +15,13 @@ index 7cf722974e32a662158240fb7a8e27abb0cce491..a702c1edb1ad0a8e566baad0e3411d85
 +		if (currentVersion.length() === 0) return doc.import(snapshot);
 +		let isFastSnapshot = false;
 +		try {
-+			isFastSnapshot = loro_crdt.decodeImportBlobMeta(snapshot, false).mode === "snapshot";
++			const meta = loro_crdt.decodeImportBlobMeta(snapshot, false);
++			try {
++				isFastSnapshot = meta.mode === "snapshot";
++			} finally {
++				meta.partialStartVersionVector?.free?.();
++				meta.partialEndVersionVector?.free?.();
++			}
 +		} catch {
 +			isFastSnapshot = false;
 +		}
@@ -38,7 +44,7 @@ index 7cf722974e32a662158240fb7a8e27abb0cce491..a702c1edb1ad0a8e566baad0e3411d85
  const DEFAULT_DB_NAME = "loro-repo";
  const DEFAULT_DB_VERSION = 4;
  const CHECKPOINT_STORE = "replica-checkpoints";
-@@ -748,8 +777,12 @@ var IndexedDBStorageAdaptor = class {
+@@ -748,8 +783,12 @@ var IndexedDBStorageAdaptor = class {
  	mergeSnapshots(docId, existing, incoming) {
  		try {
  			const doc = existing ? loro_crdt.LoroDoc.fromSnapshot(existing) : new loro_crdt.LoroDoc();
@@ -57,7 +63,7 @@ diff --git a/dist/storage/indexeddb.js b/dist/storage/indexeddb.js
 index e413e3969e5b00e10e45cba8b730cec708d840c8..8ef4ce627684bfee0ae3ac39e888fc5604bb2668 100644
 --- a/dist/storage/indexeddb.js
 +++ b/dist/storage/indexeddb.js
-@@ -6,9 +6,38 @@ import { i as metaLayoutNeedsRewrite, n as hydrateMetaSnapshots, r as isFlockFil
+@@ -6,9 +6,44 @@ import { i as metaLayoutNeedsRewrite, n as hydrateMetaSnapshots, r as isFlockFil
  import { t as exportFlockFileSnapshot } from "../flock-snapshot.js";
  import { t as createWriteFailureReporter } from "../write-failure.js";
  import { Flock } from "@loro-dev/flock-wasm";
@@ -74,7 +80,13 @@ index e413e3969e5b00e10e45cba8b730cec708d840c8..8ef4ce627684bfee0ae3ac39e888fc56
 +		if (currentVersion.length() === 0) return doc.import(snapshot);
 +		let isFastSnapshot = false;
 +		try {
-+			isFastSnapshot = decodeImportBlobMeta(snapshot, false).mode === "snapshot";
++			const meta = decodeImportBlobMeta(snapshot, false);
++			try {
++				isFastSnapshot = meta.mode === "snapshot";
++			} finally {
++				meta.partialStartVersionVector?.free?.();
++				meta.partialEndVersionVector?.free?.();
++			}
 +		} catch {
 +			isFastSnapshot = false;
 +		}
@@ -97,7 +109,7 @@ index e413e3969e5b00e10e45cba8b730cec708d840c8..8ef4ce627684bfee0ae3ac39e888fc56
  const DEFAULT_DB_NAME = "loro-repo";
  const DEFAULT_DB_VERSION = 4;
  const CHECKPOINT_STORE = "replica-checkpoints";
-@@ -745,8 +774,12 @@ var IndexedDBStorageAdaptor = class {
+@@ -745,8 +780,12 @@ var IndexedDBStorageAdaptor = class {
  	mergeSnapshots(docId, existing, incoming) {
  		try {
  			const doc = existing ? LoroDoc.fromSnapshot(existing) : new LoroDoc();
@@ -116,7 +128,7 @@ diff --git a/dist/storage/sqlite.cjs b/dist/storage/sqlite.cjs
 index 6aa7b86bd68976aa5917b467e97bc9543831cd9c..9758114a8f294c46373879dfc282e7020e578bef 100644
 --- a/dist/storage/sqlite.cjs
 +++ b/dist/storage/sqlite.cjs
-@@ -29,6 +29,35 @@ function isStorageBusyError(error) {
+@@ -29,6 +29,41 @@ function isStorageBusyError(error) {
  
  //#endregion
  //#region src/storage/sqlite.ts
@@ -129,7 +141,13 @@ index 6aa7b86bd68976aa5917b467e97bc9543831cd9c..9758114a8f294c46373879dfc282e702
 +		if (currentVersion.length() === 0) return doc.import(snapshot);
 +		let isFastSnapshot = false;
 +		try {
-+			isFastSnapshot = loro_crdt.decodeImportBlobMeta(snapshot, false).mode === "snapshot";
++			const meta = loro_crdt.decodeImportBlobMeta(snapshot, false);
++			try {
++				isFastSnapshot = meta.mode === "snapshot";
++			} finally {
++				meta.partialStartVersionVector?.free?.();
++				meta.partialEndVersionVector?.free?.();
++			}
 +		} catch {
 +			isFastSnapshot = false;
 +		}
@@ -152,7 +170,7 @@ index 6aa7b86bd68976aa5917b467e97bc9543831cd9c..9758114a8f294c46373879dfc282e702
  /**
  * A storage failure worth reporting: a classified `RepoStorageError`, a
  * driver error (`SQLITE_*`), or a Node system error (`ENOSPC`, `EIO`, …).
-@@ -691,8 +720,12 @@ var SqliteRepoStore = class SqliteRepoStore {
+@@ -691,8 +726,12 @@ var SqliteRepoStore = class SqliteRepoStore {
  		let merged;
  		try {
  			const doc = loro_crdt.LoroDoc.fromSnapshot(toUint8(fullRow.snapshot));
@@ -180,7 +198,7 @@ index 8897310428da303aff41683501aa9fa4202f5e7d..a019d1b650e949816e5e305bddd7769a
  import { createHash, randomUUID } from "node:crypto";
  import BetterSqlite3 from "better-sqlite3";
  
-@@ -24,6 +24,35 @@ function isStorageBusyError(error) {
+@@ -24,6 +24,41 @@ function isStorageBusyError(error) {
  
  //#endregion
  //#region src/storage/sqlite.ts
@@ -193,7 +211,13 @@ index 8897310428da303aff41683501aa9fa4202f5e7d..a019d1b650e949816e5e305bddd7769a
 +		if (currentVersion.length() === 0) return doc.import(snapshot);
 +		let isFastSnapshot = false;
 +		try {
-+			isFastSnapshot = decodeImportBlobMeta(snapshot, false).mode === "snapshot";
++			const meta = decodeImportBlobMeta(snapshot, false);
++			try {
++				isFastSnapshot = meta.mode === "snapshot";
++			} finally {
++				meta.partialStartVersionVector?.free?.();
++				meta.partialEndVersionVector?.free?.();
++			}
 +		} catch {
 +			isFastSnapshot = false;
 +		}
@@ -216,7 +240,7 @@ index 8897310428da303aff41683501aa9fa4202f5e7d..a019d1b650e949816e5e305bddd7769a
  /**
  * A storage failure worth reporting: a classified `RepoStorageError`, a
  * driver error (`SQLITE_*`), or a Node system error (`ENOSPC`, `EIO`, …).
-@@ -686,8 +715,12 @@ var SqliteRepoStore = class SqliteRepoStore {
+@@ -686,8 +721,12 @@ var SqliteRepoStore = class SqliteRepoStore {
  		let merged;
  		try {
  			const doc = LoroDoc.fromSnapshot(toUint8(fullRow.snapshot));

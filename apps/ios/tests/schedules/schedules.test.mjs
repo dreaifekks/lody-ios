@@ -1005,3 +1005,151 @@ test('v0.119.0 schedules with boardId, agentRole, and mcpServerIds parse, round-
   const emptyAfter = (await streams.read('board-empty-mcp')).document;
   assert.deepEqual(emptyAfter.definition.mcpServerIds, []);
 });
+
+test('editing a schedule preserves local project githubRepoFullName and picks known repo when switching local projects', async () => {
+  const { streams, repository } = fresh();
+  await repository.save({
+    scheduleId: 'local-gh-1',
+    draft: {
+      ...draftInput(
+        draft({ title: 'Desktop schedule' }),
+        undefined,
+        'UTC',
+        1000,
+      ),
+      project: {
+        kind: 'local',
+        localProjectId: 'p1',
+        githubRepoFullName: 'acme/desktop-repo',
+        branch: 'main',
+        useWorktree: true,
+      },
+    },
+    actorId: OWNER,
+    now: 1000,
+    activationId: 'act-gh-1',
+    activityId: 'created-gh-1',
+    create: true,
+  });
+
+  const meta = new Flock('meta');
+  meta.set(['m', 'machine-m1'], {
+    name: 'Studio Mac',
+    ownerUserId: OWNER,
+    timeZone: 'UTC',
+  });
+  meta.set(['m', 'machine-m1', 'protocolCapabilities'], { schedules: 2 });
+  const machine = new Flock('m1');
+  machine.set(['agentConfig', 'codex'], {
+    id: 'codex',
+    name: 'Codex',
+    machineId: 'm1',
+    cliType: 'builtin',
+    agentType: 'codex',
+  });
+  machine.set(['localProject', 'p1'], { id: 'p1', name: 'Desktop Repo' });
+  machine.set(['localProject', 'p2'], { id: 'p2', name: 'Other Repo' });
+  machine.set(['localProject', 'p3'], { id: 'p3', name: 'Plain Folder' });
+
+  const handlers = {};
+  registerSchedules({
+    channel: { handle: (name, fn) => (handlers[name] = fn) },
+    state: {
+      workspace: WS,
+      userId: OWNER,
+      metaReplica: { flock: meta },
+      unhealthy: new Set(),
+      machineReplicas: new Map([['m1', machine]]),
+      catalogs: new Map(),
+      knownProjects: [{ id: 'm1:local:p2', repoFullName: 'acme/other-repo' }],
+    },
+    getGrant: grant,
+  });
+
+  // 1. scheduleDetail exposes githubRepoFullName on local project wire payload.
+  const detail = await handlers.scheduleDetail({
+    workspaceId: WS,
+    scheduleId: 'local-gh-1',
+  });
+  assert.deepEqual(detail.project, {
+    kind: 'local',
+    localProjectId: 'p1',
+    repoFullName: 'acme/desktop-repo',
+    branch: 'main',
+    useWorktree: true,
+    name: 'Desktop Repo',
+  });
+
+  // 2. Title-only edit round-tripping detail.project keeps githubRepoFullName intact.
+  await handlers.scheduleCommand({
+    workspaceId: WS,
+    action: 'edit',
+    scheduleId: 'local-gh-1',
+    requestId: 'edit-title-1',
+    draft: draft({
+      title: 'Renamed on iOS',
+      project: detail.project,
+    }),
+  });
+  let updated = (await streams.read('local-gh-1')).document;
+  assert.equal(updated.definition.title, 'Renamed on iOS');
+  assert.deepEqual(updated.definition.project, {
+    kind: 'local',
+    localProjectId: 'p1',
+    githubRepoFullName: 'acme/desktop-repo',
+    branch: 'main',
+    useWorktree: true,
+  });
+
+  // 3. Editing same local project even when draft.project omits repoFullName still preserves it.
+  await handlers.scheduleCommand({
+    workspaceId: WS,
+    action: 'edit',
+    scheduleId: 'local-gh-1',
+    requestId: 'edit-title-2',
+    draft: draft({
+      title: 'Renamed again',
+      project: { kind: 'local', localProjectId: 'p1', useWorktree: true },
+    }),
+  });
+  updated = (await streams.read('local-gh-1')).document;
+  assert.equal(
+    updated.definition.project.githubRepoFullName,
+    'acme/desktop-repo',
+  );
+
+  // 4. Switching to another local project populates its catalog repoFullName.
+  await handlers.scheduleCommand({
+    workspaceId: WS,
+    action: 'edit',
+    scheduleId: 'local-gh-1',
+    requestId: 'edit-switch-p2',
+    draft: draft({
+      title: 'Switched to p2',
+      project: { kind: 'local', localProjectId: 'p2' },
+    }),
+  });
+  updated = (await streams.read('local-gh-1')).document;
+  assert.deepEqual(updated.definition.project, {
+    kind: 'local',
+    localProjectId: 'p2',
+    githubRepoFullName: 'acme/other-repo',
+  });
+
+  // 5. Switching to a non-GitHub local project does not leak the previous project's repoFullName.
+  await handlers.scheduleCommand({
+    workspaceId: WS,
+    action: 'edit',
+    scheduleId: 'local-gh-1',
+    requestId: 'edit-switch-p3',
+    draft: draft({
+      title: 'Switched to p3',
+      project: { kind: 'local', localProjectId: 'p3' },
+    }),
+  });
+  updated = (await streams.read('local-gh-1')).document;
+  assert.deepEqual(updated.definition.project, {
+    kind: 'local',
+    localProjectId: 'p3',
+  });
+});

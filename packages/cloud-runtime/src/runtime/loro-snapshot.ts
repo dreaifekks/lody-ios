@@ -11,8 +11,13 @@ export function importSnapshotIntoDoc(doc: LoroDoc, snapshot: Uint8Array) {
     if (currentVersion.length() === 0) return doc.import(snapshot);
     let isFastSnapshot = false;
     try {
-      isFastSnapshot =
-        decodeImportBlobMeta(snapshot, false).mode === 'snapshot';
+      const meta = decodeImportBlobMeta(snapshot, false);
+      try {
+        isFastSnapshot = meta.mode === 'snapshot';
+      } finally {
+        meta.partialStartVersionVector?.free?.();
+        meta.partialEndVersionVector?.free?.();
+      }
     } catch {
       isFastSnapshot = false;
     }

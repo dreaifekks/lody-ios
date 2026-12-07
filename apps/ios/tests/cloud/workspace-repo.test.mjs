@@ -33,6 +33,7 @@ async function loadWorkspaceRepoModules() {
         export * from './packages/cloud-runtime/src/runtime/workspace-repo.ts';
         export * from './packages/cloud-runtime/src/runtime/native-sqlite-repo-store.ts';
         export { Flock } from '@loro-dev/flock-wasm/base64';
+        export { LoroDoc } from 'loro-crdt/base64';
         export { stageFlockAppend } from './packages/cloud-runtime/src/runtime/flock-stage.ts';
         export { openSettings, forgetSettings, setSettingsWorkspaceRepo } from './packages/cloud-runtime/src/runtime/settings.ts';
         export { sessionMcpSelection } from './packages/cloud-runtime/src/runtime/mcp.ts';
@@ -46,6 +47,8 @@ async function loadWorkspaceRepoModules() {
           actOnPendingInput,
           respondPermission,
           controlTurn,
+          sendTurn,
+          confirmTurn,
         } from './packages/cloud-runtime/src/runtime/session.ts';
       `,
       resolveDir: root,
@@ -2880,3 +2883,185 @@ test('wrapAdapterPersistence defers cursor-only advance while pendingPersist is 
     'cursor:0004',
   ]);
 });
+
+test(
+  'confirmTurn stays pending when repo room emits joined before syncDoc finishes importing backlog',
+  { timeout: 15_000 },
+  async (t) => {
+    const mod = await loadWorkspaceRepoModules();
+    let capturedBody;
+    let shouldDropAck = true;
+    const server = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (chunk) => chunks.push(chunk));
+      req.on('end', () => {
+        if (req.method === 'POST') {
+          capturedBody = Buffer.concat(chunks);
+          if (shouldDropAck) {
+            // Simulate hub persisting the turn while the iOS client loses the ACK.
+            res.writeHead(500, {
+              'Content-Type': 'application/json',
+              Connection: 'close',
+            });
+            res.end(JSON.stringify({ error: 'lost_ack' }));
+            return;
+          }
+          res.writeHead(200, {
+            'Content-Type': 'application/json',
+            Connection: 'close',
+          });
+          res.end('{}');
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          Connection: 'close',
+        });
+        res.end();
+      });
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    t.after(async () => {
+      mod.stopSessions();
+      mod.setSessionWorkspaceRepo(undefined);
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(resolve));
+    });
+
+    const doc = new mod.LoroDoc();
+    let statusCb;
+    const syncGates = [];
+    const fakeRepo = {
+      accountId: 'u1',
+      workspaceId: 'w1',
+      gatewayBaseUrl: `http://127.0.0.1:${port}`,
+      destroyed: () => false,
+      transport: {
+        syncDoc: (_docId, _doc) =>
+          new Promise((resolve) => {
+            syncGates.push(resolve);
+          }),
+      },
+      async joinSessionDoc() {
+        return {
+          doc,
+          subscription: {
+            onStatusChange(cb) {
+              statusCb = cb;
+              cb('joined');
+              return () => {
+                if (statusCb === cb) statusCb = undefined;
+              };
+            },
+            async waitFor() {
+              return { status: 'complete' };
+            },
+            unsubscribe() {},
+          },
+        };
+      },
+      async unloadSessionDoc() {},
+      async persistSessionDoc() {},
+    };
+
+    const getGrant = async () => ({
+      token: 'tok-1',
+      gatewayBaseUrl: `http://127.0.0.1:${port}`,
+      expiresIn: 3600,
+    });
+    mod.setSessionWorkspaceRepo(() => fakeRepo);
+
+    const events = [];
+    await mod.openSession(
+      's-joined-confirm',
+      'w1',
+      getGrant,
+      (ev) => events.push(ev),
+      async () => {},
+    );
+    const deadline = Date.now() + 5_000;
+    while (
+      Date.now() < deadline &&
+      !events.some((e) => e.type === 'session' && e.synced === true)
+    ) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const turnId = '11111111-1111-4111-8111-111111111111';
+    const sendResult = await mod.sendTurn({
+      sessionId: 's-joined-confirm',
+      id: turnId,
+      machineId: 'm1',
+      userId: 'u1',
+      text: 'delivered despite lost ack',
+      cliType: 'builtin',
+      agentType: 'codex',
+    });
+    assert.equal(sendResult.state, 'unknown', JSON.stringify(sendResult));
+    assert.ok(capturedBody && capturedBody.length > 4);
+    assert.equal(syncGates.length, 1);
+
+    // Room reconnects and emits `joined` before syncDoc finishes importing the backlog frame.
+    statusCb?.('reconnecting');
+    statusCb?.('joined');
+    assert.deepEqual(
+      mod.confirmTurn({ sessionId: 's-joined-confirm', id: turnId }),
+      { state: 'pending' },
+      'joined must never advance confirmation sequence before backlog frames are imported',
+    );
+    // Repeated confirmTurn while syncDoc is in flight stays coalesced (no duplicate syncDoc).
+    assert.equal(syncGates.length, 1);
+
+    // Now syncDoc finishes importing the delivered frame and resolves ok.
+    const frameLength = new DataView(
+      capturedBody.buffer,
+      capturedBody.byteOffset,
+      4,
+    ).getUint32(0, false);
+    doc.import(capturedBody.subarray(4, 4 + frameLength));
+    syncGates.shift()({ ok: true });
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.deepEqual(
+      mod.confirmTurn({ sessionId: 's-joined-confirm', id: turnId }),
+      { state: 'uploaded', undispatched: true },
+    );
+
+    // Second turn truly never lands and initial syncDoc fails offline:
+    // joined must trigger a fresh syncDoc instead of prematurely reporting absent.
+    const missingId = '22222222-2222-4222-8222-222222222222';
+    const missingSend = await mod.sendTurn({
+      sessionId: 's-joined-confirm',
+      id: missingId,
+      machineId: 'm1',
+      userId: 'u1',
+      text: 'never landed',
+      cliType: 'builtin',
+      agentType: 'codex',
+    });
+    assert.equal(missingSend.state, 'unknown');
+    assert.equal(syncGates.length, 1);
+    syncGates.shift()({ ok: false, error: new Error('offline') });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(
+      mod.confirmTurn({ sessionId: 's-joined-confirm', id: missingId }),
+      { state: 'pending' },
+    );
+    // Polling confirmTurn kicks off a fresh syncDoc once the previous failed one ended.
+    assert.equal(syncGates.length, 1);
+    statusCb?.('joined');
+    assert.deepEqual(
+      mod.confirmTurn({ sessionId: 's-joined-confirm', id: missingId }),
+      { state: 'pending' },
+    );
+    syncGates.shift()({ ok: true });
+    await new Promise((r) => setTimeout(r, 20));
+    const absent = mod.confirmTurn({
+      sessionId: 's-joined-confirm',
+      id: missingId,
+    });
+    assert.equal(absent.state, 'absent');
+    assert.notEqual(absent.retryId, missingId);
+  },
+);

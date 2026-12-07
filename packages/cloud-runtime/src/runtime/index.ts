@@ -68,6 +68,7 @@ import type {
 import { ContractError, createChannel } from './channel.ts';
 import type {
   MetaObserverBatch,
+  MetaReplica,
   RuntimeContext,
   RuntimeState,
 } from './handlers/context.ts';
@@ -167,7 +168,6 @@ const state: RuntimeState = {
   workspaceReadOnly: false,
   nativeRepoStorage: false,
   metaReplica: undefined,
-  metaReadAt: 0,
   presence: unknownPresence,
   knownProjects: [],
   machineReplicas: new Map(),
@@ -398,11 +398,23 @@ function startPresence() {
           : undefined;
       state.presence = value;
       channel.emit('machinePresence', value);
-      if (
-        value.state === 'live' &&
-        value.onlineMachineIds.some((id) => !previousOnline?.has(id))
-      ) {
-        publish();
+      if (value.state === 'live') {
+        const nextOnline = new Set(value.onlineMachineIds);
+        if (previousOnline) {
+          for (const id of previousOnline) {
+            if (!nextOnline.has(id)) clearGitStateCooldown(id);
+          }
+        }
+        let cameOnline = false;
+        for (const id of nextOnline) {
+          if (!previousOnline?.has(id)) {
+            clearGitStateCooldown(id);
+            cameOnline = true;
+          }
+        }
+        if (cameOnline) publish();
+      } else if (previousOnline) {
+        for (const id of previousOnline) clearGitStateCooldown(id);
       }
     },
     (reader) => {
@@ -454,8 +466,10 @@ function discardReplica(replica: StatusViewDirtyReplica, flock: Flock) {
   const mode = replica === 'meta' ? 'meta' : WORKSPACE_STREAM;
   watchers.get(mode)?.abort();
   watchers.delete(mode);
-  if (replica === 'meta') state.metaReplica = undefined;
-  else state.workspaceReplica = undefined;
+  if (replica === 'meta') {
+    state.metaReplica = undefined;
+    metaHttpCursor = undefined;
+  } else state.workspaceReplica = undefined;
   channel.emit('diagnostic', { stage: 'replica_discarded', stream: mode });
   watch(mode);
 }
@@ -541,6 +555,117 @@ async function markDispatch(sessionId: string, turnId: string, queued = false) {
 const STALL_GRACE_MS = 15_000;
 const CATALOG_LIMIT = 16 * 1024 * 1024;
 const watchers = new Map<string, AbortController>();
+let metaNextReadSeq = 0;
+let metaConfirmedReadSeq = 0;
+let metaHttpCursor:
+  | { replica: MetaReplica; offset: string; cursor: string | undefined }
+  | undefined;
+let metaConfirmSync:
+  { workspaceId: string; seq: number; promise: Promise<void> } | undefined;
+
+async function syncMetaForConfirmation(
+  workspaceId: string,
+  minSeq: number,
+): Promise<void> {
+  if (state.workspace !== workspaceId) return;
+  if (metaConfirmedReadSeq >= minSeq) return;
+  if (
+    metaConfirmSync &&
+    metaConfirmSync.workspaceId === workspaceId &&
+    metaConfirmSync.seq >= minSeq
+  ) {
+    return metaConfirmSync.promise;
+  }
+  const replica = state.metaReplica;
+  if (!replica || state.unhealthy.has('meta')) return;
+  const syncSeq = ++metaNextReadSeq;
+  const watcherSignal = watchers.get('meta')?.signal;
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), 8_000);
+  const syncSignal = watcherSignal
+    ? AbortSignal.any([watcherSignal, abort.signal])
+    : abort.signal;
+  const run = (async () => {
+    const repo = currentWorkspaceRepo();
+    if (
+      repo &&
+      repo.workspaceId === workspaceId &&
+      (repo.repo.getMeta() as unknown as Flock) === replica.flock
+    ) {
+      const { flock, result } = await repo.syncMetaOnce(syncSignal);
+      if (
+        !result.ok ||
+        state.workspace !== workspaceId ||
+        state.metaReplica !== replica ||
+        state.metaReplica.flock !== flock ||
+        state.unhealthy.has('meta')
+      ) {
+        return;
+      }
+      metaConfirmedReadSeq = Math.max(metaConfirmedReadSeq, syncSeq);
+      if (projectMeta(flock)) publish();
+      return;
+    }
+    const cursorState = metaHttpCursor;
+    if (!cursorState || cursorState.replica !== replica) return;
+    let offset = cursorState.offset;
+    let cursor = cursorState.cursor;
+    let size = 0;
+    let imported = false;
+    const checkpoint = catalogImportCheckpoint(syncSignal);
+    for (let page = 0; page < 100; page++) {
+      syncSignal.throwIfAborted();
+      const res = await replica.client.readOnce({
+        offset,
+        cursor,
+        signal: syncSignal,
+      });
+      if (
+        !res.ok ||
+        state.workspace !== workspaceId ||
+        state.metaReplica !== replica ||
+        state.unhealthy.has('meta')
+      ) {
+        return;
+      }
+      const next = res.result;
+      if (next.payload?.body.length) {
+        size += next.payload.body.length;
+        if (size > CATALOG_LIMIT) return;
+        checkpoint.reset?.();
+        await importCatalogUpdates(
+          replica.flock,
+          next.payload.body,
+          checkpoint,
+        );
+        if (
+          state.workspace !== workspaceId ||
+          state.metaReplica !== replica ||
+          state.unhealthy.has('meta')
+        ) {
+          return;
+        }
+        imported = true;
+      }
+      if (next.nextOffset === offset && !next.upToDate) return;
+      offset = next.nextOffset;
+      cursor = next.cursor;
+      if (next.upToDate) {
+        metaConfirmedReadSeq = Math.max(metaConfirmedReadSeq, syncSeq);
+        if (imported && projectMeta(replica.flock)) publish();
+        return;
+      }
+      if (next.closed) return;
+    }
+  })()
+    .catch(() => {})
+    .finally(() => {
+      clearTimeout(timer);
+      if (metaConfirmSync?.promise === run) metaConfirmSync = undefined;
+    });
+  metaConfirmSync = { workspaceId, seq: syncSeq, promise: run };
+  return run;
+}
 const broker = async (operation: string, args: object) => {
   try {
     const { value } = await channel.request('shareRequest', {
@@ -557,11 +682,31 @@ const broker = async (operation: string, args: object) => {
     );
   }
 };
+const GIT_STATE_FAILURE_COOLDOWN_MS = 30_000;
 const gitRepos = new Map<string, string>();
-const gitStateAsked = new Set<string>();
+const gitStateInFlight = new Set<string>();
+const gitStateResolved = new Set<string>();
+const gitStateRetryAfter = new Map<
+  string,
+  { until: number; machineId: string }
+>();
+const gitStateMachineEpoch = new Map<string, number>();
 let gitStateQueue = Promise.resolve();
-// ponytail: one ask per project per runtime once its machine is confirmed online;
-// offline machines skip without blocking the queue and query automatically upon coming online.
+
+function clearGitStateCooldown(machineId: string) {
+  gitStateMachineEpoch.set(
+    machineId,
+    (gitStateMachineEpoch.get(machineId) ?? 0) + 1,
+  );
+  for (const [key, entry] of gitStateRetryAfter) {
+    if (entry.machineId === machineId) gitStateRetryAfter.delete(key);
+  }
+}
+
+// ponytail: one confirmed ask per project per runtime once its machine is online;
+// offline machines skip without blocking the queue, transient RPC failures back
+// off briefly instead of sticking forever, and offline/online transitions clear
+// cooldown so reconnected machines retry automatically.
 function askGitState(project: Project) {
   const localProjectId = project.id.split(':local:')[1];
   const workspace = state.workspace;
@@ -571,12 +716,16 @@ function askGitState(project: Project) {
     !localProjectId ||
     !workspace ||
     !state.userId ||
-    gitStateAsked.has(askedKey) ||
+    gitStateInFlight.has(askedKey) ||
+    gitStateResolved.has(askedKey) ||
     state.presence.state !== 'live' ||
     !state.presence.onlineMachineIds.includes(project.machineId)
   )
     return;
-  gitStateAsked.add(askedKey);
+  const cooldown = gitStateRetryAfter.get(askedKey);
+  if (cooldown && Date.now() < cooldown.until) return;
+  gitStateRetryAfter.delete(askedKey);
+  gitStateInFlight.add(askedKey);
   gitStateQueue = gitStateQueue.then(() => {
     if (
       state.workspace !== workspace ||
@@ -584,11 +733,25 @@ function askGitState(project: Project) {
       state.presence.state !== 'live' ||
       !state.presence.onlineMachineIds.includes(project.machineId)
     ) {
-      if (state.workspace === workspace) gitStateAsked.delete(askedKey);
+      gitStateInFlight.delete(askedKey);
       return;
     }
+    const startedEpoch = gitStateMachineEpoch.get(project.machineId) ?? 0;
     const rpcAbort = new AbortController();
     const rpcTimer = setTimeout(() => rpcAbort.abort(), 20000);
+    let retryAfterBounce = false;
+    const recordFailure = () => {
+      if (state.workspace !== workspace) return;
+      const currentEpoch = gitStateMachineEpoch.get(project.machineId) ?? 0;
+      if (currentEpoch !== startedEpoch) {
+        retryAfterBounce = true;
+        return;
+      }
+      gitStateRetryAfter.set(askedKey, {
+        until: Date.now() + GIT_STATE_FAILURE_COOLDOWN_MS,
+        machineId: project.machineId,
+      });
+    };
     return machineRpc(
       workspace,
       project.machineId,
@@ -606,17 +769,35 @@ function askGitState(project: Project) {
                 state?: { git?: boolean; githubRepoFullName?: unknown };
               }
             | undefined;
-          const repo =
-            result?.success && result.state?.git
-              ? String(result.state.githubRepoFullName ?? '').trim()
-              : '';
+          if (!result?.success) {
+            recordFailure();
+            return;
+          }
+          gitStateResolved.add(askedKey);
+          gitStateRetryAfter.delete(askedKey);
+          const repo = result.state?.git
+            ? String(result.state.githubRepoFullName ?? '').trim()
+            : '';
           if (!repo) return;
           gitRepos.set(project.id, repo);
           publish();
         },
-        () => {},
+        () => {
+          recordFailure();
+        },
       )
-      .finally(() => clearTimeout(rpcTimer));
+      .finally(() => {
+        clearTimeout(rpcTimer);
+        gitStateInFlight.delete(askedKey);
+        if (
+          retryAfterBounce &&
+          state.workspace === workspace &&
+          state.presence.state === 'live' &&
+          state.presence.onlineMachineIds.includes(project.machineId)
+        ) {
+          publish();
+        }
+      });
   });
 }
 setSessionUsageReader((sessionId, modelId) => {
@@ -1081,197 +1262,519 @@ function watch(mode: string) {
       });
   };
   void (async () => {
-    let failures = 0;
-    let providerSignature = '';
-    let roleSignature = '';
-    let mcpSignature = '';
-    let preparedBootstrap: Awaited<ReturnType<typeof readCatalogRefresh>>;
-    const streamNameFor = () => {
-      if (mode === 'meta') return `${state.workspace}:meta`;
-      if (workspaceStream) return `${state.workspace}:wf:workspace`;
-      return `${state.workspace}:mf:${mode}`;
-    };
-    const publishWorkspaceFlock = (flock: Flock, client: StreamsClient) => {
-      if (state.workspaceReplica?.flock !== flock)
-        state.workspaceReplica = { flock, client, synced: true };
-      else {
-        state.workspaceReplica.missing = false;
-        state.workspaceReplica.synced = true;
-      }
-      state.pinSections = {
-        sections: pinSectionRows(
-          flock.scan({ prefix: ['pinSection'], includeRaw: false }),
-        ),
-        loaded: true,
+    try {
+      let failures = 0;
+      let providerSignature = '';
+      let roleSignature = '';
+      let mcpSignature = '';
+      let preparedBootstrap: Awaited<ReturnType<typeof readCatalogRefresh>>;
+      const streamNameFor = () => {
+        if (mode === 'meta') return `${state.workspace}:meta`;
+        if (workspaceStream) return `${state.workspace}:wf:workspace`;
+        return `${state.workspace}:mf:${mode}`;
       };
-      const nextRoleSignature = JSON.stringify(
-        flock
-          .scan({ prefix: ['agentRole'], includeRaw: false })
-          .filter((row) => row.key.length === 2 && row.key[0] === 'agentRole')
-          .map((row) => [String(row.key[1]), row.value] as const)
-          .sort(([a], [b]) => a.localeCompare(b)),
-      );
-      if (nextRoleSignature !== roleSignature) {
-        roleSignature = nextRoleSignature;
-        channel.emit('agentRolesChanged', {});
-      }
-      const nextMcpSignature = JSON.stringify([
-        flock
-          .scan({ prefix: ['mcpServer'], includeRaw: false })
-          .filter((row) => row.key.length === 2 && row.key[0] === 'mcpServer')
-          .map((row) => [String(row.key[1]), row.value] as const)
-          .sort(([a], [b]) => a.localeCompare(b)),
-        flock
-          .scan({ prefix: ['projectMcpDefault'], includeRaw: false })
-          .filter(
-            (row) => row.key.length === 2 && row.key[0] === 'projectMcpDefault',
-          )
-          .map((row) => [String(row.key[1]), row.value] as const)
-          .sort(([a], [b]) => a.localeCompare(b)),
-      ]);
-      if (nextMcpSignature !== mcpSignature) {
-        mcpSignature = nextMcpSignature;
-        channel.emit('mcpCatalogChanged', {});
-      }
-      publish();
-    };
-    const publishCatalogFlock = (
-      flock: Flock,
-      client: StreamsClient,
-      incremental = false,
-      readAt = Date.now(),
-    ) => {
-      if (mode === 'meta') {
-        const first = !state.metaReplica;
-        const replaced = state.metaReplica?.flock !== flock;
-        const wasUnhealthy = unhealthy.has(mode);
-        const changed =
-          !incremental || first || replaced || wasUnhealthy
-            ? projectMeta(flock)
-            : projectMetaRooms(flock);
-        // Keep the replica's identity across polls: in-flight calls
-        // compare it to detect a reconnect, not a routine update.
-        if (replaced) state.metaReplica = { flock, client };
-        state.metaReadAt = Math.max(state.metaReadAt ?? 0, readAt);
-        unhealthy.delete(mode);
-        endCatchUp();
-        if (first || replaced || wasUnhealthy || failures > 0) resumeSessions();
-        if (!changed && !first && !replaced && !wasUnhealthy) return;
-      } else {
-        const rows = flock.scan({ includeRaw: false });
-        catalogs.set(mode, projectRows(rows, mode));
-        machineReplicas.set(mode, flock);
-        machineCatalogVersions.set(
-          mode,
-          (machineCatalogVersions.get(mode) ?? 0) + 1,
-        );
-        unhealthy.delete(mode);
-        endCatchUp();
-        const nextSignature = JSON.stringify(
-          providerRows(flock, mode, false, rows),
-        );
-        if (nextSignature !== providerSignature) {
-          providerSignature = nextSignature;
-          channel.emit('agentProvidersChanged', { machineId: mode });
+      const publishWorkspaceFlock = (flock: Flock, client: StreamsClient) => {
+        if (state.workspaceReplica?.flock !== flock)
+          state.workspaceReplica = { flock, client, synced: true };
+        else {
+          state.workspaceReplica.missing = false;
+          state.workspaceReplica.synced = true;
         }
-      }
-      publish();
-    };
+        state.pinSections = {
+          sections: pinSectionRows(
+            flock.scan({ prefix: ['pinSection'], includeRaw: false }),
+          ),
+          loaded: true,
+        };
+        const nextRoleSignature = JSON.stringify(
+          flock
+            .scan({ prefix: ['agentRole'], includeRaw: false })
+            .filter((row) => row.key.length === 2 && row.key[0] === 'agentRole')
+            .map((row) => [String(row.key[1]), row.value] as const)
+            .sort(([a], [b]) => a.localeCompare(b)),
+        );
+        if (nextRoleSignature !== roleSignature) {
+          roleSignature = nextRoleSignature;
+          channel.emit('agentRolesChanged', {});
+        }
+        const nextMcpSignature = JSON.stringify([
+          flock
+            .scan({ prefix: ['mcpServer'], includeRaw: false })
+            .filter((row) => row.key.length === 2 && row.key[0] === 'mcpServer')
+            .map((row) => [String(row.key[1]), row.value] as const)
+            .sort(([a], [b]) => a.localeCompare(b)),
+          flock
+            .scan({ prefix: ['projectMcpDefault'], includeRaw: false })
+            .filter(
+              (row) =>
+                row.key.length === 2 && row.key[0] === 'projectMcpDefault',
+            )
+            .map((row) => [String(row.key[1]), row.value] as const)
+            .sort(([a], [b]) => a.localeCompare(b)),
+        ]);
+        if (nextMcpSignature !== mcpSignature) {
+          mcpSignature = nextMcpSignature;
+          channel.emit('mcpCatalogChanged', {});
+        }
+        publish();
+      };
+      const publishCatalogFlock = (
+        flock: Flock,
+        client: StreamsClient,
+        incremental = false,
+      ) => {
+        if (mode === 'meta') {
+          const first = !state.metaReplica;
+          const replaced = state.metaReplica?.flock !== flock;
+          const wasUnhealthy = unhealthy.has(mode);
+          const changed =
+            !incremental || first || replaced || wasUnhealthy
+              ? projectMeta(flock)
+              : projectMetaRooms(flock);
+          // Keep the replica's identity across polls: in-flight calls
+          // compare it to detect a reconnect, not a routine update.
+          if (replaced) state.metaReplica = { flock, client };
+          unhealthy.delete(mode);
+          endCatchUp();
+          if (first || replaced || wasUnhealthy || failures > 0)
+            resumeSessions();
+          if (!changed && !first && !replaced && !wasUnhealthy) return;
+        } else {
+          const rows = flock.scan({ includeRaw: false });
+          catalogs.set(mode, projectRows(rows, mode));
+          machineReplicas.set(mode, flock);
+          machineCatalogVersions.set(
+            mode,
+            (machineCatalogVersions.get(mode) ?? 0) + 1,
+          );
+          unhealthy.delete(mode);
+          endCatchUp();
+          const nextSignature = JSON.stringify(
+            providerRows(flock, mode, false, rows),
+          );
+          if (nextSignature !== providerSignature) {
+            providerSignature = nextSignature;
+            channel.emit('agentProvidersChanged', { machineId: mode });
+          }
+        }
+        publish();
+      };
 
-    const handleMissingWorkspace = (
-      createClient: () => StreamsClient | undefined,
-    ) => {
-      let changed = false;
-      if (!state.workspaceReplica) {
-        const missingClient = createClient();
-        if (missingClient) {
-          state.workspaceReplica = {
-            flock: new Flock(`lody-ios-${crypto.randomUUID()}`),
-            client: missingClient,
-            missing: true,
-            synced: false,
-          };
+      const handleMissingWorkspace = (
+        createClient: () => StreamsClient | undefined,
+      ) => {
+        let changed = false;
+        if (!state.workspaceReplica) {
+          const missingClient = createClient();
+          if (missingClient) {
+            state.workspaceReplica = {
+              flock: new Flock(`lody-ios-${crypto.randomUUID()}`),
+              client: missingClient,
+              missing: true,
+              synced: false,
+            };
+            state.pinSections = { sections: [], loaded: true };
+            changed = true;
+          }
+        } else if (
+          state.workspaceReplica.missing &&
+          (state.workspaceReplica.synced || !state.pinSections.loaded)
+        ) {
+          state.workspaceReplica.synced = false;
           state.pinSections = { sections: [], loaded: true };
           changed = true;
         }
-      } else if (
-        state.workspaceReplica.missing &&
-        (state.workspaceReplica.synced || !state.pinSections.loaded)
-      ) {
-        state.workspaceReplica.synced = false;
-        state.pinSections = { sections: [], loaded: true };
-        changed = true;
-      }
-      if (roleSignature !== '[]') {
-        roleSignature = '[]';
-        channel.emit('agentRolesChanged', {});
-        changed = true;
-      }
-      if (mcpSignature !== '[]') {
-        mcpSignature = '[]';
-        channel.emit('mcpCatalogChanged', {});
-        changed = true;
-      }
-      if (changed) publish();
-    };
-    const handleMissingMachine = () => {
-      const existing = catalogs.get(mode);
-      const hadEmpty =
-        existing !== undefined &&
-        existing.projects.length === 0 &&
-        existing.sessions.length === 0 &&
-        existing.machineIds.length === 0 &&
-        !existing.agentUsage;
-      const wasUnhealthy = unhealthy.delete(mode);
-      endCatchUp();
-      if (!hadEmpty) {
-        catalogs.set(mode, { projects: [], sessions: [], machineIds: [] });
-        publish();
-      } else if (wasUnhealthy) {
-        publish();
-      }
-    };
-    if (canUseWorkspaceRepo()) {
-      let degradedToHttp = false;
-      while (!signal.aborted && !degradedToHttp) {
-        let subscription:
-          | Awaited<
-              ReturnType<WorkspaceRepoSession['joinMeta']>
-            >['subscription']
-          | undefined;
-        let unsubFlock: (() => void) | undefined;
-        let unsubStatus: (() => void) | undefined;
-        let errorGraceTimer: ReturnType<typeof setTimeout> | undefined;
-        let applyTimer: ReturnType<typeof setTimeout> | undefined;
-        const clearErrorGrace = () => {
-          if (errorGraceTimer !== undefined) {
-            clearTimeout(errorGraceTimer);
-            errorGraceTimer = undefined;
+        if (roleSignature !== '[]') {
+          roleSignature = '[]';
+          channel.emit('agentRolesChanged', {});
+          changed = true;
+        }
+        if (mcpSignature !== '[]') {
+          mcpSignature = '[]';
+          channel.emit('mcpCatalogChanged', {});
+          changed = true;
+        }
+        if (changed) publish();
+      };
+      const handleMissingMachine = () => {
+        const existing = catalogs.get(mode);
+        const hadEmpty =
+          existing !== undefined &&
+          existing.projects.length === 0 &&
+          existing.sessions.length === 0 &&
+          existing.machineIds.length === 0 &&
+          !existing.agentUsage;
+        const wasUnhealthy = unhealthy.delete(mode);
+        endCatchUp();
+        if (!hadEmpty) {
+          catalogs.set(mode, { projects: [], sessions: [], machineIds: [] });
+          publish();
+        } else if (wasUnhealthy) {
+          publish();
+        }
+      };
+      if (canUseWorkspaceRepo()) {
+        let degradedToHttp = false;
+        while (!signal.aborted && !degradedToHttp) {
+          let subscription:
+            | Awaited<
+                ReturnType<WorkspaceRepoSession['joinMeta']>
+              >['subscription']
+            | undefined;
+          let unsubFlock: (() => void) | undefined;
+          let unsubStatus: (() => void) | undefined;
+          let errorGraceTimer: ReturnType<typeof setTimeout> | undefined;
+          let applyTimer: ReturnType<typeof setTimeout> | undefined;
+          const clearErrorGrace = () => {
+            if (errorGraceTimer !== undefined) {
+              clearTimeout(errorGraceTimer);
+              errorGraceTimer = undefined;
+            }
+          };
+          const clearApplyTimer = () => {
+            if (applyTimer !== undefined) {
+              clearTimeout(applyTimer);
+              applyTimer = undefined;
+            }
+          };
+          let releaseBootstrap = () => {};
+          const cleanupRoom = () => {
+            clearErrorGrace();
+            clearApplyTimer();
+            unsubFlock?.();
+            unsubFlock = undefined;
+            unsubStatus?.();
+            unsubStatus = undefined;
+            subscription?.unsubscribe();
+            subscription = undefined;
+            releaseBootstrap();
+            releaseBootstrap = () => {};
+            endCatchUp();
+          };
+          try {
+            const repoSession = await ensureWorkspaceRepo(signal);
+            if (signal.aborted) return;
+            if (mode !== 'meta' && !workspaceStream)
+              releaseBootstrap = await acquireCatalogBootstrap(
+                signal,
+                () =>
+                  state.presence.state === 'live' &&
+                  state.presence.onlineMachineIds.includes(mode),
+              );
+            const stream = streamNameFor();
+            const roomKey = mode === 'meta' ? 'meta' : `flock:${stream}`;
+            const client = new StreamsClient({
+              url: `${repoSession.gatewayBaseUrl}/ds/lody/${encodeURIComponent(stream)}`,
+              auth: async () => (await getGrant()).token,
+              ...streamsWebSocketFor(
+                getGrant,
+                repoSession.gatewayBaseUrl,
+                stream,
+              ),
+              retry: { maxAttempts: 1 },
+              timeout: {
+                connectTimeoutMs: 15000,
+                uploadTimeoutMs: 15000,
+                pollTimeoutMs: 35000,
+              },
+            });
+            channel.emit('diagnostic', { stage: 'repo_join', stream: mode });
+            const joinSeq = mode === 'meta' ? ++metaNextReadSeq : 0;
+            const joinPromise =
+              mode === 'meta'
+                ? repoSession.joinMeta()
+                : repoSession.joinFlock(stream);
+            const joined = await raceSignal(joinPromise, signal, (late) =>
+              late.subscription.unsubscribe(),
+            );
+            const { flock } = joined;
+            subscription = joined.subscription;
+            if (signal.aborted) {
+              subscription.unsubscribe();
+              return;
+            }
+            let syncedOnce = false;
+            let wasDown = false;
+            let pendingApply = false;
+            let rejectTerminalLoss: ((error: Error) => void) | undefined;
+            let terminalLossError: Error | undefined;
+            const terminalLoss = new Promise<never>((_resolve, reject) => {
+              rejectTerminalLoss = reject;
+            });
+            // Avoid unhandled rejections if a terminal status arrives before we await terminalLoss.
+            terminalLoss.catch(() => {});
+            const applyCurrent = (incremental = false) => {
+              if (signal.aborted) return;
+              if (workspaceStream) {
+                if (stream !== `${state.workspace}:wf:workspace`) return;
+                publishWorkspaceFlock(flock, client);
+              } else {
+                publishCatalogFlock(flock, client, incremental);
+              }
+            };
+            const scheduleApply = () => {
+              if (pendingApply || signal.aborted) return;
+              pendingApply = true;
+              applyTimer = setTimeout(() => {
+                applyTimer = undefined;
+                pendingApply = false;
+                if (!signal.aborted && syncedOnce) applyCurrent(true);
+              }, 100);
+            };
+            unsubStatus = subscription.onStatusChange((status) => {
+              if (signal.aborted) return;
+              if (status === 'joined') {
+                clearErrorGrace();
+                repoSession.clearRoomFailure?.(roomKey);
+                if (syncedOnce && wasDown) {
+                  wasDown = false;
+                  failures = 0;
+                  channel.emit('diagnostic', {
+                    stage: 'repo_room_recovered',
+                    stream: mode,
+                  });
+                  applyCurrent();
+                  if (mode === 'meta') resumeSessions();
+                }
+              } else if (
+                status === 'reconnecting' ||
+                status === 'disconnected'
+              ) {
+                clearErrorGrace();
+                wasDown = true;
+                if (workspaceStream && state.workspaceReplica) {
+                  state.workspaceReplica.synced = false;
+                }
+                if (status === 'reconnecting') {
+                  repoSession.wakeRoomAfterResume?.(roomKey);
+                  startCatchUp();
+                } else {
+                  markUnhealthy();
+                  endCatchUp();
+                }
+                channel.emit('creationOptionsChanged', {});
+                if (status === 'disconnected') {
+                  const failure = repoSession.getRoomFailure?.(roomKey);
+                  channel.emit('diagnostic', {
+                    stage: 'repo_room_disconnected',
+                    stream: mode,
+                    ...(failure ? { code: failure.code } : {}),
+                  });
+                  const err =
+                    failure?.kind === 'storage'
+                      ? new WorkspaceRepoStorageError(
+                          'repo_room_disconnected',
+                          failure.error,
+                          failure.code,
+                        )
+                      : new Error('repo_room_disconnected');
+                  terminalLossError ??= err;
+                  rejectTerminalLoss?.(err);
+                }
+              } else if (status === 'error') {
+                if (wasDown) endCatchUp();
+                // StreamsCrdt emits non-terminal 'error' during transient cursor
+                // persistence degradation while reads keep running and self-heal
+                // back to 'joined'. Allow a short grace window before tearing down
+                // the live room, and distinguish local persistence failures from
+                // network/auth failures so local storage issues degrade cleanly
+                // without flashing "offline / reconnecting".
+                const initialFailure = repoSession.getRoomFailure?.(roomKey);
+                channel.emit('diagnostic', {
+                  stage:
+                    initialFailure?.kind === 'storage'
+                      ? 'repo_room_persistence_error'
+                      : 'repo_room_error',
+                  stream: mode,
+                  ...(initialFailure ? { code: initialFailure.code } : {}),
+                });
+                if (errorGraceTimer === undefined) {
+                  errorGraceTimer = setTimeout(() => {
+                    errorGraceTimer = undefined;
+                    if (signal.aborted) return;
+                    const failure = repoSession.getRoomFailure?.(roomKey);
+                    if (failure?.kind === 'storage') {
+                      const storageErr = new WorkspaceRepoStorageError(
+                        'repo_room_persistence_error',
+                        failure.error,
+                        failure.code,
+                      );
+                      terminalLossError ??= storageErr;
+                      rejectTerminalLoss?.(storageErr);
+                      return;
+                    }
+                    wasDown = true;
+                    if (workspaceStream && state.workspaceReplica) {
+                      state.workspaceReplica.synced = false;
+                    }
+                    markUnhealthy();
+                    endCatchUp();
+                    channel.emit('creationOptionsChanged', {});
+                    reportError('network_or_auth');
+                    grant = undefined;
+                    const err =
+                      failure?.error instanceof Error
+                        ? failure.error
+                        : new Error('repo_room_error');
+                    terminalLossError ??= err;
+                    rejectTerminalLoss?.(err);
+                  }, REPO_ERROR_GRACE_MS);
+                }
+              }
+            });
+            const waited = await Promise.race([
+              subscription.waitFor({
+                phase: 'caught-up',
+                signal,
+              }),
+              terminalLoss,
+            ]);
+            releaseBootstrap();
+            releaseBootstrap = () => {};
+            if (signal.aborted || waited.status === 'aborted') return;
+            if (waited.status !== 'complete') {
+              const failure = repoSession.getRoomFailure?.(roomKey);
+              if (failure?.kind === 'storage') {
+                throw new WorkspaceRepoStorageError(
+                  `repo_sync_${waited.status}`,
+                  failure.error,
+                  failure.code,
+                );
+              }
+              throw waited.error ?? new Error(`repo_sync_${waited.status}`);
+            }
+            channel.emit('diagnostic', { stage: 'repo_synced', stream: mode });
+            if (mode === 'meta' && joinSeq > 0) {
+              metaConfirmedReadSeq = Math.max(metaConfirmedReadSeq, joinSeq);
+            }
+            syncedOnce = true;
+            applyCurrent();
+            if (
+              subscription.status === 'joined' &&
+              errorGraceTimer === undefined &&
+              !terminalLossError
+            ) {
+              failures = 0;
+            }
+            if (terminalLossError) throw terminalLossError;
+            unsubFlock = flock.subscribe((batch) => {
+              if (signal.aborted) return;
+              if (mode === 'meta') recordMetaBatch(flock, batch);
+              if (syncedOnce) scheduleApply();
+            });
+            const aborted = new Promise<void>((resolve) => {
+              if (signal.aborted) resolve();
+              else
+                signal.addEventListener('abort', () => resolve(), {
+                  once: true,
+                });
+            });
+            await Promise.race([aborted, terminalLoss]);
+            return;
+          } catch (error) {
+            cleanupRoom();
+            if (signal.aborted) return;
+            if (isWorkspaceRepoStorageError(error)) {
+              enterWorkspaceRepoCooldown();
+              degradedToHttp = true;
+              channel.emit('diagnostic', {
+                stage: 'repo_storage_fallback',
+                stream: mode,
+                code: workspaceRepoErrorCode(error),
+              });
+              break;
+            }
+            if (isStreamNotFoundError(error) && workspaceStream) {
+              const authorization = await getGrant().catch(() => undefined);
+              if (signal.aborted) return;
+              const stream = `${state.workspace}:wf:workspace`;
+              handleMissingWorkspace(() => {
+                if (!authorization) return undefined;
+                return new StreamsClient({
+                  url: `${authorization.gatewayBaseUrl.replace(/\/$/, '')}/ds/lody/${encodeURIComponent(stream)}`,
+                  auth: async () => (await getGrant()).token,
+                  ...streamsWebSocketFor(
+                    getGrant,
+                    authorization.gatewayBaseUrl,
+                    stream,
+                  ),
+                  retry: { maxAttempts: 1 },
+                  timeout: {
+                    connectTimeoutMs: 15000,
+                    uploadTimeoutMs: 15000,
+                    pollTimeoutMs: 35000,
+                  },
+                });
+              });
+              try {
+                await delay(30000, signal);
+              } catch {
+                return;
+              }
+              continue;
+            }
+            if (isStreamNotFoundError(error) && mode !== 'meta') {
+              handleMissingMachine();
+              try {
+                await delay(30000, signal);
+              } catch {
+                return;
+              }
+              continue;
+            }
+            markUnhealthy();
+            endCatchUp();
+            channel.emit('creationOptionsChanged', {});
+            reportError('network_or_auth');
+            const retryDelay = Math.max(
+              Math.min(30000, 2000 * 2 ** Math.min(failures++, 4)),
+              retryAfterOf(error),
+            );
+            try {
+              await delay(retryDelay, signal);
+            } catch {
+              return;
+            }
+          } finally {
+            cleanupRoom();
           }
-        };
-        const clearApplyTimer = () => {
-          if (applyTimer !== undefined) {
-            clearTimeout(applyTimer);
-            applyTimer = undefined;
-          }
-        };
+        }
+        if (!degradedToHttp) return;
+      }
+
+      while (!signal.aborted) {
+        let caughtUp = false;
         let releaseBootstrap = () => {};
-        const cleanupRoom = () => {
-          clearErrorGrace();
-          clearApplyTimer();
-          unsubFlock?.();
-          unsubFlock = undefined;
-          unsubStatus?.();
-          unsubStatus = undefined;
-          subscription?.unsubscribe();
-          subscription = undefined;
-          releaseBootstrap();
-          releaseBootstrap = () => {};
-          endCatchUp();
-        };
+        let tail: ReturnType<typeof createTailReader> | undefined;
         try {
-          const repoSession = await ensureWorkspaceRepo(signal);
+          const authorization = await getGrant();
           if (signal.aborted) return;
+          const stream = streamNameFor();
+          const client = new StreamsClient({
+            url: `${authorization.gatewayBaseUrl.replace(/\/$/, '')}/ds/lody/${encodeURIComponent(stream)}`,
+            auth: async () => (await getGrant()).token,
+            ...streamsWebSocketFor(
+              getGrant,
+              authorization.gatewayBaseUrl,
+              stream,
+            ),
+            retry: { maxAttempts: 1 },
+            // Keep writes within the native command budget; SDK 0.12+ defaults uploads to 60s.
+            timeout: {
+              connectTimeoutMs: 15000,
+              uploadTimeoutMs: 15000,
+              pollTimeoutMs: 35000,
+            },
+          });
+          // Without the build switch (or on lody-hub:) every read stays HTTP long-poll.
+          const webSocket = streamsWebSocket(
+            getGrant,
+            authorization.gatewayBaseUrl,
+            state.workspace,
+          );
+          const reader = (tail = webSocket
+            ? createTailReader(client, webSocket)
+            : undefined);
           if (mode !== 'meta' && !workspaceStream)
             releaseBootstrap = await acquireCatalogBootstrap(
               signal,
@@ -1279,572 +1782,284 @@ function watch(mode: string) {
                 state.presence.state === 'live' &&
                 state.presence.onlineMachineIds.includes(mode),
             );
-          const stream = streamNameFor();
-          const roomKey = mode === 'meta' ? 'meta' : `flock:${stream}`;
-          const client = new StreamsClient({
-            url: `${repoSession.gatewayBaseUrl}/ds/lody/${encodeURIComponent(stream)}`,
-            auth: async () => (await getGrant()).token,
-            ...streamsWebSocketFor(
-              getGrant,
-              repoSession.gatewayBaseUrl,
-              stream,
-            ),
-            retry: { maxAttempts: 1 },
-            timeout: {
-              connectTimeoutMs: 15000,
-              uploadTimeoutMs: 15000,
-              pollTimeoutMs: 35000,
-            },
+          const checkpoint = catalogImportCheckpoint(signal, () => {
+            if (caughtUp) startCatchUp();
           });
-          channel.emit('diagnostic', { stage: 'repo_join', stream: mode });
-          const joinPromise =
-            mode === 'meta'
-              ? repoSession.joinMeta()
-              : repoSession.joinFlock(stream);
-          const joined = await raceSignal(joinPromise, signal, (late) =>
-            late.subscription.unsubscribe(),
-          );
-          const { flock } = joined;
-          subscription = joined.subscription;
-          if (signal.aborted) {
-            subscription.unsubscribe();
-            return;
-          }
-          let syncedOnce = false;
-          let wasDown = false;
-          let pendingApply = false;
-          let rejectTerminalLoss: ((error: Error) => void) | undefined;
-          let terminalLossError: Error | undefined;
-          const terminalLoss = new Promise<never>((_resolve, reject) => {
-            rejectTerminalLoss = reject;
+          channel.emit('diagnostic', { stage: 'bootstrap', stream: mode });
+          const bootstrapSeq = mode === 'meta' ? ++metaNextReadSeq : 0;
+          const initial = preparedBootstrap
+            ? { ok: true as const, result: preparedBootstrap }
+            : await client.bootstrap({ signal });
+          preparedBootstrap = undefined;
+          channel.emit('diagnostic', {
+            stage: initial.ok ? 'bootstrap_ok' : initial.result.code,
+            stream: mode,
           });
-          // Avoid unhandled rejections if a terminal status arrives before we await terminalLoss.
-          terminalLoss.catch(() => {});
-          const applyCurrent = (incremental = false) => {
-            if (signal.aborted) return;
-            if (workspaceStream) {
-              if (stream !== `${state.workspace}:wf:workspace`) return;
-              publishWorkspaceFlock(flock, client);
-            } else {
-              publishCatalogFlock(flock, client, incremental);
+          if (!initial.ok) {
+            if (initial.result.code === 'not_found' && workspaceStream) {
+              // No settings stream yet: sections are known to be empty, and the
+              // first section write creates the stream (`missing`). A replica
+              // that has just created it keeps its rows until a read returns them.
+              handleMissingWorkspace(() => client);
+              await delay(30000, signal);
+              continue;
             }
-          };
-          const scheduleApply = () => {
-            if (pendingApply || signal.aborted) return;
-            pendingApply = true;
-            applyTimer = setTimeout(() => {
-              applyTimer = undefined;
-              pendingApply = false;
-              if (!signal.aborted && syncedOnce) applyCurrent(true);
-            }, 100);
-          };
-          unsubStatus = subscription.onStatusChange((status) => {
-            if (signal.aborted) return;
-            if (status === 'joined') {
-              clearErrorGrace();
-              repoSession.clearRoomFailure?.(roomKey);
-              if (syncedOnce && wasDown) {
-                wasDown = false;
-                failures = 0;
-                channel.emit('diagnostic', {
-                  stage: 'repo_room_recovered',
-                  stream: mode,
-                });
-                applyCurrent();
-                if (mode === 'meta') resumeSessions();
+            if (initial.result.code === 'not_found' && mode !== 'meta') {
+              handleMissingMachine();
+              releaseBootstrap();
+              await delay(30000, signal);
+              continue;
+            }
+            throw streamErrorFrom(initial.result);
+          }
+          const flock = new Flock(`lody-ios-${crypto.randomUUID()}`);
+          const data = initial.result;
+          const snapshotBytes = data.snapshot?.body.length ?? 0;
+          let size = 0;
+          if (data.snapshotOffset !== '-1' && data.snapshot) {
+            const bytes = data.snapshot.body;
+            size += bytes.length;
+            if (size > CATALOG_LIMIT) throw new Error('catalog_limit');
+            await checkpoint(true);
+            flock.importFile(
+              bytes[0] === 0x28 &&
+                bytes[1] === 0xb5 &&
+                bytes[2] === 0x2f &&
+                bytes[3] === 0xfd
+                ? decompress(bytes)
+                : bytes,
+            );
+          }
+          await checkpoint();
+          for (const part of data.updates) {
+            size += part.body.length;
+            if (size > CATALOG_LIMIT) throw new Error('catalog_limit');
+            await importCatalogUpdates(flock, part.body, checkpoint);
+          }
+          let offset = data.nextOffset,
+            cursor = data.cursor,
+            upToDate = data.upToDate;
+          let pages = 0;
+          let checkedWindow = false;
+          let stalledSince = 0;
+          while (!signal.aborted) {
+            if (upToDate && workspaceStream) {
+              // A scope change mid-loop must not publish another workspace's sections.
+              if (stream !== `${state.workspace}:wf:workspace`)
+                throw new Error('workspace_changed');
+              caughtUp = true;
+              await checkpoint();
+              publishWorkspaceFlock(flock, client);
+              checkedWindow = false;
+              failures = 0;
+              pages = 0;
+              size = 0;
+            } else if (upToDate) {
+              await checkpoint();
+              caughtUp = true;
+              publishCatalogFlock(flock, client, false);
+              if (mode === 'meta' && state.metaReplica?.flock === flock) {
+                metaHttpCursor = {
+                  replica: state.metaReplica,
+                  offset,
+                  cursor,
+                };
+                if (bootstrapSeq > 0) {
+                  metaConfirmedReadSeq = Math.max(
+                    metaConfirmedReadSeq,
+                    bootstrapSeq,
+                  );
+                }
               }
-            } else if (status === 'reconnecting' || status === 'disconnected') {
-              clearErrorGrace();
-              wasDown = true;
-              if (workspaceStream && state.workspaceReplica) {
-                state.workspaceReplica.synced = false;
-              }
-              if (status === 'reconnecting') {
-                repoSession.wakeRoomAfterResume?.(roomKey);
-                startCatchUp();
-              } else {
+              releaseBootstrap();
+              checkedWindow = false;
+              failures = 0;
+              pages = 0;
+              // Bootstrap includes its snapshot. Each later live/catch-up window
+              // gets a fresh budget, retained across transient read retries.
+              size = 0;
+            }
+            // A failed read has not imported bytes or advanced the cursor. Keep
+            // that verified replica through transport loss and host suspension.
+            // Protocol/cursor failures still leave this loop for a fresh bootstrap.
+            let issuedAt = Date.now();
+            let readSeq = 0;
+            let livePoll = upToDate;
+            const response = await retrySessionRead(
+              signal,
+              async () => {
+                issuedAt = Date.now();
+                if (mode === 'meta') readSeq = ++metaNextReadSeq;
+                const read = { offset, cursor, signal };
+                let result;
+                try {
+                  result =
+                    livePoll && reader
+                      ? await reader.read(read)
+                      : await client.readOnce({
+                          ...read,
+                          ...(livePoll ? { live: 'long-poll' as const } : {}),
+                        });
+                } catch (cause) {
+                  signal.throwIfAborted();
+                  throw new Error('network_error', { cause });
+                }
+                if (!result.ok) {
+                  const error = result.result;
+                  const aborted =
+                    error.code === 'unknown' &&
+                    (error.cause instanceof Error ||
+                      error.cause instanceof DOMException) &&
+                    error.cause.name === 'AbortError';
+                  const suspended =
+                    aborted && error.cause.message === 'runtime_suspended';
+                  if (
+                    [
+                      'network_error',
+                      'timeout',
+                      'unauthorized',
+                      'forbidden',
+                      'rate_limited',
+                    ].includes(error.code) ||
+                    aborted ||
+                    (error.code === 'unknown' && (error.status ?? 0) >= 500)
+                  )
+                    throw streamErrorFrom(
+                      error,
+                      suspended ? 'runtime_suspended' : error.code,
+                    );
+                }
+                return result;
+              },
+              (error) => {
+                livePoll = false;
+                const transient =
+                  error instanceof Error &&
+                  ['network_error', 'timeout', 'runtime_suspended'].includes(
+                    error.message,
+                  );
+                if (transient) {
+                  stalledSince ||= Date.now();
+                  if (Date.now() - stalledSince < STALL_GRACE_MS) return;
+                }
                 markUnhealthy();
                 endCatchUp();
-              }
-              channel.emit('creationOptionsChanged', {});
-              if (status === 'disconnected') {
-                const failure = repoSession.getRoomFailure?.(roomKey);
-                channel.emit('diagnostic', {
-                  stage: 'repo_room_disconnected',
-                  stream: mode,
-                  ...(failure ? { code: failure.code } : {}),
-                });
-                const err =
-                  failure?.kind === 'storage'
-                    ? new WorkspaceRepoStorageError(
-                        'repo_room_disconnected',
-                        failure.error,
-                        failure.code,
-                      )
-                    : new Error('repo_room_disconnected');
-                terminalLossError ??= err;
-                rejectTerminalLoss?.(err);
-              }
-            } else if (status === 'error') {
-              if (wasDown) endCatchUp();
-              // StreamsCrdt emits non-terminal 'error' during transient cursor
-              // persistence degradation while reads keep running and self-heal
-              // back to 'joined'. Allow a short grace window before tearing down
-              // the live room, and distinguish local persistence failures from
-              // network/auth failures so local storage issues degrade cleanly
-              // without flashing "offline / reconnecting".
-              const initialFailure = repoSession.getRoomFailure?.(roomKey);
-              channel.emit('diagnostic', {
-                stage:
-                  initialFailure?.kind === 'storage'
-                    ? 'repo_room_persistence_error'
-                    : 'repo_room_error',
-                stream: mode,
-                ...(initialFailure ? { code: initialFailure.code } : {}),
-              });
-              if (errorGraceTimer === undefined) {
-                errorGraceTimer = setTimeout(() => {
-                  errorGraceTimer = undefined;
-                  if (signal.aborted) return;
-                  const failure = repoSession.getRoomFailure?.(roomKey);
-                  if (failure?.kind === 'storage') {
-                    const storageErr = new WorkspaceRepoStorageError(
-                      'repo_room_persistence_error',
-                      failure.error,
-                      failure.code,
-                    );
-                    terminalLossError ??= storageErr;
-                    rejectTerminalLoss?.(storageErr);
-                    return;
-                  }
-                  wasDown = true;
-                  if (workspaceStream && state.workspaceReplica) {
-                    state.workspaceReplica.synced = false;
-                  }
-                  markUnhealthy();
-                  endCatchUp();
-                  channel.emit('creationOptionsChanged', {});
-                  reportError('network_or_auth');
+                channel.emit('creationOptionsChanged', {});
+                reportError('network_or_auth');
+                if (!(
+                  error instanceof Error &&
+                  (error.message === 'runtime_suspended' ||
+                    error.message === 'rate_limited')
+                ))
                   grant = undefined;
-                  const err =
-                    failure?.error instanceof Error
-                      ? failure.error
-                      : new Error('repo_room_error');
-                  terminalLossError ??= err;
-                  rejectTerminalLoss?.(err);
-                }, REPO_ERROR_GRACE_MS);
+              },
+            );
+            if (!response.ok) throw streamErrorFrom(response.result);
+            stalledSince = 0;
+            const next = response.result;
+            if (signal.aborted) return;
+            if (
+              caughtUp &&
+              !checkedWindow &&
+              (!next.upToDate || (next.payload?.body.length ?? 0) >= 256 * 1024)
+            ) {
+              checkedWindow = true;
+              const refreshed = await readCatalogRefresh(
+                client,
+                offset,
+                snapshotBytes,
+                CATALOG_LIMIT,
+                signal,
+              );
+              if (refreshed) {
+                preparedBootstrap = refreshed;
+                throw new Error('catalog_rebootstrap');
               }
             }
-          });
-          const waited = await Promise.race([
-            subscription.waitFor({
-              phase: 'caught-up',
-              signal,
-            }),
-            terminalLoss,
-          ]);
-          releaseBootstrap();
-          releaseBootstrap = () => {};
-          if (signal.aborted || waited.status === 'aborted') return;
-          if (waited.status !== 'complete') {
-            const failure = repoSession.getRoomFailure?.(roomKey);
-            if (failure?.kind === 'storage') {
-              throw new WorkspaceRepoStorageError(
-                `repo_sync_${waited.status}`,
-                failure.error,
-                failure.code,
-              );
+            if (!next.upToDate) startCatchUp();
+            if (next.payload) {
+              size += next.payload.body.length;
+              if (size > CATALOG_LIMIT) {
+                if (caughtUp) reportError('catalog_limit');
+                throw new Error('catalog_limit');
+              }
+              checkpoint.reset?.();
+              await importCatalogUpdates(flock, next.payload.body, checkpoint);
             }
-            throw waited.error ?? new Error(`repo_sync_${waited.status}`);
+            if (next.nextOffset === offset && !next.upToDate)
+              throw new Error('stalled_cursor');
+            if (++pages > 100 && !next.upToDate)
+              throw new Error('catalog_limit');
+            offset = next.nextOffset;
+            cursor = next.cursor;
+            upToDate = next.upToDate;
+            if (mode === 'meta' && state.metaReplica?.flock === flock) {
+              metaHttpCursor = { replica: state.metaReplica, offset, cursor };
+              if (upToDate && readSeq > 0) {
+                metaConfirmedReadSeq = Math.max(metaConfirmedReadSeq, readSeq);
+              }
+            }
+            if (next.closed) throw new Error('stream_closed');
+            // Plain catchup transitions into live long-poll immediately; only
+            // pause when a live long-poll returns empty right away (hot-loop guard).
+            if (
+              livePoll &&
+              !next.payload?.body.length &&
+              upToDate &&
+              Date.now() - issuedAt < 1000
+            ) {
+              await pauseEmptyPoll(1000, signal);
+            }
           }
-          channel.emit('diagnostic', { stage: 'repo_synced', stream: mode });
-          syncedOnce = true;
-          applyCurrent();
-          if (
-            subscription.status === 'joined' &&
-            errorGraceTimer === undefined &&
-            !terminalLossError
-          ) {
-            failures = 0;
-          }
-          if (terminalLossError) throw terminalLossError;
-          unsubFlock = flock.subscribe((batch) => {
-            if (signal.aborted) return;
-            if (mode === 'meta') recordMetaBatch(flock, batch);
-            if (syncedOnce) scheduleApply();
-          });
-          const aborted = new Promise<void>((resolve) => {
-            if (signal.aborted) resolve();
-            else
-              signal.addEventListener('abort', () => resolve(), { once: true });
-          });
-          await Promise.race([aborted, terminalLoss]);
-          return;
         } catch (error) {
-          cleanupRoom();
+          releaseBootstrap();
           if (signal.aborted) return;
-          if (isWorkspaceRepoStorageError(error)) {
-            enterWorkspaceRepoCooldown();
-            degradedToHttp = true;
-            channel.emit('diagnostic', {
-              stage: 'repo_storage_fallback',
-              stream: mode,
-              code: workspaceRepoErrorCode(error),
-            });
-            break;
-          }
-          if (isStreamNotFoundError(error) && workspaceStream) {
-            const authorization = await getGrant().catch(() => undefined);
-            if (signal.aborted) return;
-            const stream = `${state.workspace}:wf:workspace`;
-            handleMissingWorkspace(() => {
-              if (!authorization) return undefined;
-              return new StreamsClient({
-                url: `${authorization.gatewayBaseUrl.replace(/\/$/, '')}/ds/lody/${encodeURIComponent(stream)}`,
-                auth: async () => (await getGrant()).token,
-                ...streamsWebSocketFor(
-                  getGrant,
-                  authorization.gatewayBaseUrl,
-                  stream,
-                ),
-                retry: { maxAttempts: 1 },
-                timeout: {
-                  connectTimeoutMs: 15000,
-                  uploadTimeoutMs: 15000,
-                  pollTimeoutMs: 35000,
-                },
-              });
-            });
-            try {
-              await delay(30000, signal);
-            } catch {
-              return;
-            }
-            continue;
-          }
-          if (isStreamNotFoundError(error) && mode !== 'meta') {
-            handleMissingMachine();
-            try {
-              await delay(30000, signal);
-            } catch {
-              return;
-            }
-            continue;
-          }
+          const reason = error instanceof Error ? error.message : 'sync_failed';
+          if (mode === 'meta') {
+            state.metaReplica = undefined;
+            metaHttpCursor = undefined;
+          } else if (workspaceStream && reason !== 'rate_limited')
+            state.workspaceReplica = undefined;
+          else if (!workspaceStream) machineReplicas.delete(mode);
           markUnhealthy();
           endCatchUp();
           channel.emit('creationOptionsChanged', {});
-          reportError('network_or_auth');
-          const retryDelay = Math.max(
-            Math.min(30000, 2000 * 2 ** Math.min(failures++, 4)),
-            retryAfterOf(error),
+          if (
+            reason === 'catalog_rebootstrap' ||
+            (reason === 'catalog_limit' && caughtUp)
+          ) {
+            // An old replica can have an arbitrarily long backlog. Discard it
+            // and try the server's compacted snapshot before declaring a limit.
+            channel.emit('diagnostic', {
+              stage: 'catalog_rebootstrap',
+              stream: mode,
+            });
+            continue;
+          }
+          reportError(
+            (
+              ['catalog_limit', 'stream_closed', 'stalled_cursor'] as const
+            ).find((known) => known === reason) ?? 'network_or_auth',
           );
+          if (reason !== 'rate_limited' && reason !== 'catalog_limit')
+            grant = undefined;
           try {
+            const retryDelay = Math.max(
+              Math.min(30000, 2000 * 2 ** Math.min(failures++, 4)),
+              retryAfterOf(error),
+            );
             await delay(retryDelay, signal);
           } catch {
             return;
           }
         } finally {
-          cleanupRoom();
+          tail?.close();
+          releaseBootstrap();
+          endCatchUp();
         }
       }
-      if (!degradedToHttp) return;
-    }
-
-    while (!signal.aborted) {
-      let caughtUp = false;
-      let releaseBootstrap = () => {};
-      let tail: ReturnType<typeof createTailReader> | undefined;
-      try {
-        const authorization = await getGrant();
-        if (signal.aborted) return;
-        const stream = streamNameFor();
-        const client = new StreamsClient({
-          url: `${authorization.gatewayBaseUrl.replace(/\/$/, '')}/ds/lody/${encodeURIComponent(stream)}`,
-          auth: async () => (await getGrant()).token,
-          ...streamsWebSocketFor(
-            getGrant,
-            authorization.gatewayBaseUrl,
-            stream,
-          ),
-          retry: { maxAttempts: 1 },
-          // Keep writes within the native command budget; SDK 0.12+ defaults uploads to 60s.
-          timeout: {
-            connectTimeoutMs: 15000,
-            uploadTimeoutMs: 15000,
-            pollTimeoutMs: 35000,
-          },
-        });
-        // Without the build switch (or on lody-hub:) every read stays HTTP long-poll.
-        const webSocket = streamsWebSocket(
-          getGrant,
-          authorization.gatewayBaseUrl,
-          state.workspace,
-        );
-        const reader = (tail = webSocket
-          ? createTailReader(client, webSocket)
-          : undefined);
-        if (mode !== 'meta' && !workspaceStream)
-          releaseBootstrap = await acquireCatalogBootstrap(
-            signal,
-            () =>
-              state.presence.state === 'live' &&
-              state.presence.onlineMachineIds.includes(mode),
-          );
-        const checkpoint = catalogImportCheckpoint(signal, () => {
-          if (caughtUp) startCatchUp();
-        });
-        channel.emit('diagnostic', { stage: 'bootstrap', stream: mode });
-        let readAt = Date.now();
-        const initial = preparedBootstrap
-          ? { ok: true as const, result: preparedBootstrap }
-          : await client.bootstrap({ signal });
-        preparedBootstrap = undefined;
-        channel.emit('diagnostic', {
-          stage: initial.ok ? 'bootstrap_ok' : initial.result.code,
-          stream: mode,
-        });
-        if (!initial.ok) {
-          if (initial.result.code === 'not_found' && workspaceStream) {
-            // No settings stream yet: sections are known to be empty, and the
-            // first section write creates the stream (`missing`). A replica
-            // that has just created it keeps its rows until a read returns them.
-            handleMissingWorkspace(() => client);
-            await delay(30000, signal);
-            continue;
-          }
-          if (initial.result.code === 'not_found' && mode !== 'meta') {
-            handleMissingMachine();
-            releaseBootstrap();
-            await delay(30000, signal);
-            continue;
-          }
-          throw streamErrorFrom(initial.result);
-        }
-        const flock = new Flock(`lody-ios-${crypto.randomUUID()}`);
-        const data = initial.result;
-        const snapshotBytes = data.snapshot?.body.length ?? 0;
-        let size = 0;
-        if (data.snapshotOffset !== '-1' && data.snapshot) {
-          const bytes = data.snapshot.body;
-          size += bytes.length;
-          if (size > CATALOG_LIMIT) throw new Error('catalog_limit');
-          await checkpoint(true);
-          flock.importFile(
-            bytes[0] === 0x28 &&
-              bytes[1] === 0xb5 &&
-              bytes[2] === 0x2f &&
-              bytes[3] === 0xfd
-              ? decompress(bytes)
-              : bytes,
-          );
-        }
-        await checkpoint();
-        for (const part of data.updates) {
-          size += part.body.length;
-          if (size > CATALOG_LIMIT) throw new Error('catalog_limit');
-          await importCatalogUpdates(flock, part.body, checkpoint);
-        }
-        let offset = data.nextOffset,
-          cursor = data.cursor,
-          upToDate = data.upToDate;
-        let pages = 0;
-        let checkedWindow = false;
-        let stalledSince = 0;
-        while (!signal.aborted) {
-          if (upToDate && workspaceStream) {
-            // A scope change mid-loop must not publish another workspace's sections.
-            if (stream !== `${state.workspace}:wf:workspace`)
-              throw new Error('workspace_changed');
-            caughtUp = true;
-            await checkpoint();
-            publishWorkspaceFlock(flock, client);
-            checkedWindow = false;
-            failures = 0;
-            pages = 0;
-            size = 0;
-          } else if (upToDate) {
-            await checkpoint();
-            caughtUp = true;
-            publishCatalogFlock(flock, client, false, readAt);
-            releaseBootstrap();
-            checkedWindow = false;
-            failures = 0;
-            pages = 0;
-            // Bootstrap includes its snapshot. Each later live/catch-up window
-            // gets a fresh budget, retained across transient read retries.
-            size = 0;
-          }
-          // A failed read has not imported bytes or advanced the cursor. Keep
-          // that verified replica through transport loss and host suspension.
-          // Protocol/cursor failures still leave this loop for a fresh bootstrap.
-          let issuedAt = Date.now();
-          let livePoll = upToDate;
-          const response = await retrySessionRead(
-            signal,
-            async () => {
-              issuedAt = Date.now();
-              const read = { offset, cursor, signal };
-              let result;
-              try {
-                result =
-                  livePoll && reader
-                    ? await reader.read(read)
-                    : await client.readOnce({
-                        ...read,
-                        ...(livePoll ? { live: 'long-poll' as const } : {}),
-                      });
-              } catch (cause) {
-                signal.throwIfAborted();
-                throw new Error('network_error', { cause });
-              }
-              if (!result.ok) {
-                const error = result.result;
-                const aborted =
-                  error.code === 'unknown' &&
-                  (error.cause instanceof Error ||
-                    error.cause instanceof DOMException) &&
-                  error.cause.name === 'AbortError';
-                const suspended =
-                  aborted && error.cause.message === 'runtime_suspended';
-                if (
-                  [
-                    'network_error',
-                    'timeout',
-                    'unauthorized',
-                    'forbidden',
-                    'rate_limited',
-                  ].includes(error.code) ||
-                  aborted ||
-                  (error.code === 'unknown' && (error.status ?? 0) >= 500)
-                )
-                  throw streamErrorFrom(
-                    error,
-                    suspended ? 'runtime_suspended' : error.code,
-                  );
-              }
-              return result;
-            },
-            (error) => {
-              livePoll = false;
-              const transient =
-                error instanceof Error &&
-                ['network_error', 'timeout', 'runtime_suspended'].includes(
-                  error.message,
-                );
-              if (transient) {
-                stalledSince ||= Date.now();
-                if (Date.now() - stalledSince < STALL_GRACE_MS) return;
-              }
-              markUnhealthy();
-              endCatchUp();
-              channel.emit('creationOptionsChanged', {});
-              reportError('network_or_auth');
-              if (!(
-                error instanceof Error &&
-                (error.message === 'runtime_suspended' ||
-                  error.message === 'rate_limited')
-              ))
-                grant = undefined;
-            },
-          );
-          if (!response.ok) throw streamErrorFrom(response.result);
-          stalledSince = 0;
-          readAt = issuedAt;
-          const next = response.result;
-          if (signal.aborted) return;
-          if (
-            caughtUp &&
-            !checkedWindow &&
-            (!next.upToDate || (next.payload?.body.length ?? 0) >= 256 * 1024)
-          ) {
-            checkedWindow = true;
-            const refreshed = await readCatalogRefresh(
-              client,
-              offset,
-              snapshotBytes,
-              CATALOG_LIMIT,
-              signal,
-            );
-            if (refreshed) {
-              preparedBootstrap = refreshed;
-              throw new Error('catalog_rebootstrap');
-            }
-          }
-          if (!next.upToDate) startCatchUp();
-          if (next.payload) {
-            size += next.payload.body.length;
-            if (size > CATALOG_LIMIT) {
-              if (caughtUp) reportError('catalog_limit');
-              throw new Error('catalog_limit');
-            }
-            checkpoint.reset?.();
-            await importCatalogUpdates(flock, next.payload.body, checkpoint);
-          }
-          if (next.nextOffset === offset && !next.upToDate)
-            throw new Error('stalled_cursor');
-          if (++pages > 100 && !next.upToDate) throw new Error('catalog_limit');
-          readAt = issuedAt;
-          offset = next.nextOffset;
-          cursor = next.cursor;
-          upToDate = next.upToDate;
-          if (mode === 'meta' && upToDate) state.metaReadAt = readAt;
-          if (next.closed) throw new Error('stream_closed');
-          // Plain catchup transitions into live long-poll immediately; only
-          // pause when a live long-poll returns empty right away (hot-loop guard).
-          if (
-            livePoll &&
-            !next.payload?.body.length &&
-            upToDate &&
-            Date.now() - issuedAt < 1000
-          ) {
-            await pauseEmptyPoll(1000, signal);
-          }
-        }
-      } catch (error) {
-        releaseBootstrap();
-        if (signal.aborted) return;
-        const reason = error instanceof Error ? error.message : 'sync_failed';
-        if (mode === 'meta') state.metaReplica = undefined;
-        else if (workspaceStream && reason !== 'rate_limited')
-          state.workspaceReplica = undefined;
-        else if (!workspaceStream) machineReplicas.delete(mode);
-        markUnhealthy();
-        endCatchUp();
-        channel.emit('creationOptionsChanged', {});
-        if (
-          reason === 'catalog_rebootstrap' ||
-          (reason === 'catalog_limit' && caughtUp)
-        ) {
-          // An old replica can have an arbitrarily long backlog. Discard it
-          // and try the server's compacted snapshot before declaring a limit.
-          channel.emit('diagnostic', {
-            stage: 'catalog_rebootstrap',
-            stream: mode,
-          });
-          continue;
-        }
-        reportError(
-          (['catalog_limit', 'stream_closed', 'stalled_cursor'] as const).find(
-            (known) => known === reason,
-          ) ?? 'network_or_auth',
-        );
-        if (reason !== 'rate_limited') grant = undefined;
-        if (reason === 'catalog_limit') return;
-        try {
-          const retryDelay = Math.max(
-            Math.min(30000, 2000 * 2 ** Math.min(failures++, 4)),
-            retryAfterOf(error),
-          );
-          await delay(retryDelay, signal);
-        } catch {
-          return;
-        }
-      } finally {
-        tail?.close();
-        releaseBootstrap();
-        endCatchUp();
-      }
+    } finally {
+      if (watchers.get(mode) === controller) watchers.delete(mode);
     }
   })();
 }
@@ -1882,6 +2097,9 @@ const ctx: RuntimeContext = {
     if (!active) scheduleStatusRefresh(null);
   },
   watch,
+  nextMetaReadSeq: () => ++metaNextReadSeq,
+  metaConfirmedReadSeq: () => metaConfirmedReadSeq,
+  syncMetaForConfirmation,
   startPresence,
   stopPresence: () => {
     stopPresence?.();

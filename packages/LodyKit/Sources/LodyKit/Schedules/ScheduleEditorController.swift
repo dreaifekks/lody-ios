@@ -295,7 +295,7 @@ final class ScheduleEditorController: LodyFormController {
     for entry in catalog.projects {
       if let range = entry.id.range(of: ":local:"), entry.machineId == machineId {
         let id = String(entry.id[range.upperBound...])
-        result.append((entry.name.isEmpty ? id : entry.name, .init(kind: .local, localProjectId: id, name: entry.name)))
+        result.append((entry.name.isEmpty ? id : entry.name, .init(kind: .local, localProjectId: id, repoFullName: entry.repoFullName, name: entry.name)))
         continue
       }
       let repo = entry.repoFullName ?? (entry.id.hasPrefix("github:") ? String(entry.id.dropFirst(7)) : "")
@@ -310,7 +310,9 @@ final class ScheduleEditorController: LodyFormController {
   }
 
   private static func same(_ a: RuntimeContract.ScheduleProject, _ b: RuntimeContract.ScheduleProject) -> Bool {
-    a.kind == b.kind && a.localProjectId == b.localProjectId && a.repoFullName == b.repoFullName
+    if a.kind != b.kind { return false }
+    if a.kind == .local { return a.localProjectId == b.localProjectId }
+    return a.repoFullName == b.repoFullName
   }
 
   private func projectTitle(_ value: RuntimeContract.ScheduleProject?) -> String {

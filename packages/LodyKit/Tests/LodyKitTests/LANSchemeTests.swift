@@ -29,4 +29,38 @@ final class LANSchemeTests: XCTestCase {
       XCTAssertNil(LanHubSchemeHandler.forward(URL(string: address)!, invite: invite), address)
     }
   }
+
+  func testResponseHeadersPreserveContentLengthOnlyWhenBodyIsUntransformed() {
+    let raw = LanHubSchemeHandler.forwardResponseHeaders([
+      "Content-Type": "application/octet-stream",
+      "Content-Length": "4194304",
+      "Stream-Next-Offset": "00000000000000001024",
+      "Set-Cookie": "secret=1",
+    ])
+    XCTAssertEqual(raw["Content-Length"], "4194304")
+    XCTAssertEqual(raw["Stream-Next-Offset"], "00000000000000001024")
+    XCTAssertNil(raw["Set-Cookie"])
+    XCTAssertEqual(raw["Access-Control-Expose-Headers"], "*")
+
+    let identity = LanHubSchemeHandler.forwardResponseHeaders([
+      "Content-Encoding": "identity",
+      "Content-Length": "2048",
+    ])
+    XCTAssertEqual(identity["Content-Length"], "2048")
+    XCTAssertNil(identity["Content-Encoding"])
+
+    let gzipped = LanHubSchemeHandler.forwardResponseHeaders([
+      "Content-Encoding": "gzip",
+      "Content-Length": "512",
+    ])
+    XCTAssertNil(gzipped["Content-Encoding"])
+    XCTAssertNil(gzipped["Content-Length"])
+
+    let chunked = LanHubSchemeHandler.forwardResponseHeaders([
+      "Transfer-Encoding": "chunked",
+      "Content-Length": "512",
+    ])
+    XCTAssertNil(chunked["Transfer-Encoding"])
+    XCTAssertNil(chunked["Content-Length"])
+  }
 }

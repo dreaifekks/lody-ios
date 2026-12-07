@@ -198,6 +198,7 @@ type SessionState = {
   uncertainConfirmSeq: Map<string, number>;
   nextReadSeq: number;
   lastCompletedReadSeq: number;
+  confirmCatchup?: { seq: number; promise: Promise<void> };
   /** Last server-confirmed stream position for incremental recovery reads. */
   syncedOffset?: string;
   syncedCursor?: string;
@@ -2085,33 +2086,110 @@ async function reachable(state: SessionState) {
   return false;
 }
 /**
+ * Issues a single coalesced post-attempt remote catch-up read so `confirmTurn`
+ * settles only after remote bytes up to the stream tail have finished importing
+ * into `state.doc` (never merely because SSE emitted `joined`).
+ */
+function ensureConfirmTurnCatchup(state: SessionState, requiredSeq: number) {
+  if (state.lastCompletedReadSeq >= requiredSeq) return;
+  if (state.confirmCatchup && state.confirmCatchup.seq >= requiredSeq) return;
+  const catchupSeq = ++state.nextReadSeq;
+  const catchupAbort = new AbortController();
+  const catchupTimer = setTimeout(() => catchupAbort.abort(), 15_000);
+  let run: Promise<void>;
+  if (state.repo && !state.repo.destroyed()) {
+    const repo = state.repo;
+    run = repo.transport
+      .syncDoc(`session-${state.id}`, state.doc, {
+        signal: AbortSignal.any([state.controller.signal, catchupAbort.signal]),
+      })
+      .then((synced) => {
+        if (sessions.get(state.id) !== state || !synced.ok) return;
+        state.readAt = Date.now();
+        state.lastCompletedReadSeq = Math.max(
+          state.lastCompletedReadSeq,
+          catchupSeq,
+        );
+        scheduleEmit(state, state.status);
+      })
+      .catch(() => {})
+      .finally(() => {
+        clearTimeout(catchupTimer);
+        if (state.confirmCatchup?.promise === run) {
+          state.confirmCatchup = undefined;
+        }
+      });
+  } else {
+    run = syncRemoteSessionDoc(
+      state,
+      AbortSignal.any([state.controller.signal, catchupAbort.signal]),
+      () => {
+        if (sessions.get(state.id) !== state)
+          throw new Error('session_replaced');
+      },
+    )
+      .then((remote) => {
+        try {
+          if (sessions.get(state.id) !== state) return;
+          mergeConfirmedRemote(state, remote);
+          state.readAt = Date.now();
+          state.lastCompletedReadSeq = Math.max(
+            state.lastCompletedReadSeq,
+            catchupSeq,
+          );
+          scheduleEmit(state, state.status);
+        } finally {
+          remote.free();
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        clearTimeout(catchupTimer);
+        if (state.confirmCatchup?.promise === run) {
+          state.confirmCatchup = undefined;
+        }
+      });
+  }
+  state.confirmCatchup = { seq: catchupSeq, promise: run };
+}
+
+/**
  * Settles a turn whose send result was lost. A ready replica was read after
  * every write this runtime attempted, so a turn it lacks never reached the hub.
  */
 export function confirmTurn(args: { sessionId: string; id: string }) {
   const state = sessions.get(args.sessionId);
   if (!state?.ready || state.sending) return { state: 'pending' as const };
-  const requiredSeq = state.uncertainConfirmSeq.get(args.id);
-  if (requiredSeq !== undefined && state.lastCompletedReadSeq < requiredSeq)
-    return { state: 'pending' as const };
   const raw = state.doc.toJSON();
-  if (((raw.mq ?? []) as any[]).some((item) => item?.userTurnId === args.id))
+  if (((raw.mq ?? []) as any[]).some((item) => item?.userTurnId === args.id)) {
+    state.uncertainConfirmSeq.delete(args.id);
     return { state: 'queued' as const };
+  }
   const history = (raw.history ?? []) as any[];
   const index = history.findIndex((entry) => entry?.id === args.id);
-  if (index < 0)
-    // A late copy of the lost write must never share an id with the retry.
-    return { state: 'absent' as const, retryId: crypto.randomUUID() };
-  return {
-    state: 'uploaded' as const,
-    // Only the newest turn, still untouched by the machine, may need its pointer.
-    // Any client viewing the session marks it `seen`; only the machine moves it on.
-    undispatched:
-      ['pending', 'seen'].includes(history[index].status) &&
-      !history
-        .slice(index + 1)
-        .some((entry) => entry?.role === 'user' || entry?.role === 'assistant'),
-  };
+  if (index >= 0) {
+    state.uncertainConfirmSeq.delete(args.id);
+    return {
+      state: 'uploaded' as const,
+      // Only the newest turn, still untouched by the machine, may need its pointer.
+      // Any client viewing the session marks it `seen`; only the machine moves it on.
+      undispatched:
+        ['pending', 'seen'].includes(history[index].status) &&
+        !history
+          .slice(index + 1)
+          .some(
+            (entry) => entry?.role === 'user' || entry?.role === 'assistant',
+          ),
+    };
+  }
+  const requiredSeq = state.uncertainConfirmSeq.get(args.id);
+  if (requiredSeq !== undefined && state.lastCompletedReadSeq < requiredSeq) {
+    ensureConfirmTurnCatchup(state, requiredSeq);
+    return { state: 'pending' as const };
+  }
+  state.uncertainConfirmSeq.delete(args.id);
+  // A late copy of the lost write must never share an id with the retry.
+  return { state: 'absent' as const, retryId: crypto.randomUUID() };
 }
 export function unpack(bytes: Uint8Array) {
   return bytes[0] === 0x28 &&
@@ -2448,6 +2526,7 @@ export async function openSession(
             readAttempt(state, stage, async () => {
               teardownRepoRoom();
               try {
+                const attachSeq = ++state.nextReadSeq;
                 const joined = await raceWithAbort(
                   controller.signal,
                   repoSession!.joinSessionDoc(id),
@@ -2490,13 +2569,15 @@ export async function openSession(
                     repoSession?.clearRoomFailure?.(docRoomKey);
                     if (initialSynced) {
                       state.readAt = Date.now();
-                      state.lastCompletedReadSeq = Math.max(
-                        state.lastCompletedReadSeq,
-                        ++state.nextReadSeq,
-                      );
                       state.streamReady = true;
                       updateReadiness();
                       event(state.ready ? 'live' : 'syncing');
+                      if (state.uncertainConfirmSeq.size > 0) {
+                        const maxRequiredSeq = Math.max(
+                          ...state.uncertainConfirmSeq.values(),
+                        );
+                        ensureConfirmTurnCatchup(state, maxRequiredSeq);
+                      }
                     }
                   } else if (
                     status === 'reconnecting' ||
@@ -2603,6 +2684,10 @@ export async function openSession(
                 }
                 initialSynced = true;
                 state.readAt = Date.now();
+                state.lastCompletedReadSeq = Math.max(
+                  state.lastCompletedReadSeq,
+                  attachSeq,
+                );
               } catch (error) {
                 teardownRepoRoom();
                 throw error;
@@ -3001,10 +3086,12 @@ export async function openSession(
             state.repo = undefined;
             repoSession = undefined;
             void oldRepo.unloadSessionDoc(id);
+            let degradedBootstrapSeq = 0;
             const bootstrapData = await retrySessionRead(
               controller.signal,
               () =>
                 readAttempt(state, 'bootstrap', async () => {
+                  degradedBootstrapSeq = ++state.nextReadSeq;
                   state.client = await clientFor(`${workspace}:s:${id}`, () =>
                     sessionGrant(state),
                   );
@@ -3018,7 +3105,6 @@ export async function openSession(
               retryStream,
             );
             if (sessions.get(id) !== state || controller.signal.aborted) return;
-            state.readAt = Date.now();
             slice.reset();
             if (
               bootstrapData.snapshotOffset !== '-1' &&
@@ -3035,6 +3121,14 @@ export async function openSession(
                 return;
               const pending = consumeSyncOrYield(part.body);
               if (pending) await pending;
+            }
+            if (sessions.get(id) !== state || controller.signal.aborted) return;
+            state.readAt = Date.now();
+            if (bootstrapData.upToDate) {
+              state.lastCompletedReadSeq = Math.max(
+                state.lastCompletedReadSeq,
+                degradedBootstrapSeq,
+              );
             }
             offset = bootstrapData.nextOffset;
             cursor = bootstrapData.cursor;
@@ -3127,13 +3221,6 @@ export async function openSession(
           resync(state);
           return;
         }
-        state.readAt = Date.now();
-        if (next.result.upToDate) {
-          state.lastCompletedReadSeq = Math.max(
-            state.lastCompletedReadSeq,
-            readSeq,
-          );
-        }
         if (next.result.payload) {
           if (livePoll) {
             slice.reset();
@@ -3143,6 +3230,13 @@ export async function openSession(
           if (pending) await pending;
           if (sessions.get(id) !== state) return;
           changed = true;
+        }
+        state.readAt = Date.now();
+        if (next.result.upToDate) {
+          state.lastCompletedReadSeq = Math.max(
+            state.lastCompletedReadSeq,
+            readSeq,
+          );
         }
         if (next.result.nextOffset === offset && !next.result.upToDate)
           throw new Error('stalled_cursor');
@@ -4178,50 +4272,7 @@ export async function sendTurn(
       uncertain.add(id);
       const minSeq = ++state.nextReadSeq;
       state.uncertainConfirmSeq.set(id, minSeq);
-      const catchupSeq = ++state.nextReadSeq;
-      if (state.repo && !state.repo.destroyed()) {
-        void state.repo.transport
-          .syncDoc(`session-${state.id}`, state.doc, {
-            signal: state.controller.signal,
-          })
-          .then((synced) => {
-            if (sessions.get(state.id) !== state || !synced.ok) return;
-            state.readAt = Date.now();
-            state.lastCompletedReadSeq = Math.max(
-              state.lastCompletedReadSeq,
-              catchupSeq,
-            );
-            scheduleEmit(state, state.status);
-          })
-          .catch(() => {});
-      } else {
-        const catchupAbort = new AbortController();
-        const catchupTimer = setTimeout(() => catchupAbort.abort(), 15_000);
-        void syncRemoteSessionDoc(
-          state,
-          AbortSignal.any([state.controller.signal, catchupAbort.signal]),
-          () => {
-            if (sessions.get(state.id) !== state)
-              throw new Error('session_replaced');
-          },
-        )
-          .then((remote) => {
-            try {
-              if (sessions.get(state.id) !== state) return;
-              mergeConfirmedRemote(state, remote);
-              state.readAt = Date.now();
-              state.lastCompletedReadSeq = Math.max(
-                state.lastCompletedReadSeq,
-                catchupSeq,
-              );
-              scheduleEmit(state, state.status);
-            } finally {
-              remote.free();
-            }
-          })
-          .catch(() => {})
-          .finally(() => clearTimeout(catchupTimer));
-      }
+      ensureConfirmTurnCatchup(state, minSeq);
     }
     let reason = error instanceof Error ? error.message : 'send_failed';
     if (!writeStarted && sendSignal.aborted && !state.controller.signal.aborted)

@@ -331,3 +331,217 @@ test('Apply preserves boardId, agentRole, and mcpServerIds on a v0.119.0 schedul
   });
   assert.deepEqual(document.definition.mcpServerIds, ['docs']);
 });
+
+test('schedule_proposal aligns boardId, second same-machine Role instance, empty mcpServerIds, and default destination with desktop', async () => {
+  globalThis.__scheduleStreams = new Map();
+  globalThis.__notices = new Map();
+  const meta = new Flock('meta');
+  meta.set(['m', 'machine-m1'], {
+    name: 'Studio Mac',
+    ownerUserId: OWNER,
+    timeZone: 'Asia/Shanghai',
+  });
+  meta.set(['m', 'machine-m1', 'protocolCapabilities'], { schedules: 2 });
+  meta.set(['e', `session-${SESSION}`], true);
+  meta.set(['m', `session-${SESSION}`], {
+    machineId: 'm1',
+    agentConfigId: 'codex',
+    project: {
+      kind: 'local',
+      localProjectId: 'p1',
+      githubRepoFullName: 'acme/lody',
+    },
+  });
+  const machine = new Flock('m1');
+  machine.set(['agentConfig', 'codex'], {
+    id: 'codex',
+    name: 'Codex',
+    machineId: 'm1',
+    cliType: 'builtin',
+    agentType: 'codex',
+  });
+  machine.set(['agentConfig', 'claude-2'], {
+    id: 'claude-2',
+    name: 'Claude Secondary',
+    machineId: 'm1',
+    cliType: 'builtin',
+    agentType: 'claude',
+  });
+  const wsFlock = new Flock('ws');
+  wsFlock.set(['agentRole', 'role-multi'], {
+    v: 2,
+    id: 'role-multi',
+    ownerUserId: OWNER,
+    visibility: 'private',
+    name: 'Reviewer',
+    revision: 3,
+    createdAt: 1000,
+    updatedAt: 2000,
+    targets: [
+      {
+        id: 'inst-1',
+        machineId: 'm1',
+        agentConfigId: 'codex',
+        alias: 'primary',
+        runConfig: { modelId: 'gpt-5', modeId: 'agent-auto-review' },
+      },
+      {
+        id: 'inst-2',
+        machineId: 'm1',
+        agentConfigId: 'claude-2',
+        alias: 'secondary',
+        runConfig: {
+          modelId: 'claude-opus-4-6',
+          modeId: 'auto',
+          configOptionValues: { effort: 'high' },
+        },
+      },
+    ],
+  });
+
+  const handlers = {};
+  registerProposals({
+    channel: { handle: (name, fn) => (handlers[name] = fn) },
+    state: {
+      workspace: WS,
+      userId: OWNER,
+      metaReplica: { flock: meta },
+      workspaceReplica: { flock: wsFlock, synced: true, missing: false },
+      unhealthy: new Set(),
+      machineReplicas: new Map([['m1', machine]]),
+      catalogs: new Map(),
+    },
+    getGrant: grant,
+  });
+  const streams = scheduleStreams(WS, grant, new AbortController().signal);
+  const call = (name, extra = {}) =>
+    handlers[name]({
+      workspaceId: WS,
+      sessionId: SESSION,
+      ...NOTICE,
+      ...extra,
+    });
+
+  const proposalMeta = {
+    proposalId: 'prop-board-role-2',
+    boardId: 'bd_team_1',
+    mcpServerIds: [],
+    title: 'Board nightly audit',
+    prompt: 'Audit the board queue',
+    rule: { kind: 'daily', hour: 9, minute: 15 },
+    // destination intentionally omitted: desktop defaults board schedules to own_session.
+    target: {
+      agentRoleId: 'role-multi',
+      agentRoleInstanceId: 'inst-2',
+      machineId: 'm1',
+    },
+  };
+
+  // Protocol parser preserves boardId, explicit [], agentRoleInstanceId, and defaults destination to own_session.
+  const parsed = proposalOf('schedule_proposal', proposalMeta);
+  assert.deepEqual(parsed, {
+    kind: 'schedule',
+    boardId: 'bd_team_1',
+    mcpServerIds: [],
+    proposalId: 'prop-board-role-2',
+    title: 'Board nightly audit',
+    prompt: 'Audit the board queue',
+    rule: { kind: 'daily', hour: 9, minute: 15 },
+    destination: 'own_session',
+    target: {
+      agentRoleId: 'role-multi',
+      agentRoleInstanceId: 'inst-2',
+      machineId: 'm1',
+    },
+  });
+
+  globalThis.__notices.set(`${NOTICE.entryId}/${NOTICE.itemId}`, {
+    name: 'schedule_proposal',
+    meta: proposalMeta,
+  });
+  assert.deepEqual(await call('decideProposal', { decision: 'accept' }), {
+    outcome: 'created',
+    scheduleId: 'prop-board-role-2',
+  });
+
+  const { document } = await streams.read('prop-board-role-2');
+  assert.ok(document);
+  assert.equal(document.definition.boardId, 'bd_team_1');
+  assert.deepEqual(document.definition.agentRole, {
+    roleId: 'role-multi',
+    instanceId: 'inst-2',
+  });
+  assert.deepEqual(document.definition.agent, {
+    agentConfigId: 'claude-2',
+    modelId: 'claude-opus-4-6',
+    modeId: 'auto',
+    configOptionValues: { effort: 'high' },
+  });
+  assert.deepEqual(document.definition.mcpServerIds, []);
+  assert.deepEqual(document.definition.destination, {
+    kind: 'own_session',
+    epoch: 0,
+  });
+  assert.equal(
+    document.definition.project,
+    undefined,
+    'own_session schedules carry no project',
+  );
+  const { rows } = await streams.list();
+  const row = rows.find((entry) => entry.scheduleId === 'prop-board-role-2');
+  assert.ok(row);
+  assert.equal(row.boardId, 'bd_team_1');
+  assert.equal(row.agentRoleId, 'role-multi');
+  assert.equal(row.agentConfigId, 'claude-2');
+  assert.equal(
+    row.definitionFingerprint,
+    await runtime.scheduleDefinitionFingerprint(document),
+  );
+
+  // Explicit new_session overrides boardId default and keeps project.githubRepoFullName;
+  // absent mcpServerIds stays undefined (distinct from []).
+  const explicitNewMeta = {
+    proposalId: 'prop-board-new',
+    boardId: 'bd_team_1',
+    title: 'Board fresh run',
+    prompt: 'Run fresh',
+    rule: { kind: 'manual' },
+    destination: { kind: 'new_session' },
+    target: {
+      agentRoleId: 'role-multi',
+      agentRoleInstanceId: 'inst-2',
+    },
+  };
+  globalThis.__notices.set(`${NOTICE.entryId}/${NOTICE.itemId}`, {
+    name: 'schedule_proposal',
+    meta: explicitNewMeta,
+  });
+  assert.deepEqual(await call('decideProposal', { decision: 'accept' }), {
+    outcome: 'created',
+    scheduleId: 'prop-board-new',
+  });
+  const explicitDoc = (await streams.read('prop-board-new')).document;
+  assert.equal(explicitDoc.definition.boardId, 'bd_team_1');
+  assert.equal(explicitDoc.definition.mcpServerIds, undefined);
+  assert.deepEqual(explicitDoc.definition.destination, { kind: 'new_session' });
+  assert.deepEqual(explicitDoc.definition.project, {
+    kind: 'local',
+    localProjectId: 'p1',
+    githubRepoFullName: 'acme/lody',
+  });
+
+  // Omitting agentRoleInstanceId when a Role has two targets on the same machine must not guess.
+  globalThis.__notices.set(`${NOTICE.entryId}/${NOTICE.itemId}`, {
+    name: 'schedule_proposal',
+    meta: {
+      proposalId: 'prop-ambiguous-role',
+      title: 'Ambiguous role',
+      prompt: 'Should fail',
+      rule: { kind: 'manual' },
+      target: { agentRoleId: 'role-multi', machineId: 'm1' },
+    },
+  });
+  await assert.rejects(call('decideProposal', { decision: 'accept' }), {
+    message: 'schedule_target_unavailable',
+  });
+});

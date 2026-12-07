@@ -22,7 +22,6 @@ export type RuntimeState = {
   /** From `start`: the host provides native SQLite-backed LoroRepo storage. */
   nativeRepoStorage: boolean;
   metaReplica: MetaReplica | undefined;
-  metaReadAt?: number;
   presence: MachinePresence;
   getLiveSessionPresence?: (
     sessionId: string,
@@ -97,6 +96,15 @@ export type RuntimeContext = {
   closeTodayPages?: () => void;
   /** Starts syncing a newly created session stream while its metadata write completes. */
   warmSession?: (sessionId: string) => void;
+  /** Allocates a monotonic read sequence for `:meta` confirmation barriers. */
+  nextMetaReadSeq?: () => number;
+  /** Highest `:meta` read sequence whose remote sync has completed and imported. */
+  metaConfirmedReadSeq?: () => number;
+  /** Actively syncs `:meta` to the remote tail (coalesced) before declaring a creation absent. */
+  syncMetaForConfirmation?: (
+    workspaceId: string,
+    minSeq: number,
+  ) => Promise<void>;
 };
 
 export function scopedWorkspaceGrant(

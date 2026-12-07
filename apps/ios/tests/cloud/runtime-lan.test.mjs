@@ -20,8 +20,11 @@ async function harness(
     meta = new Flock('catalog'),
     history = new LoroDoc(),
     machine = new Flock('machine'),
+    onBootstrap,
     onRead,
     onAppend,
+    mockRepo,
+    waitSynced = true,
   } = {},
   t,
 ) {
@@ -32,6 +35,7 @@ async function harness(
     replies = new Map();
   let closed = false;
   const snapshot = meta.exportFile();
+  globalThis.__lanRuntimeRepo = mockRepo;
   globalThis.__lanRuntimeClient = class {
     constructor({ url }) {
       this.stream = decodeURIComponent(url).split('/ds/lody/')[1];
@@ -39,6 +43,13 @@ async function harness(
     async bootstrap() {
       if (closed) return new Promise(() => {});
       bootstraps.push(this.stream);
+      if (onBootstrap) {
+        const custom = await onBootstrap(
+          this.stream,
+          bootstraps.filter((s) => s === this.stream).length,
+        );
+        if (custom) return custom;
+      }
       let body = snapshot;
       if (this.stream.includes(':s:'))
         body = history.export({ mode: 'snapshot' });
@@ -124,7 +135,7 @@ async function harness(
           }));
           b.onLoad({ filter: /.*/, namespace: 'workspace-repo-stub' }, () => ({
             contents:
-              'export class WorkspaceRepoStorageError extends Error {}; export const workspaceRepoErrorCode = () => "unknown"; export const isWorkspaceRepoAvailable = () => false; export const isStreamNotFoundError = () => false; export const isWorkspaceRepoStorageError = () => false; export const openWorkspaceRepo = async () => { throw new Error("stub"); };',
+              'export class WorkspaceRepoStorageError extends Error {}; export const workspaceRepoErrorCode = () => "unknown"; export const isWorkspaceRepoAvailable = () => Boolean(globalThis.__lanRuntimeRepo); export const isStreamNotFoundError = () => false; export const isWorkspaceRepoStorageError = () => false; export const openWorkspaceRepo = async () => { if (!globalThis.__lanRuntimeRepo) throw new Error("stub"); return globalThis.__lanRuntimeRepo; };',
           }));
           b.onResolve({ filter: /^\.\/server-clock\.ts$/ }, () => ({
             path: 'clock',
@@ -170,6 +181,7 @@ async function harness(
   };
   t?.after(async () => {
     closed = true;
+    delete globalThis.__lanRuntimeRepo;
     await call('start', {
       workspaceId: 'closed',
       userId: 'local:hub',
@@ -178,8 +190,13 @@ async function harness(
     globalThis.BroadcastChannel = previousBroadcastChannel;
   });
   await call('hello', { protocol: 1, gen: 1 });
-  await call('start', { workspaceId: 'w', userId: 'local:hub', active: false });
-  await until(() => events.some((e) => e.method === 'synced'));
+  await call('start', {
+    workspaceId: 'w',
+    userId: 'local:hub',
+    active: false,
+    ...(mockRepo ? { nativeRepoStorage: true } : {}),
+  });
+  if (waitSynced) await until(() => events.some((e) => e.method === 'synced'));
   return { call, events, reads, bootstraps, appends };
 }
 
@@ -393,13 +410,17 @@ test('creation confirmation waits for a read issued after the uncertain attempt 
     agentType: 'codex',
   });
   machine.commit();
-  const waiting = [];
+  const livePolls = [];
+  const confirmReads = [];
   const f = await harness(
     {
       meta,
       machine,
-      onRead() {
-        return new Promise((resolve) => waiting.push(resolve));
+      onRead(request) {
+        return new Promise((resolve) => {
+          if (request.live === 'long-poll') livePolls.push(resolve);
+          else confirmReads.push(resolve);
+        });
       },
       onAppend: () => failure('timeout'),
     },
@@ -411,6 +432,7 @@ test('creation confirmation waits for a read issued after the uncertain attempt 
         e.method === 'agentProvidersChanged' && e.payload.machineId === 'm',
     ),
   );
+  await until(() => livePolls.length === 1);
   const sessionId = crypto.randomUUID();
   const args = {
     workspaceId: 'w',
@@ -424,30 +446,237 @@ test('creation confirmation waits for a read issued after the uncertain attempt 
   assert.equal((await f.call('createSession', args)).payload.state, 'unknown');
   const confirm = () =>
     f.call('confirmSessionCreation', { workspaceId: 'w', sessionId });
-  assert.deepEqual((await confirm()).payload, { state: 'pending' });
+
+  // Two concurrent confirmation calls for the same sessionId coalesce into one
+  // active non-live catch-up read.
+  const firstConfirm = confirm();
+  const secondConfirm = confirm();
+  await until(() => confirmReads.length === 1);
+  let settledEarly = false;
+  void firstConfirm.then(() => {
+    settledEarly = true;
+  });
+
+  // Resolving the delayed pre-attempt long-poll must never prove absence.
   const synced = f.events.filter((e) => e.method === 'synced').length;
-  waiting[0](ok({ nextOffset: '8', cursor: 'cursor-8', upToDate: true }));
+  livePolls[0](ok({ nextOffset: '8', cursor: 'cursor-8', upToDate: true }));
   await until(
     () =>
-      waiting.length === 2 &&
+      livePolls.length === 2 &&
       f.events.filter((e) => e.method === 'synced').length > synced,
   );
-  assert.deepEqual(
-    (await confirm()).payload,
-    { state: 'pending' },
+  await settle();
+  assert.equal(
+    settledEarly,
+    false,
     'the delayed old poll cannot prove absence',
   );
-  const syncedAfterFirst = f.events.filter((e) => e.method === 'synced').length;
-  waiting[1](ok({ nextOffset: '9', cursor: 'cursor-9', upToDate: true }));
-  await until(
-    () =>
-      f.events.filter((e) => e.method === 'synced').length > syncedAfterFirst,
+  assert.equal(
+    confirmReads.length,
+    1,
+    'concurrent confirmSessionCreation calls must coalesce into one read',
   );
-  assert.deepEqual((await confirm()).payload, { state: 'absent' });
+
+  // Once the post-attempt non-live confirmation read reaches upToDate, both settle to absent.
+  confirmReads[0](ok({ nextOffset: '9', cursor: 'cursor-9', upToDate: true }));
+  assert.deepEqual((await firstConfirm).payload, { state: 'absent' });
+  assert.deepEqual((await secondConfirm).payload, { state: 'absent' });
   assert.equal(
     (await f.call('createSession', args)).payload.state,
     'unknown',
     'proved absence releases the attempted creation ID',
   );
   assert.equal(f.appends.length, 2);
+});
+
+test('native repo creation confirmation resolves quiet catalogs via syncMetaOnce and ignores debounced pre-attempt publishes', async (t) => {
+  const meta = new Flock('repo-creation-meta');
+  const machine = new Flock('repo-creation-machine');
+  const wsFlock = new Flock('repo-creation-ws');
+  meta.set(['e', 'machine-m'], true);
+  meta.set(['m', 'machine-m'], { name: 'Fixture' });
+  meta.commit();
+  machine.set(['agentConfig', 'a'], {
+    id: 'a',
+    machineId: 'm',
+    name: 'Agent',
+    cliType: 'builtin',
+    agentType: 'codex',
+  });
+  machine.commit();
+
+  const syncMetaGates = [];
+  const makeSubscription = () => ({
+    status: 'joined',
+    onStatusChange(cb) {
+      cb('joined');
+      return () => {};
+    },
+    async waitFor() {
+      return { status: 'complete' };
+    },
+    unsubscribe() {},
+  });
+  const mockRepo = {
+    accountId: 'local:hub',
+    workspaceId: 'w',
+    gatewayBaseUrl: 'https://example.invalid',
+    storageBackend: 'native_sqlite',
+    repo: { getMeta: () => meta },
+    destroyed: () => false,
+    getRoomFailure: () => undefined,
+    clearRoomFailure: () => {},
+    async joinMeta() {
+      return { flock: meta, subscription: makeSubscription() };
+    },
+    async syncMetaOnce() {
+      const result = await new Promise((resolve) => {
+        syncMetaGates.push(resolve);
+      });
+      return { flock: meta, result };
+    },
+    async joinFlock(streamId) {
+      const flock = streamId.endsWith(':wf:workspace') ? wsFlock : machine;
+      return { flock, subscription: makeSubscription() };
+    },
+    async destroy() {},
+  };
+
+  const f = await harness(
+    {
+      meta,
+      machine,
+      mockRepo,
+      onAppend: () => failure('timeout'),
+    },
+    t,
+  );
+  await until(() =>
+    f.events.some(
+      (e) =>
+        e.method === 'agentProvidersChanged' && e.payload.machineId === 'm',
+    ),
+  );
+
+  // Case 1: quiet catalog (no SSE events) — concurrent confirms coalesce into
+  // one syncMetaOnce call and settle cleanly to absent instead of sticking in pending.
+  const quietSessionId = crypto.randomUUID();
+  const quietArgs = {
+    workspaceId: 'w',
+    sessionId: quietSessionId,
+    machineId: 'm',
+    agentConfigId: 'a',
+    userId: 'local:hub',
+    title: 'Quiet',
+    billingEntitlement: null,
+  };
+  assert.equal(
+    (await f.call('createSession', quietArgs)).payload.state,
+    'unknown',
+  );
+  const q1 = f.call('confirmSessionCreation', {
+    workspaceId: 'w',
+    sessionId: quietSessionId,
+  });
+  const q2 = f.call('confirmSessionCreation', {
+    workspaceId: 'w',
+    sessionId: quietSessionId,
+  });
+  await until(() => syncMetaGates.length === 1);
+  syncMetaGates.shift()({ ok: true });
+  assert.deepEqual((await q1).payload, { state: 'absent' });
+  assert.deepEqual((await q2).payload, { state: 'absent' });
+
+  // Case 2: unrelated meta change fires flock.subscribe right before createSession
+  // ends, so its 100ms debounced publish runs AFTER createSession ended. That
+  // stale debounced publish must never cause a premature absent verdict.
+  const debouncedSessionId = crypto.randomUUID();
+  meta.set(['m', 'machine-m', 'name'], 'Fixture Renamed Before Create');
+  meta.commit();
+  assert.equal(
+    (
+      await f.call('createSession', {
+        ...quietArgs,
+        sessionId: debouncedSessionId,
+        title: 'Debounced',
+      })
+    ).payload.state,
+    'unknown',
+  );
+  // Wait > 120ms so the 100ms debounced scheduleApply publish definitely runs first.
+  await new Promise((resolve) => setTimeout(resolve, 140));
+
+  const debouncedConfirm = f.call('confirmSessionCreation', {
+    workspaceId: 'w',
+    sessionId: debouncedSessionId,
+  });
+  let settledBeforeSync = false;
+  void debouncedConfirm.then(() => {
+    settledBeforeSync = true;
+  });
+  await until(() => syncMetaGates.length === 1);
+  assert.equal(
+    settledBeforeSync,
+    false,
+    '100ms debounced pre-attempt publish must not settle creation as absent',
+  );
+  // Hub actually persisted the session: syncMetaOnce imports it and confirm returns seen.
+  meta.set(['e', `session-${debouncedSessionId}`], true);
+  meta.set(['m', `session-${debouncedSessionId}`], {
+    title: 'Debounced',
+    machineId: 'm',
+    agentConfigId: 'a',
+    createdAt: new Date().toISOString(),
+  });
+  meta.commit();
+  syncMetaGates.shift()({ ok: true });
+  assert.deepEqual((await debouncedConfirm).payload, { state: 'seen' });
+});
+
+test('HTTP fallback retries after initial bootstrap catalog_limit and recovers once snapshot shrinks', async (t) => {
+  const meta = new Flock('compact-meta');
+  meta.set(['e', 'machine-m'], true);
+  meta.set(['m', 'machine-m'], { name: 'Compacted' });
+  meta.commit();
+  const compactSnapshot = meta.exportFile();
+  const oversizedSnapshot = new Uint8Array(16 * 1024 * 1024 + 1);
+  let metaBootstrapCount = 0;
+
+  const f = await harness(
+    {
+      meta,
+      waitSynced: false,
+      onBootstrap(stream) {
+        if (stream !== 'w:meta') return undefined;
+        metaBootstrapCount += 1;
+        return ok({
+          snapshotOffset: String(metaBootstrapCount),
+          snapshot: {
+            body:
+              metaBootstrapCount === 1 ? oversizedSnapshot : compactSnapshot,
+          },
+          updates: [],
+          nextOffset: String(metaBootstrapCount),
+          cursor: `cursor-${metaBootstrapCount}`,
+          upToDate: true,
+        });
+      },
+    },
+    t,
+  );
+
+  // First bootstrap hits catalog_limit and reports syncError, then backs off (2s)
+  // and retries automatically once the hub serves a compacted snapshot.
+  await until(() =>
+    f.events.some(
+      (e) => e.method === 'syncError' && e.payload.reason === 'catalog_limit',
+    ),
+  );
+  await until(
+    () =>
+      metaBootstrapCount >= 2 &&
+      f.events.some((e) => e.method === 'synced') &&
+      f.events.some((e) => e.method === 'catalog'),
+  );
+  assert.equal(metaBootstrapCount, 2);
 });

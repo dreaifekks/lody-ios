@@ -58,6 +58,13 @@ export const ScheduleDestinationSchema = z.discriminatedUnion('kind', [
     .strict(),
 ]);
 export type ScheduleDestination = z.infer<typeof ScheduleDestinationSchema>;
+export const DEFAULT_SCHEDULE_DESTINATION: ScheduleDestination = {
+  kind: 'new_session',
+};
+export const defaultScheduleDestination = (
+  boardId?: string,
+): ScheduleDestination =>
+  boardId ? { kind: 'own_session', epoch: 0 } : DEFAULT_SCHEDULE_DESTINATION;
 
 const SENSITIVE_OPTION_ID =
   /(?:api[_-]?key|auth|bearer|credential|password|passwd|secret|token)/i;

@@ -151,6 +151,8 @@ export function triggerOf(
 
 function projectRef(
   project: Project | undefined,
+  prior?: ScheduleProjectRef,
+  knownLocalRepoFullName?: string,
 ): ScheduleProjectRef | undefined {
   if (!project) return undefined;
   if (project.kind === 'github') {
@@ -163,10 +165,20 @@ function projectRef(
   const localProjectId = project.localProjectId?.trim() ?? '';
   if (!localProjectId) throw new Error('schedule_invalid');
   const branch = project.branch?.trim();
+  const priorRepo =
+    prior?.kind === 'local' && prior.localProjectId === localProjectId
+      ? prior.githubRepoFullName?.trim()
+      : undefined;
+  const githubRepoFullName =
+    project.repoFullName?.trim() ||
+    priorRepo ||
+    knownLocalRepoFullName?.trim() ||
+    undefined;
   return {
     kind: 'local',
     localProjectId,
     ...(branch ? { branch } : {}),
+    ...(githubRepoFullName ? { githubRepoFullName } : {}),
     ...(project.useWorktree !== undefined
       ? { useWorktree: project.useWorktree }
       : {}),
@@ -232,6 +244,24 @@ export function registerSchedules(ctx: RuntimeContext) {
       .get(row.machineId)
       ?.get(['localProject', key]) as Record<string, unknown> | undefined;
     return text(value?.name) || undefined;
+  };
+
+  const localProjectRepo = (
+    machineId: string,
+    localProjectId: string,
+  ): string | undefined => {
+    const known = state.knownProjects.find(
+      (entry) => entry.id === `${machineId}:local:${localProjectId}`,
+    )?.repoFullName;
+    if (known?.trim()) return known.trim();
+    const value = state.machineReplicas
+      .get(machineId)
+      ?.get(['localProject', localProjectId]) as
+      Record<string, unknown> | undefined;
+    const fromReplica =
+      text(value?.githubRepoFullName).trim() ||
+      text(value?.repoFullName).trim();
+    return fromReplica || undefined;
   };
 
   const sessionMetaOf = (meta: Flock, sessionId: string) => {
@@ -402,6 +432,9 @@ export function registerSchedules(ctx: RuntimeContext) {
       wire = {
         kind: 'local',
         localProjectId: project.localProjectId,
+        ...(project.githubRepoFullName
+          ? { repoFullName: project.githubRepoFullName }
+          : {}),
         ...(project.branch ? { branch: project.branch } : {}),
         ...(project.useWorktree !== undefined
           ? { useWorktree: project.useWorktree }
@@ -461,11 +494,20 @@ export function registerSchedules(ctx: RuntimeContext) {
         if (args.action === 'edit')
           previous = await repository.owned(scheduleId, actorId);
         check();
+        const knownLocalRepo =
+          draft.project?.kind === 'local' &&
+          draft.project.localProjectId?.trim()
+            ? localProjectRepo(
+                draft.machineId,
+                draft.project.localProjectId.trim(),
+              )
+            : undefined;
         const input = draftInput(
           draft,
           previous,
           host.timeZone ?? deviceTimeZone(),
           now,
+          knownLocalRepo,
         );
         await repository.save({
           scheduleId,
@@ -579,6 +621,7 @@ export function draftInput(
   previous: ScheduleDocument | undefined,
   zone: string,
   now: number,
+  knownLocalRepoFullName?: string,
 ): ScheduleDraftInput {
   const prior = previous?.definition;
   if (draft.prompt.length === 0) throw new Error('schedule_prompt_invalid');
@@ -607,8 +650,12 @@ export function draftInput(
         ? prior.destination
         : { kind: 'own_session', epoch: 0 };
   else destination = { kind: 'new_session' };
+  const priorProject =
+    prior?.machineId === draft.machineId ? prior.project : undefined;
   const project =
-    destination.kind === 'new_session' ? projectRef(draft.project) : undefined;
+    destination.kind === 'new_session'
+      ? projectRef(draft.project, priorProject, knownLocalRepoFullName)
+      : undefined;
   return {
     title: draft.title,
     prompt: draft.prompt,

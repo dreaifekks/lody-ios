@@ -1144,3 +1144,171 @@ test(
     assert.equal(events.at(-1).historyHasMore, false);
   },
 );
+
+test('HTTP fallback does not advance confirmation sequence before consumeSyncOrYield finishes importing frames', async (t) => {
+  let perfNow = 0;
+  let forceYieldOnImport = false;
+  const origPerfNow = performance.now.bind(performance);
+  t.mock.method(performance, 'now', () => {
+    if (!forceYieldOnImport) return origPerfNow();
+    perfNow += 20;
+    return perfNow;
+  });
+
+  const frameOf = (payload) => {
+    const out = new Uint8Array(4 + payload.length);
+    new DataView(out.buffer).setUint32(0, payload.length, false);
+    out.set(payload, 4);
+    return out;
+  };
+  const concatBytes = (...parts) => {
+    const total = parts.reduce((sum, part) => sum + part.length, 0);
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const part of parts) {
+      out.set(part, offset);
+      offset += part.length;
+    }
+    return out;
+  };
+
+  let failAppend = true;
+  let nextPollResolve;
+  let capturedTurnFrame;
+  let confirmCatchupResolve;
+  let pollCount = 0;
+  const baseDoc = new LoroDoc();
+  const baseSnap = baseDoc.export({ mode: 'snapshot' });
+
+  globalThis.__sessionClient = class {
+    async bootstrap() {
+      return {
+        ok: true,
+        result: {
+          snapshotOffset: '1',
+          snapshot: { body: baseSnap },
+          updates: [],
+          nextOffset: '1',
+          cursor: 'c1',
+          upToDate: true,
+        },
+      };
+    }
+    async readOnce(request) {
+      pollCount += 1;
+      if (!request.live) {
+        // Hold the background catchup read so only the main HTTP poll loop drives confirmation.
+        return new Promise((resolve) => {
+          confirmCatchupResolve = resolve;
+        });
+      }
+      return new Promise((resolve) => {
+        nextPollResolve = resolve;
+      });
+    }
+    async append({ part }) {
+      capturedTurnFrame = part.body;
+      if (failAppend) return { ok: false, result: { code: 'timeout' } };
+      return { ok: true, result: {} };
+    }
+  };
+
+  const runtime = await loadRuntime();
+  t.after(() => {
+    confirmCatchupResolve?.({ ok: false, result: { code: 'timeout' } });
+    runtime.stopSessions();
+    delete globalThis.__sessionClient;
+  });
+
+  const events = [];
+  await runtime.openSession(
+    's-yield',
+    'w1',
+    async () => ({ token: 'synthetic', gatewayBaseUrl: 'https://x.invalid' }),
+    (event) => {
+      if (event.session) events.push(JSON.parse(event.session));
+    },
+    async () => {},
+  );
+  await settled(() => events.at(-1)?.status === 'live' && nextPollResolve);
+
+  // Release the pre-attempt long-poll once sendTurn returns unknown so the next
+  // poll carries a post-attempt readSeq.
+  const preAttemptPoll = nextPollResolve;
+  nextPollResolve = undefined;
+  const turnId = '33333333-3333-4333-8333-333333333333';
+  const sent = await runtime.sendTurn({
+    sessionId: 's-yield',
+    id: turnId,
+    machineId: 'm1',
+    userId: 'u1',
+    text: 'multi-frame yield check',
+    cliType: 'builtin',
+    agentType: 'codex',
+  });
+  assert.equal(sent.state, 'unknown');
+  assert.ok(capturedTurnFrame);
+
+  preAttemptPoll({
+    ok: true,
+    result: { nextOffset: '2', cursor: 'c2', upToDate: true },
+  });
+  await settled(() => Boolean(nextPollResolve));
+
+  // Build a 2-frame payload: frame 1 is an unrelated commit, frame 2 is the delivered turn.
+  const other = new LoroDoc();
+  other.getMap('meta').set('tick', 1);
+  other.commit();
+  const fillerFrame = frameOf(other.export({ mode: 'update' }));
+  const combined = concatBytes(fillerFrame, capturedTurnFrame);
+
+  // Intercept the macrotask yield inside consumeSyncOrYield (MessageChannel/setTimeout)
+  // so we can call confirmTurn right while frame 2 is still waiting to import!
+  const verdictsDuringYield = [];
+  const origSetTimeout = globalThis.setTimeout;
+  let intercepted = false;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...rest) => {
+    if (forceYieldOnImport && ms === 0 && !intercepted) {
+      intercepted = true;
+      return origSetTimeout(
+        () => {
+          verdictsDuringYield.push(
+            runtime.confirmTurn({ sessionId: 's-yield', id: turnId }),
+          );
+          fn();
+        },
+        0,
+        ...rest,
+      );
+    }
+    return origSetTimeout(fn, ms, ...rest);
+  });
+
+  forceYieldOnImport = true;
+  const postAttemptPoll = nextPollResolve;
+  nextPollResolve = undefined;
+  postAttemptPoll({
+    ok: true,
+    result: {
+      payload: { body: combined },
+      nextOffset: '3',
+      cursor: 'c3',
+      upToDate: true,
+    },
+  });
+  await settled(
+    () =>
+      runtime.confirmTurn({ sessionId: 's-yield', id: turnId }).state ===
+      'uploaded',
+  );
+  forceYieldOnImport = false;
+  assert.ok(
+    verdictsDuringYield.length >= 1,
+    'expected consumeSyncOrYield to yield between frames',
+  );
+  assert.deepEqual(
+    verdictsDuringYield[0],
+    { state: 'pending' },
+    'confirmTurn must stay pending while consumeSyncOrYield is yielded mid-import',
+  );
+});

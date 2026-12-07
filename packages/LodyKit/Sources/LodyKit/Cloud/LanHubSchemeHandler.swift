@@ -10,7 +10,7 @@ final class LanHubSchemeHandler: NSObject, WKURLSchemeHandler {
   static func origin(_ invite: LanInvite) -> String { "\(scheme)://\(invite.id)" }
 
   private static let requestHeadersDropped: Set<String> = ["authorization", "proxy-authorization", "cookie", "host", "origin", "referer", "content-length", "connection", "transfer-encoding", "te", "trailer", "upgrade"]
-  private static let responseHeadersDropped: Set<String> = ["content-encoding", "content-length", "set-cookie", "transfer-encoding", "connection"]
+  private static let responseHeadersDropped: Set<String> = ["content-encoding", "set-cookie", "transfer-encoding", "connection"]
   private static let cors = ["Access-Control-Allow-Origin": "*", "Access-Control-Expose-Headers": "*"]
 
   private let invite: LanInvite
@@ -135,17 +135,39 @@ final class LanHubSchemeHandler: NSObject, WKURLSchemeHandler {
     task.didFinish()
   }
 
+  /// Keeps upstream `Content-Length` when `URLSession` delivers the body bytes
+  /// untransformed (no non-`identity` `Content-Encoding` or `Transfer-Encoding`),
+  /// so `workspace-repo.ts` can compare snapshot vs incremental catch-up sizes.
+  static func forwardResponseHeaders(_ upstreamHeaders: [AnyHashable: Any]) -> [String: String] {
+    var transformed = false
+    for (key, value) in upstreamHeaders {
+      guard let name = key as? String, let text = value as? String else { continue }
+      let lower = name.lowercased()
+      if lower == "content-encoding" || lower == "transfer-encoding" {
+        let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !normalized.isEmpty && normalized != "identity" {
+          transformed = true
+          break
+        }
+      }
+    }
+    var headers = Self.cors
+    for (key, value) in upstreamHeaders {
+      guard let name = key as? String, let text = value as? String else { continue }
+      let lower = name.lowercased()
+      if Self.responseHeadersDropped.contains(lower) { continue }
+      if transformed && lower == "content-length" { continue }
+      headers[name] = text
+    }
+    return headers
+  }
+
   /// Task identifiers restart with each session, so a replaced session's late callbacks are ignored.
   fileprivate func received(_ response: URLResponse, for task: URLSessionTask, in session: URLSession) -> Bool {
     guard session === self.session,
           let schemeTask = pending[task.taskIdentifier], let url = schemeTask.request.url else { return false }
     let upstream = response as? HTTPURLResponse
-    var headers = Self.cors
-    for (key, value) in upstream?.allHeaderFields ?? [:] {
-      guard let name = key as? String, let text = value as? String,
-            !Self.responseHeadersDropped.contains(name.lowercased()) else { continue }
-      headers[name] = text
-    }
+    let headers = Self.forwardResponseHeaders(upstream?.allHeaderFields ?? [:])
     let forwarded = HTTPURLResponse(url: url, statusCode: upstream?.statusCode ?? 502,
       httpVersion: "HTTP/1.1", headerFields: headers)
     schemeTask.didReceive(forwarded ?? response)

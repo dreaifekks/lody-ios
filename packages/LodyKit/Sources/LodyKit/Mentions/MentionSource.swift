@@ -189,7 +189,7 @@ final class MentionCatalogStore {
     let rows: [[String: Any]] = ChatMentionItem.categories.filter { category in
       switch category {
       case "file", "skill", "session", "role": return true
-      case "shortcut": return !LanInvite.isWorkspace(source.workspaceId) && commands.contains(where: Self.isShortcut)
+      case "shortcut": return commands.contains(where: Self.isShortcut)
       case "cmd": return failed.contains(category) || commands.contains { !Self.isShortcut($0) }
       default: return failed.contains(category) || shown(category)?.incomplete == true || shown(category)?.items.isEmpty == false
       }

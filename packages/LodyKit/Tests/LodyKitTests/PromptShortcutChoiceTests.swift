@@ -132,4 +132,22 @@ final class PromptShortcutChoiceTests: XCTestCase {
     XCTAssertEqual(input.text, "Review ")
     XCTAssertEqual(input.markdown, "/shortcut:review ")
   }
+
+  func testLanWorkspaceIncludesPromptShortcutsCategoryForAtTrigger() async throws {
+    let shortcut = RuntimeContract.MentionCatalogItemsItem(
+      path: "review", name: "/shortcut:review", kind: .cmd,
+      subtitle: "Review", insertText: "/shortcut:review", revision: "r1"
+    )
+    let service = MentionService { _, category in
+      if category == "cmd" {
+        return RuntimeContract.MentionCatalog(items: [shortcut], truncated: false, incomplete: false)
+      }
+      return RuntimeContract.MentionCatalog(items: [], truncated: false, incomplete: false)
+    }
+    let store = MentionCatalogStore(source: MentionSource(workspaceId: "lw_test_hub"), service: service)
+    _ = try await store.load("cmd")
+    let raw = try JSONSerialization.jsonObject(with: Data(store.composerItemsJSON().utf8)) as? [[String: Any]] ?? []
+    let categories = raw.filter { ($0["kind"] as? String) == "category" }.compactMap { $0["path"] as? String }
+    XCTAssertTrue(categories.contains("shortcut"), "LAN workspaces should show the Prompt Shortcuts category under @")
+  }
 }

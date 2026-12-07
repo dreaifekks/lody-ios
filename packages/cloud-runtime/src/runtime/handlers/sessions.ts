@@ -63,7 +63,11 @@ export function registerSessions(
 ) {
   const { channel, state, getGrant } = ctx;
   let creating = false;
-  const creationEnded = new Map<string, number>();
+  const creationEndedSeq = new Map<string, number>();
+  const creationConfirms = new Map<
+    string,
+    Promise<{ state: 'seen' | 'absent' | 'pending' | 'not_ready' }>
+  >();
   function metaWrite(args: { workspaceId: string }, healthy = false) {
     if (
       args.workspaceId !== state.workspace ||
@@ -348,6 +352,12 @@ export function registerSessions(
       return { state: 'rejected' };
     } finally {
       creating = false;
+      if (ctx.nextMetaReadSeq) {
+        creationEndedSeq.set(
+          `${args.workspaceId}\0${args.sessionId}`,
+          ctx.nextMetaReadSeq(),
+        );
+      }
     }
   });
   channel.handle('createSession', async (args) => {
@@ -451,26 +461,69 @@ export function registerSessions(
       return { state: 'rejected' };
     } finally {
       creating = false;
-      creationEnded.set(args.sessionId, Date.now());
+      if (ctx.nextMetaReadSeq) {
+        creationEndedSeq.set(
+          `${args.workspaceId}\0${args.sessionId}`,
+          ctx.nextMetaReadSeq(),
+        );
+      }
     }
   });
-  channel.handle('confirmSessionCreation', (args) => {
-    if (
-      args.workspaceId !== state.workspace ||
-      !state.metaReplica ||
-      state.unhealthy.size
-    )
-      return { state: 'not_ready' };
-    if (creating) return { state: 'pending' };
-    if (
-      state.metaReplica.flock.get(['e', `session-${args.sessionId}`]) !==
-      undefined
-    )
-      return { state: 'seen' };
-    if ((state.metaReadAt ?? 0) <= (creationEnded.get(args.sessionId) ?? 0))
-      return { state: 'pending' };
-    forgetCreation(args.sessionId);
-    return { state: 'absent' };
+  channel.handle('confirmSessionCreation', async (args) => {
+    const key = `${args.workspaceId}\0${args.sessionId}`;
+    const checkNow = ():
+      | { state: 'not_ready' | 'pending' | 'seen' | 'absent' }
+      | { state: 'needs_sync'; requiredSeq: number } => {
+      if (
+        args.workspaceId !== state.workspace ||
+        !state.metaReplica ||
+        state.unhealthy.size
+      )
+        return { state: 'not_ready' };
+      if (creating) return { state: 'pending' };
+      if (
+        state.metaReplica.flock.get(['e', `session-${args.sessionId}`]) !==
+        undefined
+      ) {
+        creationEndedSeq.delete(key);
+        return { state: 'seen' };
+      }
+      const requiredSeq = creationEndedSeq.get(key);
+      const confirmedSeq = ctx.metaConfirmedReadSeq?.() ?? 0;
+      if (requiredSeq !== undefined && confirmedSeq < requiredSeq) {
+        return { state: 'needs_sync', requiredSeq };
+      }
+      if (
+        requiredSeq === undefined &&
+        ctx.metaConfirmedReadSeq &&
+        confirmedSeq <= 0
+      ) {
+        return { state: 'needs_sync', requiredSeq: 1 };
+      }
+      creationEndedSeq.delete(key);
+      forgetCreation(args.sessionId);
+      return { state: 'absent' };
+    };
+    const initial = checkNow();
+    if (initial.state !== 'needs_sync') return initial;
+    const existing = creationConfirms.get(key);
+    if (existing) return existing;
+    const run = (async (): Promise<{
+      state: 'seen' | 'absent' | 'pending' | 'not_ready';
+    }> => {
+      if (ctx.syncMetaForConfirmation) {
+        await ctx.syncMetaForConfirmation(
+          args.workspaceId,
+          initial.requiredSeq,
+        );
+      }
+      const after = checkNow();
+      return after.state === 'needs_sync' ? { state: 'pending' } : after;
+    })().finally(() => {
+      if (creationConfirms.get(key) === run) creationConfirms.delete(key);
+    });
+    creationConfirms.set(key, run);
+    return run;
   });
   channel.handle('confirmSessionTurn', async (args) => {
     if (

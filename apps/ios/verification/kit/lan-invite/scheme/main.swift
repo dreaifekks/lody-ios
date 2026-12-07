@@ -26,6 +26,15 @@ import Foundation
                     origin + "/ds/lody/x#fragment", origin + "/api/time#fragment"] {
       assert(LanHubSchemeHandler.forward(URL(string: address)!, invite: invite) == nil, address)
     }
-    print("PASS: owned Streams origin, authenticated /api/time forwarding, path traversal and foreign-origin rejection")
+    let rawHeaders = LanHubSchemeHandler.forwardResponseHeaders(["Content-Length": "12345", "Set-Cookie": "x=1"])
+    assert(rawHeaders["Content-Length"] == "12345", "untransformed response keeps Content-Length")
+    assert(rawHeaders["Set-Cookie"] == nil)
+    let identityHeaders = LanHubSchemeHandler.forwardResponseHeaders(["Content-Encoding": "identity", "Content-Length": "99"])
+    assert(identityHeaders["Content-Length"] == "99", "identity encoding keeps Content-Length")
+    assert(identityHeaders["Content-Encoding"] == nil)
+    let gzipHeaders = LanHubSchemeHandler.forwardResponseHeaders(["Content-Encoding": "gzip", "Content-Length": "50"])
+    assert(gzipHeaders["Content-Length"] == nil, "gzip response drops Content-Length")
+    assert(gzipHeaders["Content-Encoding"] == nil)
+    print("PASS: owned Streams origin, authenticated /api/time forwarding, Content-Length handling, path traversal and foreign-origin rejection")
   }
 }

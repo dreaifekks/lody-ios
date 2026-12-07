@@ -25,6 +25,7 @@ import {
 } from '../../protocol/proposals.ts';
 import {
   canonicalScheduleJson,
+  defaultScheduleDestination,
   deviceTimeZone,
   type ScheduleDestination,
   type ScheduleDocument,
@@ -126,10 +127,12 @@ function projectOf(value: unknown): ScheduleProjectRef | undefined {
     const localProjectId = text(value.localProjectId);
     if (!localProjectId) return undefined;
     const branch = text(value.branch);
+    const githubRepoFullName = text(value.githubRepoFullName);
     return {
       kind: 'local',
       localProjectId,
       ...(branch ? { branch } : {}),
+      ...(githubRepoFullName ? { githubRepoFullName } : {}),
       ...(typeof value.useWorktree === 'boolean'
         ? { useWorktree: value.useWorktree }
         : {}),
@@ -304,17 +307,35 @@ export function registerProposals(ctx: RuntimeContext) {
       role = readRole(roleRow, named.agentRoleId);
       if (!role || !readableRole(role, userId))
         throw new Error('schedule_target_unavailable');
-      // A Role on several machines runs on the named one, else the conversation's; never guessed.
-      let machineId = named.machineId;
-      if (!machineId && role.targets.length === 1)
-        machineId = role.targets[0]!.machineId;
-      else if (
-        !machineId &&
-        role.targets.some((entry) => entry.machineId === sessionMachine)
-      )
-        machineId = sessionMachine;
-      roleTarget = role.targets.find((entry) => entry.machineId === machineId);
-      if (!roleTarget) throw new Error('schedule_target_unavailable');
+      if (proposal.destination === 'existing_session')
+        throw new Error('schedule_target_unavailable');
+      // Align with desktop `selectAgentRoleInstance`: honor an explicit instance
+      // id first, otherwise require an unambiguous single target on the resolved
+      // machine (never silently picking the first target of a multi-target Role).
+      if (named.agentRoleInstanceId) {
+        const candidate = role.targets.find(
+          (entry) => entry.id === named.agentRoleInstanceId,
+        );
+        if (
+          !candidate ||
+          (named.machineId && named.machineId !== candidate.machineId)
+        )
+          throw new Error('schedule_target_unavailable');
+        roleTarget = candidate;
+      } else {
+        const targetMachineId = named.machineId;
+        if (
+          !targetMachineId &&
+          new Set(role.targets.map((entry) => entry.machineId)).size > 1
+        )
+          throw new Error('schedule_target_unavailable');
+        const matches = role.targets.filter(
+          (entry) => !targetMachineId || entry.machineId === targetMachineId,
+        );
+        if (matches.length !== 1)
+          throw new Error('schedule_target_unavailable');
+        roleTarget = matches[0];
+      }
     }
     const agentConfigId =
       roleTarget?.agentConfigId ??
@@ -389,8 +410,12 @@ export function registerProposals(ctx: RuntimeContext) {
           value !== undefined && value !== null && !sensitiveRoleOption(key),
       ),
     );
-    let destination: ScheduleDestination = { kind: 'new_session' };
-    if (proposal.destination === 'own_session')
+    let destination: ScheduleDestination = defaultScheduleDestination(
+      proposal.boardId,
+    );
+    if (proposal.destination === 'new_session')
+      destination = { kind: 'new_session' };
+    else if (proposal.destination === 'own_session')
       destination = { kind: 'own_session', epoch: 0 };
     else if (proposal.destination === 'existing_session')
       destination = {
@@ -443,6 +468,20 @@ export function registerProposals(ctx: RuntimeContext) {
         } as Parameters<
           ReturnType<typeof scheduleRepository>['save']
         >[0]['draft']['agent'],
+        ...(proposal.boardId ? { boardId: proposal.boardId } : {}),
+        ...(role
+          ? {
+              agentRole: {
+                roleId: role.id,
+                ...(named.agentRoleInstanceId
+                  ? { instanceId: named.agentRoleInstanceId }
+                  : {}),
+              },
+            }
+          : {}),
+        ...(proposal.mcpServerIds !== undefined
+          ? { mcpServerIds: proposal.mcpServerIds }
+          : {}),
         ...(project ? { project } : {}),
         destination,
         trigger,

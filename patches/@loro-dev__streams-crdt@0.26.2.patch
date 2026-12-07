@@ -2,7 +2,7 @@ diff --git a/dist/loro.js b/dist/loro.js
 index eeb8d36500f02ca737098f9eba1c7665213eea8f..a59966d26cf153f82896d038f79a1c049d7b49fa 100644
 --- a/dist/loro.js
 +++ b/dist/loro.js
-@@ -183,6 +183,35 @@ const replicaUnresolved = /* @__PURE__ */ new WeakMap();
+@@ -183,6 +183,41 @@ const replicaUnresolved = /* @__PURE__ */ new WeakMap();
  * const transport = new StreamsCrdt({ streamUrl, adapter, auth });
  * ```
  */
@@ -15,7 +15,13 @@ index eeb8d36500f02ca737098f9eba1c7665213eea8f..a59966d26cf153f82896d038f79a1c04
 +		if (currentVersion.length() === 0) return doc.import(snapshot);
 +		let isFastSnapshot = false;
 +		try {
-+			isFastSnapshot = decodeImportBlobMeta(snapshot, false).mode === "snapshot";
++			const meta = decodeImportBlobMeta(snapshot, false);
++			try {
++				isFastSnapshot = meta.mode === "snapshot";
++			} finally {
++				meta.partialStartVersionVector?.free?.();
++				meta.partialEndVersionVector?.free?.();
++			}
 +		} catch {
 +			isFastSnapshot = false;
 +		}
@@ -38,7 +44,7 @@ index eeb8d36500f02ca737098f9eba1c7665213eea8f..a59966d26cf153f82896d038f79a1c04
  function createLoroDocAdapter(doc) {
  	if (typeof doc.exportPendingUpdates !== "function" && !warnedMissingPendingObservation) {
  		warnedMissingPendingObservation = true;
-@@ -213,7 +242,7 @@ function createLoroDocAdapter(doc) {
+@@ -213,7 +248,7 @@ function createLoroDocAdapter(doc) {
  		applySnapshot: (snapshot) => {
  			assertDocAttached(doc);
  			refreshAppliedSpans(doc, tracker);

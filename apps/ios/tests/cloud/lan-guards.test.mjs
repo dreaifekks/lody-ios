@@ -848,3 +848,76 @@ test('Prompt Shortcuts save, list in slash mentions, and expand on sendTurn unde
     'Please review the diff carefully',
   );
 });
+
+test('askGitState retries automatically after mid-flight timeout when the machine reconnects', async (t) => {
+  const meta = new Flock('git-retry-meta');
+  meta.set(['e', 'machine-m1'], true);
+  meta.set(['m', 'machine-m1'], { name: 'Flaky Mac' });
+  meta.commit();
+
+  const m1Flock = new Flock('mf-m1');
+  m1Flock.set(['localProject', 'p-retry'], {
+    id: 'p-retry',
+    name: 'RetryRepo',
+    path: '/tmp/retry',
+  });
+  m1Flock.commit();
+
+  let rpcAttempt = 0;
+  const f = await lanRuntimeHarness(
+    {
+      meta,
+      machines: new Map([['m1', m1Flock]]),
+      onMachineRpc({ machineId, method, params }) {
+        assert.equal(method, 'local-project/git-state');
+        assert.equal(machineId, 'm1');
+        assert.equal(params.localProjectId, 'p-retry');
+        rpcAttempt += 1;
+        if (rpcAttempt === 1) {
+          return Promise.reject(new Error('timeout'));
+        }
+        return {
+          result: {
+            success: true,
+            state: { git: true, githubRepoFullName: 'acme/recovered' },
+          },
+        };
+      },
+    },
+    t,
+  );
+
+  await until(() => {
+    const latest = f.events.filter((e) => e.method === 'catalog').at(-1);
+    const catalog = latest ? JSON.parse(latest.payload.catalog) : undefined;
+    return catalog?.projects?.some((p) => p.id === 'm1:local:p-retry');
+  });
+
+  // Machine comes online: first git-state RPC times out.
+  f.emitPresence({ state: 'live', onlineMachineIds: ['m1'] });
+  await until(() => rpcAttempt === 1);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+
+  // While continuously online within cooldown, publish must not hammer the machine.
+  await f.call('setActive', { active: true });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(rpcAttempt, 1, 'failure cooldown must avoid tight retry loops');
+
+  // Machine goes offline then reconnects: cooldown clears and git-state retries automatically.
+  f.emitPresence({ state: 'live', onlineMachineIds: [] });
+  f.emitPresence({ state: 'live', onlineMachineIds: ['m1'] });
+  await until(() => rpcAttempt === 2);
+  await until(() => {
+    const latest = f.events.filter((e) => e.method === 'catalog').at(-1);
+    const catalog = latest ? JSON.parse(latest.payload.catalog) : undefined;
+    return catalog?.projects?.some(
+      (p) => p.id === 'm1:local:p-retry' && p.repoFullName === 'acme/recovered',
+    );
+  });
+
+  // Confirmed success enters resolved state: later bounce must not re-query.
+  f.emitPresence({ state: 'live', onlineMachineIds: [] });
+  f.emitPresence({ state: 'live', onlineMachineIds: ['m1'] });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(rpcAttempt, 2);
+});
