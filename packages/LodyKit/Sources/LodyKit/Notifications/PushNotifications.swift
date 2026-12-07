@@ -119,9 +119,18 @@ final class PushNotifications: NSObject, OSNotificationClickListener, OSNotifica
       clicks.identify(nil)
       visibleRoute = ""
       clearDelivered()
-      activityTokens.configure(nil)
+      cancelOneSignalActivitySync()
+      activityTokens.reconcile(
+        provider: nil,
+        authorized: false,
+        registered: false,
+        session: nil,
+        registrationEpoch: registration.registrationEpoch
+      )
       registration.identify(user: nil, credential: nil)
       selectedProvider = nil
+      configured = false
+      registered = false
       if sdkStarted {
         OneSignal.User.pushSubscription.optOut()
         OneSignal.logout()
@@ -178,7 +187,7 @@ final class PushNotifications: NSObject, OSNotificationClickListener, OSNotifica
   /// Register a newly started Live Activity with OneSignal so tokens emitted after
   /// `Activity.request` still land even if the user immediately backgrounds or locks the phone.
   func registerLiveActivity(_ activity: Activity<LodyConversationLiveActivityAttributes>) {
-    guard ConversationActivities.supported,
+    guard !lanMode, ConversationActivities.supported,
           sdkStarted,
           registration.provider == .oneSignal,
           registration.authorized,

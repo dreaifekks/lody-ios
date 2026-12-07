@@ -109,7 +109,7 @@ def resolve_product(command):
 def generate_assets():
     progress('native assets')
     result = subprocess.run(
-        ['pnpm', 'native:assets'], cwd=ROOT, capture_output=True, text=True
+        ['pnpm', '--filter', '@lody-ios/ios', 'native:assets'], cwd=ROOT, capture_output=True, text=True
     )
     if result.returncode != 0:
         raise SystemExit(result.stdout + result.stderr)

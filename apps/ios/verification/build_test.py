@@ -161,6 +161,18 @@ class NativeBuildTests(unittest.TestCase):
         self.assertIn('ONLY_ACTIVE_ARCH=YES', command)
         self.assertFalse(any('CODE_SIGNING_ALLOWED' in value for value in command))
 
+    def test_generate_assets_targets_the_ios_workspace_package(self):
+        build = load('build')
+        completed = subprocess.CompletedProcess([], 0, '', '')
+        with patch.object(build.subprocess, 'run', return_value=completed) as run_mock:
+            build.generate_assets()
+        run_mock.assert_called_once_with(
+            ['pnpm', '--filter', '@lody-ios/ios', 'native:assets'],
+            cwd=build.ROOT,
+            capture_output=True,
+            text=True,
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

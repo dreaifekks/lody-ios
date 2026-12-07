@@ -21,12 +21,17 @@ ui.wait(lambda items: not any(i.get('AXUniqueId') == 'onboarding-sheet' for i in
 ui.open_case('settings-baseline-lan')
 ui.element('settings-baseline-ready')
 # Visit every part of the native list with UIKit pan gestures.
+seen_shortcuts = False
 for index in range(4):
     items = ui.state()
+    ids = {i.get('AXUniqueId') for i in items}
     forbidden = {'workspace-general', 'workspace-members', 'project-visibility', 'github-settings', 'ai-usage', 'published-shares'}
-    assert not forbidden.intersection(i.get('AXUniqueId') for i in items), items
+    assert not forbidden.intersection(ids), items
+    if 'prompt-shortcuts' in ids:
+        seen_shortcuts = True
     ui.capture(f'lan-settings-{index}')
     ui.axe('drag', '--start-x', '200', '--start-y', '620', '--end-x', '200', '--end-y', '280', '--duration', '.4')
+assert seen_shortcuts, 'Prompt Shortcuts must stay visible in LAN mode'
 
 # Both app hosts use the real shared composer with an injected LAN policy.
 for scene, input_id in [('session-preview-lan', 'session-input'), ('create-lan', 'create-session-input')]:
@@ -34,13 +39,14 @@ for scene, input_id in [('session-preview-lan', 'session-input'), ('create-lan',
     ui.element(input_id)
     ui.axe('tap', '--id', input_id)
     ui.axe('type', 'Offline LAN text draft')
-    assert not any(i.get('AXUniqueId') == 'session-attach' for i in ui.state()), scene
+    assert any(i.get('AXUniqueId') == 'session-attach' for i in ui.state()), scene
     assert 'Offline LAN text draft' in (ui.element(input_id).get('AXValue') or ''), scene
     ui.capture(scene)
     back = [i for i in ui.state() if i.get('AXUniqueId') == 'BackButton']
     if back:
         ui.axe('tap', '--id', 'BackButton')
     else:
-        close = next(i for i in ui.state() if i.get('AXLabel') == catalog.system('close'))
+        close_labels = {catalog.system('close'), catalog.text('accessibility.closeSheet', title=catalog.text('create.title'))}
+        close = next(i for i in ui.state() if i.get('AXLabel') in close_labels)
         frame = close['frame']
         ui.axe('tap', '-x', str(frame['x'] + frame['width'] / 2), '-y', str(frame['y'] + frame['height'] / 2))

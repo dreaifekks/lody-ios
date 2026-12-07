@@ -104,8 +104,8 @@ ui.wait(lambda items: any(i.get('AXUniqueId') == 'schedule:daily-review'
                          and 'Cached daily review' not in str(i.get('AXLabel')) for i in items),
         'Fresh list did not replace the cached row')
 ui.element('workspace-menu')
-ui.element('schedules-section:attention')
-list_element('schedules-section:running')
+ui.element('schedules-section:tasks')
+list_element('schedules-section:messages')
 list_element('schedule:nightly-build')
 # Status in words; only the blocked task is tinted and names its reason.
 assert text('state.blocked') in row_text('schedule:nightly-build')
@@ -248,13 +248,24 @@ ui.element('home-schedules-list')
 labeled(created_name)
 ui.capture('schedule-created')
 
+# Ended schedules stay hidden until Show finished is enabled in the view menu.
+assert not any(i.get('AXUniqueId') == 'schedule:launch-once' for i in ui.state())
+labeled(catalog.text('inbox.settings.section.view'))
+ui.axe('tap', '--label', catalog.text('inbox.settings.section.view'), '--post-delay', '.5')
+labeled(text('view.showFinished'))
+ui.axe('tap', '--label', text('view.showFinished'), '--post-delay', '.6')
 # Delete always confirms.
 open_schedule('schedule:launch-once')
 list_element('schedule-delete', editor=True)
 ui.axe('tap', '--id', 'schedule-delete', '--post-delay', '.6')
 labeled(text('deleteTitle').replace('%@', 'Launch announcement'))
 ui.capture('schedule-delete-confirm')
-ui.axe('tap', '--label', text('delete'), '--post-delay', '1')
+confirm = ui.wait(lambda items: next((i for i in items if i.get('type') == 'Button'
+                                      and i.get('AXLabel') == text('delete')
+                                      and i.get('AXUniqueId') != 'schedule-delete'), None),
+                  'Delete confirmation button missing')
+frame = confirm['frame']
+ui.axe('tap', '-x', str(frame['x'] + frame['width'] / 2), '-y', str(frame['y'] + frame['height'] / 2), '--post-delay', '1')
 ui.element('home-schedules-list')
 ui.wait(lambda items: not any(i.get('AXUniqueId') == 'schedule:launch-once' for i in items), 'Deleted schedule stayed listed')
 print('PASS: Schedules tab lists sections with worded states, optimistic pause/resume rollback before reconciliation, account/workspace-isolated SQLite list on first open through pending/failed refresh and live replacement, cached detail through pending/failed refresh, swipe pause, read-only and unsupported rules, create and confirmed delete. Offline fixture; visual review required.')

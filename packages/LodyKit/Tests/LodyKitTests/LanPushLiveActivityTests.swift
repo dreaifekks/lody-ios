@@ -99,7 +99,7 @@ final class LanPushLiveActivityTests: XCTestCase {
     let run = state.items[1]
     XCTAssertEqual(run.status, .running)
     XCTAssertEqual(run.machineName, "devNuc")
-    XCTAssertEqual(run.agentLogoKind, "antigravity-acp")
+    XCTAssertEqual(run.agentLogoKind, "antigravity")
     XCTAssertEqual(run.agentLogoText, "AG")
     XCTAssertEqual(run.updatedAtLabel, "")
     XCTAssertEqual(run.startedAt, nowMs - 30_000)
