@@ -23,7 +23,7 @@ ui.element('settings-baseline-ready')
 # Visit every part of the native list with UIKit pan gestures.
 for index in range(4):
     items = ui.state()
-    forbidden = {'workspace-general', 'prompt-shortcuts', 'project-visibility', 'github-settings', 'ai-usage', 'published-shares'}
+    forbidden = {'workspace-general', 'workspace-members', 'project-visibility', 'github-settings', 'ai-usage', 'published-shares'}
     assert not forbidden.intersection(i.get('AXUniqueId') for i in items), items
     ui.capture(f'lan-settings-{index}')
     ui.axe('drag', '--start-x', '200', '--start-y', '620', '--end-x', '200', '--end-y', '280', '--duration', '.4')

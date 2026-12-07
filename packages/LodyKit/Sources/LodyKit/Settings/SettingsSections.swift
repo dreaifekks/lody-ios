@@ -54,7 +54,7 @@ enum SettingsSections {
       row("ai-usage", text("aiUsage.title"), image: "chart.bar.xaxis"),
     ]
     if lan {
-      let cloudRows: Set<String> = ["workspace-general", "workspace-members", "prompt-shortcuts", "project-visibility", "github-settings", "ai-usage", "published-shares"]
+      let cloudRows: Set<String> = ["workspace-general", "workspace-members", "project-visibility", "github-settings", "ai-usage", "published-shares"]
       rows.removeAll { cloudRows.contains($0.id) }
     }
     // Only trouble needs a footer; a live workspace stays quiet.

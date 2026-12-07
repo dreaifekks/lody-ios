@@ -186,7 +186,7 @@ enum LodyNativePages {
 
   static func make(_ id: String, params: String?) -> UIViewController? {
     if AuthSession.shared.snapshot.account?.lan != nil,
-       ["ai-usage", "project-visibility", "github-settings", "prompt-shortcuts", "workspace-editor", "workspace-members", "published-shares", "session-share"].contains(id) { return nil }
+       ["ai-usage", "project-visibility", "github-settings", "workspace-editor", "workspace-members", "published-shares", "session-share"].contains(id) { return nil }
     let object = params.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) } as? [String: Any]
     return factories[id]?(object ?? [:])
   }

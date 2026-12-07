@@ -538,10 +538,14 @@ test('an MCP preparation deadline is retryable without promoting permission or s
   let failure;
   let controller;
   let expired = false;
+  let abortInBootstrap = false;
   t.mock.method(globalThis.__mcpClient.prototype, 'bootstrap', async () => {
-    controller.abort(
-      new DOMException('fixture', expired ? 'TimeoutError' : 'AbortError'),
-    );
+    if (abortInBootstrap) {
+      controller.abort(
+        new DOMException('fixture', expired ? 'TimeoutError' : 'AbortError'),
+      );
+      await new Promise(() => {});
+    }
     throw failure;
   });
   for (const [cause, timedOut, retryable] of [
@@ -554,9 +558,22 @@ test('an MCP preparation deadline is retryable without promoting permission or s
   ]) {
     failure = cause;
     expired = timedOut;
+    abortInBootstrap = false;
     controller = new AbortController();
+    let fallbackCalls = 0;
     await assert.rejects(
-      sessionMcpSelection('w1', grant, undefined, controller.signal),
+      sessionMcpSelection('w1', grant, undefined, controller.signal, () => {
+        fallbackCalls += 1;
+        if (fallbackCalls > 1) {
+          controller.abort(
+            new DOMException(
+              'fixture',
+              expired ? 'TimeoutError' : 'AbortError',
+            ),
+          );
+        }
+        return undefined;
+      }),
       (error) => {
         assert.equal(error.message, 'mcp_catalog_unavailable');
         assert.equal(
@@ -564,6 +581,22 @@ test('an MCP preparation deadline is retryable without promoting permission or s
           retryable,
           `${cause.name}:${cause.message}`,
         );
+        return true;
+      },
+    );
+  }
+  for (const [timedOut, retryable] of [
+    [true, true],
+    [false, false],
+  ]) {
+    expired = timedOut;
+    abortInBootstrap = true;
+    controller = new AbortController();
+    await assert.rejects(
+      sessionMcpSelection('w1', grant, undefined, controller.signal),
+      (error) => {
+        assert.equal(error.message, 'mcp_catalog_unavailable');
+        assert.equal(error.retryable, retryable, `in-flight:${timedOut}`);
         return true;
       },
     );

@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { retrySessionRead } from '../../../../packages/cloud-runtime/src/runtime/session-read.ts';
+import {
+  pauseEmptyPoll,
+  retrySessionRead,
+  wakeSessionReads,
+} from '../../../../packages/cloud-runtime/src/runtime/session-read.ts';
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -65,4 +69,62 @@ test('stopping a session cancels a pending retry and ignores late reads', async 
   late.abort();
   resolve('stale history');
   await assert.rejects(pending, { name: 'AbortError' });
+});
+
+test('a stale read failing after wakeSessionReads retries immediately once, then resumes backoff', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const controller = new AbortController();
+  let attempts = 0;
+  let rejectStale;
+  const result = retrySessionRead(
+    controller.signal,
+    () => {
+      attempts++;
+      if (attempts === 1) {
+        return new Promise((_, reject) => {
+          rejectStale = reject;
+        });
+      }
+      if (attempts === 2) return Promise.reject(new Error('fresh_failed'));
+      return Promise.resolve('recovered');
+    },
+    () => {},
+  );
+  await tick();
+  assert.equal(attempts, 1);
+
+  // Foreground resume runs before WebKit delivers the stale socket failure.
+  wakeSessionReads();
+  rejectStale(new Error('network_error'));
+  await tick();
+  await tick();
+  // Immediate retry ran with 0 ms delay, and its failure now enters normal 1000 ms backoff.
+  assert.equal(attempts, 2);
+
+  t.mock.timers.tick(999);
+  await tick();
+  assert.equal(attempts, 2);
+  t.mock.timers.tick(1);
+  await tick();
+  assert.equal(await result, 'recovered');
+  assert.equal(attempts, 3);
+});
+
+test('pauseEmptyPoll resolves early on wakeSessionReads and aborts on signal', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const controller = new AbortController();
+  let woke = false;
+  const wait = pauseEmptyPoll(1000, controller.signal).then(() => {
+    woke = true;
+  });
+  await tick();
+  assert.equal(woke, false);
+  wakeSessionReads();
+  await wait;
+  assert.equal(woke, true);
+
+  const aborted = new AbortController();
+  const cancelled = pauseEmptyPoll(1000, aborted.signal);
+  aborted.abort(new Error('stopped'));
+  await assert.rejects(cancelled, /stopped/);
 });

@@ -850,3 +850,158 @@ test('registerSchedules projects bound session ids and fences sessionLiveStatus 
   );
   delete globalThis.__machineRpc;
 });
+
+test('v0.119.0 schedules with boardId, agentRole, and mcpServerIds parse, round-trip, and match canonical fingerprint', async () => {
+  const { createHash } = await import('node:crypto');
+  const { streams, repository } = fresh();
+  const baseDraft = {
+    ...draftInput(draft(), undefined, 'UTC', 1000),
+    boardId: 'bd_1234-5678',
+    agentRole: { roleId: 'role-coordinator', instanceId: 'inst-1' },
+    mcpServerIds: [' docs ', 'mail', 'docs'],
+  };
+  const created = await repository.save({
+    scheduleId: 'board-sched-1',
+    draft: baseDraft,
+    actorId: OWNER,
+    now: 1000,
+    activationId: 'act-board-1',
+    activityId: 'board-created-1',
+    create: true,
+  });
+
+  // Normalized mcpServerIds removes whitespace and duplicates while preserving order.
+  assert.deepEqual(created.definition.mcpServerIds, ['docs', 'mail']);
+  assert.equal(created.definition.boardId, 'bd_1234-5678');
+  assert.deepEqual(created.definition.agentRole, {
+    roleId: 'role-coordinator',
+    instanceId: 'inst-1',
+  });
+
+  // Registry row carries boardId & agentRoleId and parses cleanly via readScheduleRegistry.
+  const { rows } = await streams.list();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].boardId, 'bd_1234-5678');
+  assert.equal(rows[0].agentRoleId, 'role-coordinator');
+
+  // Verify exact SHA-256 canonical JSON fingerprint parity with Lody @lody/shared.
+  const expectedExecution = {
+    activationId: created.definition.activationId,
+    activeFrom: created.definition.activeFrom,
+    agent: created.definition.agent,
+    agentRole: { instanceId: 'inst-1', roleId: 'role-coordinator' },
+    boardId: 'bd_1234-5678',
+    destination: created.definition.destination,
+    enabled: true,
+    machineId: created.definition.machineId,
+    mcpServerIds: ['docs', 'mail'],
+    misfirePolicy: created.definition.misfirePolicy,
+    overlapPolicy: created.definition.overlapPolicy,
+    ownerId: created.definition.ownerId,
+    project: created.definition.project,
+    retryPolicy: created.definition.retryPolicy,
+    scheduleId: 'board-sched-1',
+    trigger: created.definition.trigger,
+  };
+  const expectedFingerprint = createHash('sha256')
+    .update(
+      runtime.canonicalScheduleJson({
+        definition: expectedExecution,
+        prompt: created.prompt,
+      }),
+    )
+    .digest('hex');
+  assert.equal(rows[0].definitionFingerprint, expectedFingerprint);
+
+  // Mobile edit via draftInput preserves boardId, agentRole, and mcpServerIds.
+  const loaded = (await streams.read('board-sched-1')).document;
+  assert.ok(loaded);
+  const editedInput = draftInput(
+    draft({ title: 'Updated board schedule', prompt: 'Updated prompt' }),
+    loaded,
+    'UTC',
+    2000,
+  );
+  assert.equal(editedInput.boardId, 'bd_1234-5678');
+  assert.deepEqual(editedInput.agentRole, {
+    roleId: 'role-coordinator',
+    instanceId: 'inst-1',
+  });
+  assert.deepEqual(editedInput.mcpServerIds, ['docs', 'mail']);
+  await repository.save({
+    scheduleId: 'board-sched-1',
+    draft: editedInput,
+    actorId: OWNER,
+    now: 2000,
+    activationId: 'act-board-2',
+    activityId: 'board-edited-1',
+    create: false,
+  });
+
+  // Pause & resume preserve all v0.119.0 fields and keep registry row fingerprint coherent.
+  await repository.setEnabled({
+    scheduleId: 'board-sched-1',
+    enabled: false,
+    actorId: OWNER,
+    now: 3000,
+    activationId: 'act-board-2',
+    requestId: 'board-paused-1',
+  });
+  await repository.setEnabled({
+    scheduleId: 'board-sched-1',
+    enabled: true,
+    actorId: OWNER,
+    now: 4000,
+    activationId: 'act-board-3',
+    requestId: 'board-resumed-1',
+  });
+  const afterToggle = (await streams.read('board-sched-1')).document;
+  assert.equal(afterToggle.definition.boardId, 'bd_1234-5678');
+  assert.deepEqual(afterToggle.definition.agentRole, {
+    roleId: 'role-coordinator',
+    instanceId: 'inst-1',
+  });
+  assert.deepEqual(afterToggle.definition.mcpServerIds, ['docs', 'mail']);
+  const afterRows = (await streams.list()).rows;
+  assert.equal(afterRows[0].boardId, 'bd_1234-5678');
+  assert.equal(afterRows[0].agentRoleId, 'role-coordinator');
+  assert.equal(
+    afterRows[0].definitionFingerprint,
+    await scheduleDefinitionFingerprint(afterToggle),
+  );
+
+  // Explicit empty mcpServerIds ([]) stays distinct from absent (undefined) across round-trips.
+  await repository.save({
+    scheduleId: 'board-empty-mcp',
+    draft: {
+      ...draftInput(draft({ title: 'No MCP' }), undefined, 'UTC', 5000),
+      boardId: 'bd_empty',
+      mcpServerIds: [],
+    },
+    actorId: OWNER,
+    now: 5000,
+    activationId: 'act-empty-1',
+    activityId: 'empty-created-1',
+    create: true,
+  });
+  const emptyDoc = (await streams.read('board-empty-mcp')).document;
+  assert.deepEqual(emptyDoc.definition.mcpServerIds, []);
+  const emptyEdited = draftInput(
+    draft({ title: 'No MCP edited' }),
+    emptyDoc,
+    'UTC',
+    6000,
+  );
+  assert.deepEqual(emptyEdited.mcpServerIds, []);
+  await repository.save({
+    scheduleId: 'board-empty-mcp',
+    draft: emptyEdited,
+    actorId: OWNER,
+    now: 6000,
+    activationId: 'act-empty-2',
+    activityId: 'empty-edited-1',
+    create: false,
+  });
+  const emptyAfter = (await streams.read('board-empty-mcp')).document;
+  assert.deepEqual(emptyAfter.definition.mcpServerIds, []);
+});

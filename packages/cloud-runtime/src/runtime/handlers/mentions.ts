@@ -228,15 +228,11 @@ export function registerMentions(ctx: RuntimeContext) {
           repository: projectId.slice('github:'.length),
         };
       if (cliType && agentType) scope.providerKey = `${cliType}:${agentType}`;
-      // Prompt Shortcuts migrated to UserSpace streams upstream, which lan-hub does not yet serve.
-      const listing =
-        globalThis.location?.protocol === 'lody-hub:'
-          ? { entries: [] as PromptShortcutIndexEntry[], incomplete: false }
-          : await listedShortcuts(
-              sourceWorkspace,
-              state.userId,
-              scopedWorkspaceGrant(ctx, sourceWorkspace, state.userId),
-            );
+      const listing = await listedShortcuts(
+        sourceWorkspace,
+        state.userId,
+        scopedWorkspaceGrant(ctx, sourceWorkspace, state.userId),
+      );
       const shortcuts = listing.entries
         .filter((entry) => shortcutInScope(entry, scope))
         .map((entry) => ({

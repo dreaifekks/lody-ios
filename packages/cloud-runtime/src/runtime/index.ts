@@ -36,7 +36,7 @@ import {
   streamErrorFromResult,
 } from './flock-stage.ts';
 import { machineRpc } from './machine-rpc';
-import { retrySessionRead } from './session-read';
+import { pauseEmptyPoll, retrySessionRead } from './session-read';
 import { providerRows } from './provider-settings';
 import { encodeFrame } from '../frames';
 import {
@@ -392,8 +392,18 @@ function startPresence() {
     state.workspace,
     getGrant,
     (value) => {
+      const previousOnline =
+        state.presence.state === 'live'
+          ? new Set(state.presence.onlineMachineIds)
+          : undefined;
       state.presence = value;
       channel.emit('machinePresence', value);
+      if (
+        value.state === 'live' &&
+        value.onlineMachineIds.some((id) => !previousOnline?.has(id))
+      ) {
+        publish();
+      }
     },
     (reader) => {
       state.getLiveSessionPresence = reader;
@@ -550,44 +560,64 @@ const broker = async (operation: string, args: object) => {
 const gitRepos = new Map<string, string>();
 const gitStateAsked = new Set<string>();
 let gitStateQueue = Promise.resolve();
-// ponytail: one ask per project per runtime; an offline machine keeps its last repo through the saved catalog until restart.
+// ponytail: one ask per project per runtime once its machine is confirmed online;
+// offline machines skip without blocking the queue and query automatically upon coming online.
 function askGitState(project: Project) {
   const localProjectId = project.id.split(':local:')[1];
+  const workspace = state.workspace;
+  const askedKey = `${workspace}\0${project.id}`;
   if (
     project.repoFullName ||
     !localProjectId ||
+    !workspace ||
     !state.userId ||
-    gitStateAsked.has(project.id)
+    gitStateAsked.has(askedKey) ||
+    state.presence.state !== 'live' ||
+    !state.presence.onlineMachineIds.includes(project.machineId)
   )
     return;
-  gitStateAsked.add(project.id);
-  gitStateQueue = gitStateQueue.then(() =>
-    machineRpc(
-      state.workspace,
+  gitStateAsked.add(askedKey);
+  gitStateQueue = gitStateQueue.then(() => {
+    if (
+      state.workspace !== workspace ||
+      !state.userId ||
+      state.presence.state !== 'live' ||
+      !state.presence.onlineMachineIds.includes(project.machineId)
+    ) {
+      if (state.workspace === workspace) gitStateAsked.delete(askedKey);
+      return;
+    }
+    const rpcAbort = new AbortController();
+    const rpcTimer = setTimeout(() => rpcAbort.abort(), 20000);
+    return machineRpc(
+      workspace,
       project.machineId,
       'local-project/git-state',
       { localProjectId, requestedByUserId: state.userId },
       getGrant,
-      AbortSignal.timeout(20000),
-    ).then(
-      (reply) => {
-        const result = reply.result as
-          | {
-              success?: boolean;
-              state?: { git?: boolean; githubRepoFullName?: unknown };
-            }
-          | undefined;
-        const repo =
-          result?.success && result.state?.git
-            ? String(result.state.githubRepoFullName ?? '').trim()
-            : '';
-        if (!repo) return;
-        gitRepos.set(project.id, repo);
-        publish();
-      },
-      () => {},
-    ),
-  );
+      rpcAbort.signal,
+    )
+      .then(
+        (reply) => {
+          if (state.workspace !== workspace) return;
+          const result = reply.result as
+            | {
+                success?: boolean;
+                state?: { git?: boolean; githubRepoFullName?: unknown };
+              }
+            | undefined;
+          const repo =
+            result?.success && result.state?.git
+              ? String(result.state.githubRepoFullName ?? '').trim()
+              : '';
+          if (!repo) return;
+          gitRepos.set(project.id, repo);
+          publish();
+        },
+        () => {},
+      )
+      .finally(() => clearTimeout(rpcTimer));
+  });
 }
 setSessionUsageReader((sessionId, modelId) => {
   const meta = catalogs.get('meta');
@@ -1330,6 +1360,7 @@ function watch(mode: string) {
                 state.workspaceReplica.synced = false;
               }
               if (status === 'reconnecting') {
+                repoSession.wakeRoomAfterResume?.(roomKey);
                 startCatchUp();
               } else {
                 markUnhealthy();
@@ -1759,8 +1790,16 @@ function watch(mode: string) {
           upToDate = next.upToDate;
           if (mode === 'meta' && upToDate) state.metaReadAt = readAt;
           if (next.closed) throw new Error('stream_closed');
-          // Empty responses may arrive immediately; avoid a hot polling loop.
-          if (!next.payload?.body.length && upToDate) await delay(1000, signal);
+          // Plain catchup transitions into live long-poll immediately; only
+          // pause when a live long-poll returns empty right away (hot-loop guard).
+          if (
+            livePoll &&
+            !next.payload?.body.length &&
+            upToDate &&
+            Date.now() - issuedAt < 1000
+          ) {
+            await pauseEmptyPoll(1000, signal);
+          }
         }
       } catch (error) {
         releaseBootstrap();

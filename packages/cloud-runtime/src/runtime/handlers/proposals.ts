@@ -564,6 +564,11 @@ export function registerProposals(ctx: RuntimeContext) {
         prompt: patch.prompt ?? document.prompt,
         machineId: current.machineId,
         agent: current.agent,
+        ...(current.boardId ? { boardId: current.boardId } : {}),
+        ...(current.agentRole ? { agentRole: current.agentRole } : {}),
+        ...(current.mcpServerIds !== undefined
+          ? { mcpServerIds: current.mcpServerIds }
+          : {}),
         ...(current.project ? { project: current.project } : {}),
         destination: current.destination,
         trigger: patch.rule

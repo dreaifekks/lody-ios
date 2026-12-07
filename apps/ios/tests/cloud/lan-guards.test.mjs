@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
 import { createLoroDocAdapter } from '@loro-dev/streams-crdt/loro';
 import { IndexedDBStorageAdaptor } from 'loro-repo/storage/indexeddb';
+import { Flock } from '@loro-dev/flock-wasm/base64';
 import { LoroDoc } from 'loro-crdt';
 import { LoroDoc as Base64LoroDoc } from 'loro-crdt/base64';
 import { importSnapshotIntoDoc } from '../../../../packages/cloud-runtime/src/runtime/loro-snapshot.ts';
@@ -247,4 +249,602 @@ test('openWorkspaceRepo forces WebSocket off for lody-hub:// even when webSocket
     if (prevWs === undefined) delete globalThis.WebSocket;
     else globalThis.WebSocket = prevWs;
   }
+});
+
+async function until(check, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) assert.fail('runtime condition timed out');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+async function lanRuntimeHarness(
+  {
+    meta = new Flock('lan-guard-meta'),
+    machines = new Map(),
+    streams = new Map(),
+    onRead,
+    onAppend,
+    onMachineRpc,
+    active = true,
+  } = {},
+  t,
+) {
+  const events = [];
+  const reads = [];
+  const rpcs = [];
+  const replies = new Map();
+  let closed = false;
+  let emitPresence;
+  const metaSnapshot = meta.exportFile();
+
+  globalThis.__lanGuardPresence = (_ws, _grant, onPresence) => {
+    emitPresence = onPresence;
+    return () => {};
+  };
+  globalThis.__lanGuardMachineRpc = async (
+    workspaceId,
+    machineId,
+    method,
+    params,
+  ) => {
+    rpcs.push({ workspaceId, machineId, method, params });
+    if (onMachineRpc)
+      return onMachineRpc({ workspaceId, machineId, method, params });
+    return { result: { success: true } };
+  };
+  globalThis.__lanGuardClient = class {
+    constructor({ url }) {
+      this.stream = decodeURIComponent(url).split('/ds/lody/')[1];
+    }
+    async bootstrap() {
+      if (closed) return new Promise(() => {});
+      if (streams.has(this.stream)) {
+        const entry = streams.get(this.stream);
+        if (entry instanceof Uint8Array) {
+          return {
+            ok: true,
+            result: {
+              snapshotOffset: '1',
+              snapshot: { body: entry },
+              updates: [],
+              nextOffset: '1',
+              cursor: 'cursor-1',
+              upToDate: true,
+            },
+          };
+        }
+        return {
+          ok: true,
+          result: {
+            snapshotOffset: '-1',
+            snapshot: null,
+            updates: entry.map((body) => ({ body })),
+            nextOffset: String(entry.length),
+            cursor: `cursor-${entry.length}`,
+            upToDate: true,
+          },
+        };
+      }
+      if (this.stream.includes(':shortcut')) {
+        return { ok: false, result: { code: 'not_found' } };
+      }
+      if (this.stream.includes(':mf:')) {
+        const machineId = this.stream.split(':mf:')[1];
+        const flock = machines.get(machineId);
+        if (!flock) return { ok: false, result: { code: 'not_found' } };
+        return {
+          ok: true,
+          result: {
+            snapshotOffset: '1',
+            snapshot: { body: flock.exportFile() },
+            updates: [],
+            nextOffset: '1',
+            cursor: 'cursor-1',
+            upToDate: true,
+          },
+        };
+      }
+      if (this.stream.endsWith(':wf:workspace')) {
+        return { ok: false, result: { code: 'not_found' } };
+      }
+      return {
+        ok: true,
+        result: {
+          snapshotOffset: '7',
+          snapshot: { body: metaSnapshot },
+          updates: [],
+          nextOffset: '7',
+          cursor: 'cursor-7',
+          upToDate: true,
+        },
+      };
+    }
+    async readOnce(request) {
+      if (closed) return new Promise(() => {});
+      const item = { ...request, stream: this.stream, at: Date.now() };
+      reads.push(item);
+      if (this.stream.includes(':shortcut') && !request.live) {
+        const list = streams.get(this.stream);
+        const start = Number(request.offset ?? 0);
+        const tail = Array.isArray(list) ? list.slice(start) : [];
+        const totalBytes = tail.reduce((sum, part) => sum + part.length, 0);
+        let payload;
+        if (totalBytes > 0) {
+          const body = new Uint8Array(totalBytes);
+          let pos = 0;
+          for (const part of tail) {
+            body.set(part, pos);
+            pos += part.length;
+          }
+          payload = { body };
+        }
+        return {
+          ok: true,
+          result: {
+            nextOffset: String(Array.isArray(list) ? list.length : start),
+            cursor: `cursor-${Array.isArray(list) ? list.length : start}`,
+            upToDate: true,
+            closed: false,
+            ...(payload ? { payload } : {}),
+          },
+        };
+      }
+      if (this.stream.endsWith(':meta') && onRead) {
+        return onRead(
+          item,
+          reads.filter((r) => r.stream === this.stream).length,
+        );
+      }
+      return new Promise(() => {});
+    }
+    async create() {
+      if (this.stream.includes(':shortcut') && !streams.has(this.stream)) {
+        streams.set(this.stream, []);
+      }
+      return { ok: true, result: {} };
+    }
+    async append(request) {
+      if (this.stream.includes(':shortcut')) {
+        const list = streams.get(this.stream);
+        if (Array.isArray(list)) list.push(request.part.body);
+      }
+      if (onAppend) return onAppend(this.stream, request);
+      return { ok: true, result: {} };
+    }
+  };
+  const prevLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', {
+    configurable: true,
+    value: { protocol: 'lody-hub:', origin: 'lody-hub://hub1' },
+  });
+  const prevBroadcast = globalThis.BroadcastChannel;
+  globalThis.BroadcastChannel = undefined;
+  globalThis.webkit = {
+    messageHandlers: {
+      dataRuntime: {
+        postMessage(event) {
+          if (event.type !== 'envelope') return;
+          const message = JSON.parse(event.envelope);
+          events.push(message);
+          if (message.kind === 'request' && message.method === 'grant') {
+            queueMicrotask(() =>
+              receive({
+                ...message,
+                kind: 'result',
+                payload: {
+                  token: 'lan-hub',
+                  gatewayBaseUrl: 'lody-hub://hub1',
+                  expiresIn: 3600,
+                },
+              }),
+            );
+          } else if (message.kind === 'result' || message.kind === 'error') {
+            replies.get(message.id)?.(message);
+          }
+        },
+      },
+    },
+  };
+
+  const bundle = await build({
+    absWorkingDir: root,
+    entryPoints: ['packages/cloud-runtime/src/runtime/index.ts'],
+    bundle: true,
+    format: 'esm',
+    platform: 'browser',
+    write: false,
+    plugins: [
+      {
+        name: 'lan-guard-runtime',
+        setup(b) {
+          b.onResolve({ filter: /^loro-crdt$/ }, () =>
+            b.resolve('loro-crdt/base64', {
+              resolveDir: root,
+              kind: 'import-statement',
+            }),
+          );
+          b.onResolve({ filter: /^@loro-dev\/flock-wasm$/ }, () =>
+            b.resolve('@loro-dev/flock-wasm/base64', {
+              resolveDir: root,
+              kind: 'import-statement',
+            }),
+          );
+          b.onResolve({ filter: /\.\/workspace-repo(\.ts)?$/ }, () => ({
+            path: 'workspace-repo',
+            namespace: 'stub',
+          }));
+          b.onLoad({ filter: /^workspace-repo$/, namespace: 'stub' }, () => ({
+            contents:
+              'export class WorkspaceRepoStorageError extends Error {}; export const workspaceRepoErrorCode = () => "unknown"; export const isWorkspaceRepoAvailable = () => false; export const isStreamNotFoundError = () => false; export const isWorkspaceRepoStorageError = () => false; export const openWorkspaceRepo = async () => { throw new Error("stub"); };',
+          }));
+          b.onResolve({ filter: /^\.\/server-clock(\.ts)?$/ }, () => ({
+            path: 'clock',
+            namespace: 'stub',
+          }));
+          b.onLoad({ filter: /^clock$/, namespace: 'stub' }, () => ({
+            contents:
+              'export const serverClock = { now: () => Date.now(), offset: () => 0, synced: () => false, sync: async () => false };',
+          }));
+          b.onResolve({ filter: /^\.\/machine-presence(\.ts)?$/ }, () => ({
+            path: 'presence',
+            namespace: 'stub',
+          }));
+          b.onLoad({ filter: /^presence$/, namespace: 'stub' }, () => ({
+            contents:
+              'export const unknownPresence = { state: "unknown", onlineMachineIds: [] }; export const watchMachinePresence = (...args) => globalThis.__lanGuardPresence(...args);',
+          }));
+          b.onResolve({ filter: /^\.\/machine-rpc(\.ts)?$/ }, () => ({
+            path: 'rpc',
+            namespace: 'stub',
+          }));
+          b.onLoad({ filter: /^rpc$/, namespace: 'stub' }, () => ({
+            contents:
+              'export const prepareRpcReply = async () => undefined; export const sealedRpc = (...args) => globalThis.__lanGuardMachineRpc(...args); export const machineRpc = (...args) => globalThis.__lanGuardMachineRpc(...args);',
+          }));
+          b.onResolve({ filter: /^@loro-dev\/streams-client$/ }, () => ({
+            path: 'client',
+            namespace: 'stub',
+          }));
+          b.onLoad({ filter: /^client$/, namespace: 'stub' }, () => ({
+            contents: `export * from ${JSON.stringify(fileURLToPath(import.meta.resolve('@loro-dev/streams-client')))}; export const StreamsClient = globalThis.__lanGuardClient;`,
+            resolveDir: '/',
+          }));
+        },
+      },
+    ],
+  });
+
+  await import(
+    `data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text + `\n// ${crypto.randomUUID()}`).toString('base64')}`
+  );
+  const receive = (message) =>
+    globalThis.dataRuntime.receive(JSON.stringify(message));
+  let next = 0;
+  const call = (method, payload = {}) => {
+    const id = `req-${++next}`;
+    const result = new Promise((resolve) => replies.set(id, resolve));
+    receive({ v: 1, gen: 1, kind: 'request', id, method, payload });
+    return result;
+  };
+  t.after(async () => {
+    closed = true;
+    await call('start', {
+      workspaceId: 'lw_closed',
+      userId: 'local:hub1',
+      active: false,
+    }).catch(() => {});
+    globalThis.BroadcastChannel = prevBroadcast;
+    if (prevLocation)
+      Object.defineProperty(globalThis, 'location', prevLocation);
+    else delete globalThis.location;
+  });
+
+  await call('hello', { protocol: 1, gen: 1 });
+  await call('start', {
+    workspaceId: 'lw_hub1',
+    userId: 'local:hub1',
+    active,
+  });
+  await until(() => events.some((e) => e.method === 'synced'));
+  return {
+    call,
+    events,
+    reads,
+    rpcs,
+    emitPresence: (value) => emitPresence?.(value),
+  };
+}
+
+test('askGitState skips offline machines and queries automatically when a machine comes online', async (t) => {
+  const meta = new Flock('git-gate-meta');
+  meta.set(['e', 'machine-m-on'], true);
+  meta.set(['m', 'machine-m-on'], { name: 'Online Mac' });
+  meta.set(['e', 'machine-m-off'], true);
+  meta.set(['m', 'machine-m-off'], { name: 'Offline NUC' });
+  meta.commit();
+
+  const onFlock = new Flock('mf-on');
+  onFlock.set(['localProject', 'p-repo'], {
+    id: 'p-repo',
+    name: 'Repo',
+    path: '/tmp/repo',
+  });
+  onFlock.set(['localProject', 'p-plain'], {
+    id: 'p-plain',
+    name: 'Plain',
+    path: '/tmp/plain',
+  });
+  onFlock.commit();
+
+  const offFlock = new Flock('mf-off');
+  offFlock.set(['localProject', 'p-off'], {
+    id: 'p-off',
+    name: 'OffRepo',
+    path: '/tmp/off',
+  });
+  offFlock.commit();
+
+  const f = await lanRuntimeHarness(
+    {
+      meta,
+      machines: new Map([
+        ['m-on', onFlock],
+        ['m-off', offFlock],
+      ]),
+      onMachineRpc({ machineId, method, params }) {
+        assert.equal(method, 'local-project/git-state');
+        if (machineId === 'm-on' && params.localProjectId === 'p-repo') {
+          return {
+            result: {
+              success: true,
+              state: { git: true, githubRepoFullName: 'acme/online' },
+            },
+          };
+        }
+        if (machineId === 'm-off' && params.localProjectId === 'p-off') {
+          return {
+            result: {
+              success: true,
+              state: { git: true, githubRepoFullName: 'acme/came-online' },
+            },
+          };
+        }
+        return { result: { success: true, state: { git: false } } };
+      },
+    },
+    t,
+  );
+
+  // Wait until both machine Flocks have loaded into the catalog while presence is still unknown.
+  await until(() => {
+    const latest = f.events.filter((e) => e.method === 'catalog').at(-1);
+    const catalog = latest ? JSON.parse(latest.payload.catalog) : undefined;
+    return (catalog?.projects?.length ?? 0) >= 3;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(
+    f.rpcs.length,
+    0,
+    'no git-state RPCs should fire while machine presence is unknown',
+  );
+
+  // Only m-on is online: m-on projects are queried once; m-off gets 0 RPCs.
+  f.emitPresence({ state: 'live', onlineMachineIds: ['m-on'] });
+  await until(() => f.rpcs.length === 2);
+  assert.deepEqual(
+    f.rpcs.map((r) => `${r.machineId}:${r.params.localProjectId}`).sort(),
+    ['m-on:p-plain', 'm-on:p-repo'],
+  );
+  await until(() => {
+    const latest = f.events.filter((e) => e.method === 'catalog').at(-1);
+    const catalog = latest ? JSON.parse(latest.payload.catalog) : undefined;
+    return catalog?.projects?.some(
+      (p) => p.id === 'm-on:local:p-repo' && p.repoFullName === 'acme/online',
+    );
+  });
+
+  // Subsequent publish must not re-ask m-on's non-git folder or ask offline m-off.
+  await f.call('setActive', { active: true });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(f.rpcs.length, 2);
+
+  // Once m-off comes online, askGitState automatically queries m-off once and publishes its repo.
+  f.emitPresence({ state: 'live', onlineMachineIds: ['m-on', 'm-off'] });
+  await until(() => f.rpcs.length === 3);
+  assert.equal(f.rpcs[2].machineId, 'm-off');
+  assert.equal(f.rpcs[2].params.localProjectId, 'p-off');
+  await until(() => {
+    const latest = f.events.filter((e) => e.method === 'catalog').at(-1);
+    const catalog = latest ? JSON.parse(latest.payload.catalog) : undefined;
+    return catalog?.projects?.some(
+      (p) =>
+        p.id === 'm-off:local:p-off' && p.repoFullName === 'acme/came-online',
+    );
+  });
+});
+
+test('foreground resume retries delayed reconnect failure immediately and enters long-poll after empty catchup without 1000ms sleeps', async (t) => {
+  let failStalePoll;
+  let resolveCatchup;
+  const metaReads = [];
+  const f = await lanRuntimeHarness(
+    {
+      active: false,
+      onRead(request, n) {
+        metaReads.push(request);
+        if (n === 1) {
+          return new Promise((resolve) => {
+            failStalePoll = () =>
+              resolve({ ok: false, result: { code: 'network_error' } });
+          });
+        }
+        if (n === 2) {
+          return new Promise((resolve) => {
+            resolveCatchup = () =>
+              resolve({
+                ok: true,
+                result: {
+                  nextOffset: '8',
+                  cursor: 'cursor-8',
+                  upToDate: true,
+                  closed: false,
+                },
+              });
+          });
+        }
+        return new Promise(() => {});
+      },
+    },
+    t,
+  );
+
+  await until(() => metaReads.length === 1);
+  assert.equal(metaReads[0].live, 'long-poll');
+
+  // Simulate DataRuntime.resumeFromBackground(): SetActive(true) arrives before WebKit delivers the failure.
+  await f.call('setActive', { active: true });
+  const resumeFailedAt = Date.now();
+  failStalePoll();
+  await until(() => metaReads.length === 2);
+  const retryElapsed = metaReads[1].at - resumeFailedAt;
+  assert.equal(metaReads[1].live, undefined);
+  assert.ok(
+    retryElapsed < 400,
+    `expected immediate catchup retry after foreground resume, got ${retryElapsed}ms`,
+  );
+
+  // Empty catchup response (!livePoll) must transition immediately into live long-poll without a 1000ms sleep.
+  const catchupResolvedAt = Date.now();
+  resolveCatchup();
+  await until(() => metaReads.length === 3);
+  const longPollElapsed = metaReads[2].at - catchupResolvedAt;
+  assert.equal(metaReads[2].live, 'long-poll');
+  assert.ok(
+    longPollElapsed < 400,
+    `expected immediate long-poll after empty catchup, got ${longPollElapsed}ms`,
+  );
+});
+
+test('Prompt Shortcuts save, list in slash mentions, and expand on sendTurn under lody-hub:', async (t) => {
+  const meta = new Flock('lan-shortcut-meta');
+  meta.set(['e', 'machine-m1'], true);
+  meta.set(['m', 'machine-m1'], { name: 'Mini' });
+  meta.set(['e', 'session-s1'], true);
+  meta.set(['m', 'session-s1'], {
+    machineId: 'm1',
+    userId: 'local:hub1',
+    cliType: 'builtin',
+    agentType: 'codex',
+    title: 'LAN Chat',
+  });
+  meta.commit();
+
+  const sessionHistory = new Base64LoroDoc();
+  const appendedHistory = [];
+  const streams = new Map([
+    ['lw_hub1:s:s1', sessionHistory.export({ mode: 'snapshot' })],
+  ]);
+
+  const f = await lanRuntimeHarness(
+    {
+      meta,
+      machines: new Map([['m1', new Flock('mf-m1')]]),
+      streams,
+      onAppend(stream, request) {
+        if (stream === 'lw_hub1:s:s1') {
+          const checkDoc = new Base64LoroDoc();
+          checkDoc.import(request.part.body.subarray(4));
+          appendedHistory.push(checkDoc.toJSON());
+          checkDoc.free();
+        }
+        return { ok: true, result: {} };
+      },
+      onMachineRpc({ method }) {
+        if (method === 'session/dispatch-turn') {
+          return { result: { accepted: true } };
+        }
+        return { result: { success: true } };
+      },
+    },
+    t,
+  );
+
+  await until(() =>
+    f.events.some(
+      (e) =>
+        e.method === 'agentProvidersChanged' && e.payload.machineId === 'm1',
+    ),
+  );
+
+  // Settings CRUD: save a Prompt Shortcut to workspace streams under lody-hub:.
+  const savedReply = await f.call('promptShortcuts', {
+    workspaceId: 'lw_hub1',
+    userId: 'local:hub1',
+    action: 'save',
+    entry: null,
+    bodyDocId: 'body-review',
+    value: {
+      v: 1,
+      id: 'sc-review',
+      workspaceId: 'lw_hub1',
+      ownerUserId: 'local:hub1',
+      name: 'Code Review',
+      slug: 'review',
+      prompt: 'Please review the diff carefully',
+      scope: {},
+      mentions: [],
+      revision: 'rev-1',
+      createdAt: 1,
+      updatedAt: 1,
+    },
+  });
+  assert.equal(savedReply.kind, 'result', JSON.stringify(savedReply));
+  assert.ok(streams.has('lw_hub1:shortcut-index'));
+  assert.ok(streams.has('lw_hub1:shortcut:body-review'));
+
+  // Slash command mentions must include the LAN workspace Prompt Shortcut under lody-hub:.
+  const mentionsReply = await f.call('mentionCatalog', {
+    workspaceId: 'lw_hub1',
+    userId: 'local:hub1',
+    sessionId: 's1',
+    machineId: 'm1',
+    category: 'cmd',
+  });
+  assert.equal(mentionsReply.kind, 'result', JSON.stringify(mentionsReply));
+  assert.ok(
+    mentionsReply.payload.items.some(
+      (item) =>
+        item.name === '/shortcut:review' && item.subtitle === 'Code Review',
+    ),
+    `expected /shortcut:review in LAN cmd mentions, got ${JSON.stringify(mentionsReply.payload.items)}`,
+  );
+
+  // Sending /shortcut:review under lody-hub: must expand into the shortcut prompt body.
+  await f.call('openSession', { sessionId: 's1' });
+  await until(() =>
+    f.events.some(
+      (e) =>
+        e.method === 'session' &&
+        e.payload.sessionId === 's1' &&
+        JSON.parse(e.payload.session).status === 'live',
+    ),
+  );
+  const sendReply = await f.call('sendTurn', {
+    sessionId: 's1',
+    machineId: 'm1',
+    userId: 'local:hub1',
+    cliType: 'builtin',
+    agentType: 'codex',
+    text: '/shortcut:review',
+    billingEntitlement: null,
+  });
+  assert.equal(sendReply.kind, 'result', JSON.stringify(sendReply));
+  assert.equal(sendReply.payload.state, 'accepted');
+  assert.equal(appendedHistory.length, 1);
+  assert.equal(
+    appendedHistory[0].history[0].items[0].text,
+    'Please review the diff carefully',
+  );
 });

@@ -614,6 +614,13 @@ export function draftInput(
     prompt: draft.prompt,
     machineId: draft.machineId,
     agent,
+    ...(prior?.boardId ? { boardId: prior.boardId } : {}),
+    ...(sameAgent && prior?.machineId === draft.machineId && prior?.agentRole
+      ? { agentRole: prior.agentRole }
+      : {}),
+    ...(prior?.mcpServerIds !== undefined
+      ? { mcpServerIds: prior.mcpServerIds }
+      : {}),
     ...(project ? { project } : {}),
     destination,
     trigger: triggerOf(draft.rule, zone, now, prior?.trigger),

@@ -300,3 +300,34 @@ test('only the owner may apply or ignore; a deleted schedule is unavailable', as
   );
   assert.equal(notice.meta.outcome, 'dismissed');
 });
+
+test('Apply preserves boardId, agentRole, and mcpServerIds on a v0.119.0 schedule', async () => {
+  const { streams, repository, call } = workspace();
+  await repository.save({
+    scheduleId: 'sched',
+    draft: {
+      ...draftInput(draft, undefined, 'UTC', 1000),
+      boardId: 'bd_prop',
+      agentRole: { roleId: 'role-1', instanceId: 'inst-1' },
+      mcpServerIds: ['docs'],
+    },
+    actorId: OWNER,
+    now: 1000,
+    activationId: 'act-1',
+    activityId: 'created-1',
+    create: true,
+  });
+  propose({ title: 'Proposal updated title' });
+  assert.deepEqual(await call('decideProposal', { decision: 'accept' }), {
+    outcome: 'applied',
+    scheduleId: 'sched',
+  });
+  const { document } = await streams.read('sched');
+  assert.equal(document.definition.title, 'Proposal updated title');
+  assert.equal(document.definition.boardId, 'bd_prop');
+  assert.deepEqual(document.definition.agentRole, {
+    roleId: 'role-1',
+    instanceId: 'inst-1',
+  });
+  assert.deepEqual(document.definition.mcpServerIds, ['docs']);
+});

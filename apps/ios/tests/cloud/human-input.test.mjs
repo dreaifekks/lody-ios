@@ -156,7 +156,7 @@ test('dispatch inputOrigin is sent only to machines advertising Operation Inbox'
   }
 });
 
-test('rejected and lost-ACK appends discard the replica and never write a second turn', async () => {
+test('rejected and lost-ACK appends keep unconfirmed writes out of the live replica and never write a second turn', async () => {
   for (const lostAck of [false, true]) {
     const id = crypto.randomUUID();
     const fixture = await openTestSession({
@@ -165,26 +165,29 @@ test('rejected and lost-ACK appends discard the replica and never write a second
       markDispatch: () => assert.fail('no pointer without a confirmed append'),
     });
     try {
-      const before = fixture.runtime.sessionDoc('s1');
       assert.equal(
         (await fixture.runtime.sendTurn({ ...args, id })).state,
         'unknown',
       );
-      assert.notEqual(
-        fixture.runtime.sessionDoc('s1'),
-        before,
-        'the unconfirmed replica is discarded',
-      );
-      await fixture.runtime.ensureSession(
-        's1',
-        'w1',
-        async () => ({
-          token: 'synthetic',
-          gatewayBaseUrl: 'https://x.invalid',
-        }),
-        () => {},
-        async () => {},
-      );
+      if (!lostAck) {
+        const immediate = fixture.runtime.sessionDoc('s1').toJSON();
+        assert.equal(
+          Boolean(immediate.humanInputReceipts?.[id]),
+          false,
+          'staging keeps unacknowledged receipts out of the live replica',
+        );
+        assert.equal(
+          immediate.history?.length ?? 0,
+          0,
+          'staging keeps unacknowledged turns out of the live replica',
+        );
+      }
+      let verdict = fixture.runtime.confirmTurn({ sessionId: 's1', id });
+      for (let i = 0; i < 100 && verdict.state === 'pending'; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        verdict = fixture.runtime.confirmTurn({ sessionId: 's1', id });
+      }
+      assert.equal(verdict.state, lostAck ? 'uploaded' : 'absent');
       const raw = fixture.runtime.sessionDoc('s1').toJSON();
       assert.equal(Boolean(raw.humanInputReceipts?.[id]), lostAck);
       assert.equal(raw.history?.length ?? 0, lostAck ? 1 : 0);

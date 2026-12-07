@@ -925,10 +925,12 @@ export function registerSessions(
             },
             sourceWorkspace,
           );
-        const expanded =
-          globalThis.location?.protocol === 'lody-hub:'
-            ? await expand(text)
-            : await expandShortcuts(text, access.list, access.read, expand);
+        const expanded = await expandShortcuts(
+          text,
+          access.list,
+          access.read,
+          expand,
+        );
         return {
           text: expanded,
           spans: referenceSpans(expanded, items, sourceWorkspace),

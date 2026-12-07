@@ -15,9 +15,11 @@ import {
   getScheduleRegistryStreamId,
   getScheduleStreamId,
   isScheduleIdentifier,
+  normalizeMcpServerIdSelection,
   readScheduleRegistry,
   scheduleRegistryKeys,
   type ScheduleAgent,
+  type ScheduleAgentRoleRef,
   type ScheduleDefinition,
   type ScheduleDestination,
   type ScheduleDocument,
@@ -38,6 +40,7 @@ type Grant = () => Promise<{ token: string; gatewayBaseUrl: string }>;
 const scheduleDocSchema = schema({
   definition: schema.LoroMap({
     scheduleId: schema.String(),
+    boardId: schema.String({ required: false }),
     messageVersion: schema.Number({ required: false }),
     title: schema.String(),
     ownerId: schema.String(),
@@ -49,7 +52,9 @@ const scheduleDocSchema = schema({
     misfirePolicy: schema.Any(),
     overlapPolicy: schema.String(),
     agent: schema.Any(),
+    agentRole: schema.Any({ required: false }),
     project: schema.Any({ required: false }),
+    mcpServerIds: schema.Any({ required: false }),
     destination: schema.Any({ required: false }),
     retryPolicy: schema.Any(),
     createdAt: schema.Number(),
@@ -241,6 +246,9 @@ export function scheduleStreams(
         message: { payload: undefined },
         definition: {
           ...document.definition,
+          boardId: document.definition.boardId,
+          agentRole: document.definition.agentRole,
+          mcpServerIds: document.definition.mcpServerIds,
           project: document.definition.project,
           messageVersion: document.definition.messageVersion,
         },
@@ -281,6 +289,9 @@ export type ScheduleDraftInput = {
   prompt: string;
   machineId: string;
   agent: ScheduleAgent;
+  boardId?: string;
+  agentRole?: ScheduleAgentRoleRef;
+  mcpServerIds?: string[];
   project?: ScheduleProjectRef;
   destination: ScheduleDestination;
   trigger: ScheduleTrigger;
@@ -332,6 +343,12 @@ export function scheduleRepository(streams: ScheduleStreams) {
       machineId: args.draft.machineId,
       trigger: ScheduleTriggerSchema.parse(args.draft.trigger),
       agent: args.draft.agent,
+      boardId: args.draft.boardId,
+      agentRole: args.draft.agentRole,
+      mcpServerIds:
+        args.draft.mcpServerIds !== undefined
+          ? (normalizeMcpServerIdSelection(args.draft.mcpServerIds) ?? [])
+          : undefined,
       project: args.draft.project,
       destination: args.draft.destination,
     };
@@ -347,6 +364,9 @@ export function scheduleRepository(streams: ScheduleStreams) {
           machineId: d.machineId,
           trigger: d.trigger,
           agent: d.agent,
+          boardId: d.boardId,
+          agentRole: d.agentRole,
+          mcpServerIds: d.mcpServerIds,
           project: d.project,
           destination: d.destination,
           prompt: previous.prompt,

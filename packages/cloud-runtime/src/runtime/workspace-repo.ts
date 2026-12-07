@@ -28,6 +28,7 @@ import {
 import { z } from 'zod';
 import type { Grant } from '../contract/methods.ts';
 import {
+  isLanHubGateway,
   isStreamsWebSocketEnabled,
   streamsWebSocketEnabled,
   workspaceSocketPoolKey,
@@ -1029,6 +1030,8 @@ export type WorkspaceRepoSession = {
   persistFlock: (streamId: string, flock: Flock) => Promise<void>;
   persistSessionDoc: (sessionId: string, doc: LoroDoc) => Promise<void>;
   reconnect: () => Promise<void>;
+  /** Wakes a LAN room once if a stale fetch rejection arrives right after foreground resume. */
+  wakeRoomAfterResume?: (roomKey: string) => void;
   destroy: () => Promise<void>;
 };
 
@@ -1323,6 +1326,8 @@ export async function openWorkspaceRepo(options: {
   }
 
   let isDestroyed = false;
+  let lanResumeUntil = 0;
+  const lanResumeWoken = new Set<string>();
 
   return {
     accountId,
@@ -1397,10 +1402,28 @@ export async function openWorkspaceRepo(options: {
     },
     async reconnect() {
       if (!isDestroyed && !repo.destroyed) {
+        if (isLanHubGateway(gatewayBaseUrl)) {
+          lanResumeUntil = Date.now() + 1500;
+          lanResumeWoken.clear();
+        }
         await repo
           .reconnect({ verifyLive: true, resetBackoff: true })
           .catch(() => {});
       }
+    },
+    wakeRoomAfterResume(roomKey: string) {
+      if (
+        isDestroyed ||
+        repo.destroyed ||
+        Date.now() > lanResumeUntil ||
+        lanResumeWoken.has(roomKey)
+      ) {
+        return;
+      }
+      lanResumeWoken.add(roomKey);
+      void repo
+        .reconnect({ verifyLive: false, resetBackoff: true })
+        .catch(() => {});
     },
     async destroy() {
       if (isDestroyed) return;

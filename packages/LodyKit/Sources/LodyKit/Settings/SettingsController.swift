@@ -84,7 +84,7 @@ class SettingsController: UIViewController {
   }
 
   private func open(_ id: String) {
-    if state.account?.lan != nil, ["workspace-general", "workspace-members", "prompt-shortcuts", "project-visibility", "github-settings", "ai-usage", "published-shares"].contains(id) { return }
+    if state.account?.lan != nil, ["workspace-general", "workspace-members", "project-visibility", "github-settings", "ai-usage", "published-shares"].contains(id) { return }
     let workspace = state.account == nil ? nil : state.workspace
     let native = [
       "preferences": "preferences", "about": "about",

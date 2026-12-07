@@ -91,6 +91,32 @@ export const ScheduleAgentSchema = z
   .strict();
 export type ScheduleAgent = z.infer<typeof ScheduleAgentSchema>;
 
+/** The Agent Role a schedule runs as; preserved round-trip across mobile edits. */
+export const ScheduleAgentRoleRefSchema = z
+  .object({
+    roleId: z.string().min(1).max(256),
+    instanceId: z.string().min(1).max(256).optional(),
+  })
+  .strict();
+export type ScheduleAgentRoleRef = z.infer<typeof ScheduleAgentRoleRefSchema>;
+
+/** Normalize a persisted MCP selection while preserving absent (`undefined`) vs empty (`[]`). */
+export function normalizeMcpServerIdSelection(
+  value: unknown,
+): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  for (const candidate of value) {
+    if (typeof candidate !== 'string') continue;
+    const id = candidate.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    ids.push(id);
+  }
+  return ids;
+}
+
 export const ScheduleProjectRefSchema = z.discriminatedUnion('kind', [
   z
     .object({
@@ -114,6 +140,7 @@ export type ScheduleProjectRef = z.infer<typeof ScheduleProjectRefSchema>;
 export const ScheduleDefinitionSchema = z
   .object({
     scheduleId: identifier,
+    boardId: z.string().min(1).max(128).optional(),
     messageVersion: z.literal(1).optional(),
     title: z.string().trim().min(1).max(200),
     ownerId: z.string().min(1),
@@ -125,7 +152,13 @@ export const ScheduleDefinitionSchema = z
     misfirePolicy: z.object({ kind: z.enum(['skip', 'run_once']) }).strict(),
     overlapPolicy: z.enum(['skip', 'queue_one']),
     agent: ScheduleAgentSchema,
+    agentRole: ScheduleAgentRoleRefSchema.optional(),
     project: ScheduleProjectRefSchema.optional(),
+    mcpServerIds: z
+      .array(z.string().trim().min(1).max(128))
+      .max(100)
+      .transform((ids) => normalizeMcpServerIdSelection(ids) ?? [])
+      .optional(),
     destination: ScheduleDestinationSchema.default({ kind: 'new_session' }),
     retryPolicy: z
       .object({
@@ -171,6 +204,7 @@ export type ScheduleDocument = {
 
 export const ScheduleRegistryRowSchema = ScheduleDefinitionSchema.pick({
   scheduleId: true,
+  boardId: true,
   title: true,
   ownerId: true,
   machineId: true,
@@ -186,6 +220,7 @@ export const ScheduleRegistryRowSchema = ScheduleDefinitionSchema.pick({
   scheduledMessage: z.literal(true).optional(),
   definitionFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
   agentConfigId: z.string().min(1),
+  agentRoleId: z.string().min(1).optional(),
   projectKind: z.enum(['local', 'github']).optional(),
   projectKey: z.string().min(1).optional(),
 });
@@ -353,6 +388,7 @@ export async function buildScheduleRegistryRow(
   const d = document.definition;
   return ScheduleRegistryRowSchema.parse({
     scheduleId: d.scheduleId,
+    boardId: d.boardId,
     title: d.title,
     ownerId: d.ownerId,
     machineId: d.machineId,
@@ -362,6 +398,7 @@ export async function buildScheduleRegistryRow(
     trigger: d.trigger,
     destination: d.destination,
     agentConfigId: d.agent.agentConfigId,
+    agentRoleId: d.agentRole?.roleId,
     projectKind: d.project?.kind,
     projectKey: d.project
       ? d.project.kind === 'local'

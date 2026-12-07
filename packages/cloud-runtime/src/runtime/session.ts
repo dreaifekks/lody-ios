@@ -45,7 +45,11 @@ import {
   type RoostHistorySyncState,
   type RoostTurn,
 } from './upstream-roost.js';
-import { retrySessionRead, wakeSessionReads } from './session-read';
+import {
+  pauseEmptyPoll,
+  retrySessionRead,
+  wakeSessionReads,
+} from './session-read';
 import {
   resolveTurnRole,
   type TurnRole,
@@ -2486,6 +2490,10 @@ export async function openSession(
                     repoSession?.clearRoomFailure?.(docRoomKey);
                     if (initialSynced) {
                       state.readAt = Date.now();
+                      state.lastCompletedReadSeq = Math.max(
+                        state.lastCompletedReadSeq,
+                        ++state.nextReadSeq,
+                      );
                       state.streamReady = true;
                       updateReadiness();
                       event(state.ready ? 'live' : 'syncing');
@@ -2495,6 +2503,9 @@ export async function openSession(
                     status === 'disconnected'
                   ) {
                     clearRepoErrorGrace();
+                    if (status === 'reconnecting') {
+                      repoSession?.wakeRoomAfterResume?.(docRoomKey);
+                    }
                     state.streamReady = false;
                     state.ready = false;
                     event('syncing', status);
@@ -3077,12 +3088,14 @@ export async function openSession(
         }
         let livePoll = false;
         let readSeq = 0;
+        let readIssuedAt = 0;
         const next = await retrySessionRead(
           controller.signal,
           () =>
             readAttempt(state, upToDate ? 'poll' : 'catchup', async () => {
               livePoll = upToDate && state.streamReady === true;
               readSeq = ++state.nextReadSeq;
+              readIssuedAt = Date.now();
               const readController = new AbortController();
               state.readController = readController;
               const read = {
@@ -3137,8 +3150,14 @@ export async function openSession(
         cursor = next.result.cursor;
         upToDate = next.result.upToDate;
         if (next.result.closed) throw new Error('stream_closed');
-        if (livePoll && !next.result.payload?.body.length && upToDate)
-          await new Promise((resolve) => setTimeout(resolve, 1000));
+        if (
+          livePoll &&
+          !next.result.payload?.body.length &&
+          upToDate &&
+          Date.now() - readIssuedAt < 1000
+        ) {
+          await pauseEmptyPoll(1000, controller.signal);
+        }
       }
     } catch (error) {
       const failed = error instanceof Error ? error : new Error('sync_failed');
