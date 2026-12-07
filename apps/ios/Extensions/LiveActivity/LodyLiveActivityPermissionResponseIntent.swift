@@ -181,8 +181,10 @@ struct LodyLiveActivityPermissionResponseIntent: LiveActivityIntent {
             ) else {
                 continue
             }
-            let staleInterval: TimeInterval = activity.attributes.isLAN ? 30 * 60 : 5 * 60
-            let nextStale = max(activity.content.staleDate ?? .distantPast, Date(timeIntervalSinceNow: staleInterval))
+            let nextStale = max(
+                activity.content.staleDate ?? .distantPast,
+                Date(timeIntervalSinceNow: LodyConversationLiveActivityAttributes.defaultStaleInterval)
+            )
             await activity.update(
                 ActivityContent(
                     state: nextState,
@@ -245,8 +247,10 @@ struct LodyLiveActivityPermissionFeedbackIntent: LiveActivityIntent {
             ) else {
                 continue
             }
-            let staleInterval: TimeInterval = activity.attributes.isLAN ? 30 * 60 : 5 * 60
-            let nextStale = max(activity.content.staleDate ?? .distantPast, Date(timeIntervalSinceNow: staleInterval))
+            let nextStale = max(
+                activity.content.staleDate ?? .distantPast,
+                Date(timeIntervalSinceNow: LodyConversationLiveActivityAttributes.defaultStaleInterval)
+            )
             await activity.update(
                 ActivityContent(
                     state: nextState,

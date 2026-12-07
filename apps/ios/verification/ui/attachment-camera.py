@@ -25,7 +25,7 @@ ui.type_into(field, 'camera draft')
 draft = ui.element(field).get('AXValue')
 assert draft and draft.casefold() == 'camera draft', 'Keyboard did not enter the fixture draft'
 tap('session-attach')
-for identifier in ['takePhoto', 'recentPhotos', 'files']:
+for identifier in ['recentPhotos', 'takePhoto', 'files']:
     assert ui.element('attachment-menu-'+identifier)['frame']['height'] == 56
 ui.capture('root-menu')
 tap('attachment-menu-takePhoto')

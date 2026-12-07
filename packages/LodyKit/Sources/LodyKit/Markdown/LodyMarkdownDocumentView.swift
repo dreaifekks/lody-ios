@@ -33,7 +33,7 @@ final class LodyMarkdownDocumentView: LodyAppearanceView {
       if let target = ChatFileLink(href) {
         self?.onFilePress(["path": target.path, "line": target.line ?? 0])
         self?.filePressed?(target.path, target.line ?? 0)
-      } else if let url = URL(string: href), ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
+      } else if let url = ChatWebLink.openableURL(href) {
         UIApplication.shared.open(url)
       }
     }

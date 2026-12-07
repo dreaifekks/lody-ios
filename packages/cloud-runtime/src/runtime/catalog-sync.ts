@@ -106,14 +106,21 @@ export async function importCatalogUpdates(
 
 // Only machine initialization uses these slots. Metadata and live reads never
 // queue behind slow historical machines. The caller releases at first sync.
+// Online machines (priority) take the next free slot ahead of offline ones.
 export function catalogBootstrapSlots(limit = 2) {
   let active = 0;
-  const waiting: Array<() => void> = [];
-  return async (signal: AbortSignal) => {
+  const waiting: Array<{ admit: () => void; priority: () => boolean }> = [];
+  const nextWaiter = () => {
+    const preferred = waiting.findIndex((entry) => entry.priority());
+    const index = preferred >= 0 ? preferred : 0;
+    return waiting.splice(index, 1)[0];
+  };
+  return async (signal: AbortSignal, priority: () => boolean = () => false) => {
     signal.throwIfAborted();
     return new Promise<() => void>((resolve, reject) => {
+      const entry = { admit: () => {}, priority };
       const abort = () => {
-        const index = waiting.indexOf(admit);
+        const index = waiting.indexOf(entry);
         if (index >= 0) waiting.splice(index, 1);
         reject(signal.reason);
       };
@@ -125,12 +132,13 @@ export function catalogBootstrapSlots(limit = 2) {
           if (released) return;
           released = true;
           active--;
-          waiting.shift()?.();
+          nextWaiter()?.admit();
         });
       };
+      entry.admit = admit;
       signal.addEventListener('abort', abort, { once: true });
       if (active < limit) admit();
-      else waiting.push(admit);
+      else waiting.push(entry);
     });
   };
 }

@@ -25,6 +25,11 @@ import {
   workspaceSessionCount,
   type BillingEntitlement,
 } from './billing';
+import {
+  nextStagingTimestamp,
+  recordStagedBeforeVersion,
+  stagingPeerFor,
+} from './flock-stage.ts';
 
 export type CreateSessionArgs = {
   workspaceId: string;
@@ -55,7 +60,11 @@ export type CreateSessionArgs = {
 /** Match the daemon's repo-metadata + machine-Flock merge. Machine rows win. */
 function metadataAgents(meta: Flock) {
   const records = new Map<string, Record<string, unknown>>();
-  for (const row of meta.scan({ prefix: ['m'] })) {
+  for (const row of meta.scan({
+    start: { kind: 'inclusive', key: ['m', 'agent-'] },
+    end: { kind: 'exclusive', key: ['m', 'agent.'] },
+    includeRaw: false,
+  })) {
     const room = row.key[1];
     if (typeof room !== 'string' || !room.startsWith('agent-')) continue;
     if (meta.get(['e', room]) !== true) continue;
@@ -72,6 +81,30 @@ function metadataAgents(meta: Flock) {
     key: ['agentConfig', room.slice('agent-'.length)],
     value,
   }));
+}
+
+function metaMachineProjects(meta: Flock, targetMachineId?: string) {
+  if (targetMachineId) {
+    const room = `machine-${targetMachineId}`;
+    const rows = meta.scan({ prefix: ['m', room], includeRaw: false });
+    if (meta.get(['e', room]) === true) {
+      rows.unshift({ key: ['e', room], value: true });
+    }
+    return projectRows(rows, 'meta').projects;
+  }
+  const rows = [
+    ...meta.scan({
+      start: { kind: 'inclusive', key: ['e', 'machine-'] },
+      end: { kind: 'exclusive', key: ['e', 'machine.'] },
+      includeRaw: false,
+    }),
+    ...meta.scan({
+      start: { kind: 'inclusive', key: ['m', 'machine-'] },
+      end: { kind: 'exclusive', key: ['m', 'machine.'] },
+      includeRaw: false,
+    }),
+  ];
+  return projectRows(rows, 'meta').projects;
 }
 
 const choices = (
@@ -140,34 +173,70 @@ const isFastToggle = (option: ConfigOption) =>
  * `['acpModelConfigOptionsShape', configId, shapeId]` list). A pointer whose
  * shape has not synced yet is unknown, never an empty list.
  */
-function recordedModelOptions(
-  flock: { scan(): Iterable<{ key: Value[]; value?: Value }> },
-  configId: string,
-): Record<string, ConfigOption[]> {
-  const shapes = new Map<string, unknown>();
-  const pointers: [string, string][] = [];
-  for (const row of flock.scan()) {
+function indexRecordedModelOptions(
+  rows: Iterable<{ key: Value[]; value?: Value }>,
+): Map<string, Record<string, ConfigOption[]>> {
+  const shapesByConfig = new Map<string, Map<string, unknown>>();
+  const pointersByConfig = new Map<string, [string, string][]>();
+  for (const row of rows) {
     const value = row.value as Record<string, unknown> | undefined;
-    if (!value || row.key.length !== 3 || row.key[1] !== configId) continue;
+    if (!value || row.key.length !== 3 || typeof row.key[1] !== 'string')
+      continue;
+    const configId = row.key[1];
     if (
       row.key[0] === 'acpModelConfigOptionsShape' &&
       value.version === 1 &&
       Array.isArray(value.configOptions)
-    )
+    ) {
+      let shapes = shapesByConfig.get(configId);
+      if (!shapes) {
+        shapes = new Map();
+        shapesByConfig.set(configId, shapes);
+      }
       shapes.set(String(row.key[2]), value.configOptions);
-    else if (
+    } else if (
       row.key[0] === 'acpModelConfigOptions' &&
       value.version === 1 &&
       typeof value.shape === 'string'
-    )
+    ) {
+      let pointers = pointersByConfig.get(configId);
+      if (!pointers) {
+        pointers = [];
+        pointersByConfig.set(configId, pointers);
+      }
       pointers.push([String(row.key[2]), value.shape]);
+    }
   }
-  const recorded: Record<string, ConfigOption[]> = {};
-  for (const [model, shape] of pointers) {
-    if (shapes.has(shape))
-      recorded[model] = projectConfigOptions(shapes.get(shape));
+  const byConfig = new Map<string, Record<string, ConfigOption[]>>();
+  for (const [configId, pointers] of pointersByConfig) {
+    const shapes = shapesByConfig.get(configId);
+    if (!shapes) continue;
+    const recorded: Record<string, ConfigOption[]> = {};
+    for (const [model, shape] of pointers) {
+      if (shapes.has(shape))
+        recorded[model] = projectConfigOptions(shapes.get(shape));
+    }
+    byConfig.set(configId, recorded);
   }
-  return recorded;
+  return byConfig;
+}
+
+function recordedModelOptions(
+  flock: Pick<Flock, 'scan'>,
+  configId: string,
+): Record<string, ConfigOption[]> {
+  return (
+    indexRecordedModelOptions([
+      ...flock.scan({
+        prefix: ['acpModelConfigOptionsShape', configId],
+        includeRaw: false,
+      }),
+      ...flock.scan({
+        prefix: ['acpModelConfigOptions', configId],
+        includeRaw: false,
+      }),
+    ]).get(configId) ?? {}
+  );
 }
 
 export function creationOptions(
@@ -180,23 +249,47 @@ export function creationOptions(
     value: Record<string, unknown>;
   }[] = [],
 ): CreationOptions {
-  const catalog = projectRows(meta.scan(), 'meta');
-  const projects = [...catalog.projects];
-  for (const [id, flock] of machines)
-    projects.push(...projectRows(flock.scan(), id).projects);
   const chat = !projectId;
-  let project = projects.findLast((p) => p.id === projectId);
-  if (projectId?.startsWith('github:')) {
+  const github = projectId?.startsWith('github:') === true;
+  const targetMachineId =
+    !chat && !github && projectId.includes(':local:')
+      ? projectId.slice(0, projectId.indexOf(':local:'))
+      : undefined;
+  const scannedMachines = new Map<string, { key: Value[]; value?: Value }[]>();
+  const scanMachine = (machineId: string, flock: Flock) => {
+    let rows = scannedMachines.get(machineId);
+    if (!rows) {
+      rows = flock.scan({ includeRaw: false });
+      scannedMachines.set(machineId, rows);
+    }
+    return rows;
+  };
+  let project: CreationOptions['project'];
+  if (github) {
     // Repository discovery comes from Cloud, not existing session history.
     // Repository access is still checked by the official token broker.
     project = githubProject(projectId.slice(7));
+  } else if (!chat) {
+    const projects = [...metaMachineProjects(meta, targetMachineId)];
+    if (targetMachineId) {
+      const targetFlock = machines.get(targetMachineId);
+      if (targetFlock) {
+        projects.push(
+          ...projectRows(
+            scanMachine(targetMachineId, targetFlock),
+            targetMachineId,
+          ).projects,
+        );
+      }
+    } else {
+      for (const [id, flock] of machines)
+        projects.push(...projectRows(scanMachine(id, flock), id).projects);
+    }
+    project = projects.findLast((p) => p.id === projectId);
   }
-  if (
-    !chat &&
-    (!project || (!projectId.startsWith('github:') && !project.rootPath))
-  )
+  if (!chat && (!project || (!github && !project.rootPath)))
     throw new Error('project_unavailable');
-  if (!chat && project && projectId && !projectId.startsWith('github:')) {
+  if (!chat && project && projectId && !github) {
     const localId = projectId.slice(`${project.machineId}:local:`.length);
     if (
       machines
@@ -210,15 +303,12 @@ export function creationOptions(
   const agents = new Map<string, CreationOptions['agents'][number]>();
   const legacyAgents = metadataAgents(meta);
   for (const [machineId, flock] of machines) {
-    if (
-      !chat &&
-      !projectId.startsWith('github:') &&
-      machineId !== project!.machineId
-    )
-      continue;
+    if (!chat && !github && machineId !== project!.machineId) continue;
+    const machineRows = scanMachine(machineId, flock);
+    const recordedByConfig = indexRecordedModelOptions(machineRows);
     for (const row of [
       ...legacyAgents,
-      ...flock.scan(),
+      ...machineRows,
       ...refreshed
         .filter((row) => row.machineId === machineId)
         .map((row) => ({
@@ -300,7 +390,7 @@ export function creationOptions(
         // Each model's own options from a refresh that read every model. A
         // declaration still decides effort and Fast, then `modelReasoningEfforts`;
         // a model without a record keeps the snapshot, as before.
-        const recorded = configId ? recordedModelOptions(flock, configId) : {};
+        const recorded = configId ? (recordedByConfig.get(configId) ?? {}) : {};
         const recordedEfforts: Record<string, string[]> = {};
         for (const [model, options] of Object.entries(recorded)) {
           const effort = options.find(isThoughtLevel);
@@ -455,6 +545,8 @@ export async function createSession(
   group?: WorkspaceProject,
   /** Status view `newSessionOrder`: the top of Focus. Tabs never take one. */
   orderKey?: string,
+  /** Invoked once the empty session stream exists so session sync can overlap with meta append. */
+  onStreamCreated?: () => void,
 ): Promise<CreateSessionResult> {
   const agent = options.agents.find(
     (a) => a.id === args.agentConfigId && a.machineId === args.machineId,
@@ -489,11 +581,19 @@ export async function createSession(
     replica.flock.get(['e', room]) !== undefined
   )
     throw new Error('session_already_exists');
-  const reason = quotaReason(
-    'session',
-    args.billingEntitlement,
-    workspaceSessionCount(replica.flock.scan()),
-  );
+  const needsSessionCount =
+    !args.billingEntitlement?.checkoutPending &&
+    args.billingEntitlement?.effectivePlanTier === 'free';
+  const sessionCount = needsSessionCount
+    ? workspaceSessionCount(
+        replica.flock.scan({
+          start: { kind: 'inclusive', key: ['e', 'session-'] },
+          end: { kind: 'exclusive', key: ['e', 'session.'] },
+          includeRaw: false,
+        }),
+      )
+    : null;
+  const reason = quotaReason('session', args.billingEntitlement, sessionCount);
   if (reason) return { state: 'rejected', reason } as const;
   let project: Record<string, string | boolean> | undefined;
   // A Project group runs on its local members' machine, needs the machine's multi-repo
@@ -601,9 +701,11 @@ export async function createSession(
     contentType: 'application/octet-stream',
   });
   if (!created.ok) throw new Error(created.result.code);
-  const write = new Flock(`lody-ios-create-${crypto.randomUUID()}`);
-  write.set(['e', room], true);
-  write.set(['m', room], meta);
+  onStreamCreated?.();
+  const now = nextStagingTimestamp(replica.flock);
+  const write = new Flock(stagingPeerFor(replica.flock));
+  write.set(['e', room], true, now);
+  write.set(['m', room], meta, now);
   write.commit();
   const update = write.exportJson();
   attempted.add(args.sessionId);
@@ -613,6 +715,7 @@ export async function createSession(
       body: encodeFrame(new TextEncoder().encode(JSON.stringify(update))),
     });
     if (!result.ok) throw new Error(result.result.code);
+    recordStagedBeforeVersion(replica.flock);
     replica.flock.importJson(update);
     return { state: 'created', session };
   } catch {
@@ -637,7 +740,7 @@ export function machineMeta(
 ): Record<string, unknown> {
   const fields: Record<string, unknown> = {};
   const id = `machine-${machineId}`;
-  for (const row of flock.scan()) {
+  for (const row of flock.scan({ prefix: ['m', id], includeRaw: false })) {
     if (row.key[0] !== 'm' || row.key[1] !== id) continue;
     if (row.key.length === 2 && row.value && typeof row.value === 'object')
       Object.assign(fields, row.value);

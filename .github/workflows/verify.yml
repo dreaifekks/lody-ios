@@ -9,6 +9,9 @@ on:
 permissions:
   contents: read
 
+env:
+  LODY_LORO_STREAMS_WS_ENABLED: '1'
+
 concurrency:
   group: verify-${{ github.ref }}
   cancel-in-progress: true
@@ -36,8 +39,9 @@ jobs:
   native:
     name: Native behavior
     runs-on: xcode-27
-    # Cold Lexical builds and the remaining Swift checks exceed 20 minutes on Xcode 27.
-    timeout-minutes: 45
+    # Hosted cold runs spent up to 11 minutes on Core and 31 on native checks
+    # before reaching the remaining standalone Swift compiles.
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@v6
         with:
@@ -53,16 +57,17 @@ jobs:
         with:
           node-version: 22
       - run: pnpm install --frozen-lockfile
+      - name: Core routing and protocol policies
+        run: swift test --package-path packages/lody-core
       - name: Create clean Simulator
         run: |
           udid="$(xcrun simctl create 'Lody Offline UI' com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro com.apple.CoreSimulator.SimRuntime.iOS-27-0)"
           echo "UI_UDID=$udid" >> "$GITHUB_ENV"
-          xcrun simctl boot "$udid"
           xcrun simctl bootstatus "$udid" -b
-      - name: Core routing and protocol policies
-        run: swift test --package-path packages/lody-core
       - name: Native behavior checks
-        run: pnpm verify:native --udid "$UI_UDID"
+        run: |
+          host_core_products="$(swift build --package-path packages/lody-core --show-bin-path)"
+          pnpm verify:native --udid "$UI_UDID" --host-core-products "$host_core_products"
       - name: Capture failed Simulator screen
         if: failure() && env.UI_UDID != ''
         run: |
@@ -134,7 +139,7 @@ jobs:
     name: Offline iOS UI (${{ matrix.suite }})
     needs: build
     runs-on: xcode-27
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:

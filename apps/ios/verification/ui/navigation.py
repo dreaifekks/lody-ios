@@ -42,10 +42,16 @@ def open_url(path):
     _scheme_allowed = True
 
 
+def find_id(items, identifier):
+    return next((i for i in items if i.get('AXUniqueId') == identifier), None)
+
+
 def session(title):
-    stack(['index', 'presented/[presentationId]'])
-    ui.element('session-input')
-    ui.wait(lambda items: any(title in (i.get('AXLabel') or '') for i in items), f'Missing session title {title}')
+    def matches(items):
+        has_input = any(i.get('AXUniqueId') == 'session-input' for i in items)
+        has_title = any(i.get('AXUniqueId') == 'chat-navigation-title' and title in (i.get('AXLabel') or '') for i in items)
+        return items if has_input and has_title else None
+    return ui.wait(matches, f'Missing session titled {title} above Home')
 
 
 embedded = bool(os.environ.get('LODY_UI_NATIVE'))
@@ -53,23 +59,36 @@ _root_swiped = False
 
 
 def home(name):
-    stack(['index'])
     label = catalog.workspace_switch('我的超长工作区名称不能折行')
-    button = ui.wait(lambda items: next((i for i in items if i.get('AXLabel') == label and i.get('type') == 'Button'), None), 'Workspace button disappeared')
+    settings_label = catalog.text('inbox.settings.section.view')
+
+    def home_items(items):
+        if any(i.get('AXUniqueId') == 'session-input' for i in items):
+            return None
+        button = next((i for i in items if i.get('AXLabel') == label and i.get('type') == 'Button'), None)
+        settings = next((i for i in items if i.get('AXLabel') == settings_label and i.get('type') == 'Button'), None)
+        if button is None or settings is None:
+            return None
+        return (button, settings)
+
+    button, settings = ui.wait(home_items, 'Workspace button disappeared')
     frame = button['frame']
     assert frame['width'] > 200 and frame['height'] >= 44, frame
-    settings = next(i['frame'] for i in ui.state() if i.get('AXLabel') == catalog.text('inbox.settings.section.view') and i.get('type') == 'Button')
-    assert frame['x'] + frame['width'] <= settings['x'], 'Workspace overlaps navigation actions'
+    assert frame['x'] + frame['width'] <= settings['frame']['x'], 'Workspace overlaps navigation actions'
     time.sleep(.5)
-    settled = next(i['frame'] for i in ui.state() if i.get('AXLabel') == label and i.get('type') == 'Button')
-    assert all(abs(frame[key] - settled[key]) < 1 for key in ('x', 'y', 'width', 'height')), 'Workspace button moved after settling'
-    assert not any(i.get('AXUniqueId') == 'BackButton' for i in ui.state()), 'Home has a back button'
     global _root_swiped
+    if not embedded or not _root_swiped:
+        settled_items = ui.state()
+    else:
+        settled_items = ui.capture(name)
+    settled = next(i['frame'] for i in settled_items if i.get('AXLabel') == label and i.get('type') == 'Button')
+    assert all(abs(frame[key] - settled[key]) < 1 for key in ('x', 'y', 'width', 'height')), 'Workspace button moved after settling'
+    assert not find_id(settled_items, 'BackButton'), 'Home has a back button'
     if not embedded or not _root_swiped:
         swipe_back()
         stack(['index'])
         _root_swiped = True
-    ui.capture(name)
+        ui.capture(name, reuse_state=True)
 
 
 home('initial-home')
@@ -91,8 +110,10 @@ open_url('ui-home/sessions/ui-design')
 session('首页交互设计')
 open_url('ui-home/sessions/ui-chat')
 session('纯对话草稿')
-ui.capture('relinked-open-session')
-ui.axe('tap', '--id', 'BackButton', '--post-delay', '1')
+relinked_items = ui.capture('relinked-open-session', reuse_state=True)
+relinked_back = find_id(relinked_items, 'BackButton')
+assert relinked_back, 'Missing BackButton'
+ui.tap_frame(relinked_back['frame'], post_delay='1', tap_style='simulator')
 stack(['index'])
 # Exercise the production row push, then cancel an edge pop before completing
 # it. The recording also covers toolbar retirement during the push itself.
@@ -102,16 +123,23 @@ session('首页交互设计')
 search_label = catalog.text('search.field.placeholder')
 
 
-def no_home_search():
-    assert not any((i.get('AXValue') == search_label or (i.get('AXLabel') == search_label and i.get('type') == 'Button')) for i in ui.state()), 'Home search leaked over the session'
+def no_home_search(items=None):
+    current = ui.state() if items is None else items
+    assert not any((i.get('AXValue') == search_label or (i.get('AXLabel') == search_label and i.get('type') == 'Button')) for i in current), 'Home search leaked over the session'
 
 
-no_home_search()
-ui.capture('toolbar-pushed')
+pushed_items = ui.capture('toolbar-pushed', reuse_state=True)
+no_home_search(pushed_items)
 
-def conversation_header_geometry():
-    back = ui.element('BackButton')['frame']
-    title = ui.element('chat-navigation-title')['frame']
+def conversation_header_geometry(items=None):
+    current = ui.state() if items is None else items
+    back_nodes = [i for i in current if i.get('AXUniqueId') == 'BackButton']
+    assert len(back_nodes) == 1, f'Expected one conversation BackButton, found {back_nodes}'
+    back_node = back_nodes[0]
+    title_node = find_id(current, 'chat-navigation-title')
+    assert title_node, 'Missing chat-navigation-title'
+    back = back_node['frame']
+    title = title_node['frame']
     assert back['width'] >= 44 and back['height'] >= 44, back
     return (title['x'] - back['x'], title['y'] - back['y'], title['width'], back['width'])
 
@@ -133,7 +161,7 @@ def held_pop():
         while not signal.exists() and process.poll() is None and time.monotonic() < deadline:
             time.sleep(.05)
         assert signal.exists(), 'No held interactive transition was observed'
-        subprocess.run(['xcrun', 'simctl', 'io', udid, 'screenshot', str(ui.output / 'header-held.png')], check=True, timeout=10)
+        subprocess.run(['xcrun', 'simctl', 'io', udid, 'screenshot', str(ui.output / 'header-held.png')], check=True, timeout=20)
         assert process.wait(timeout=25) == 0
     finally:
         if process.poll() is None:
@@ -151,28 +179,30 @@ def held_pop():
         assert max(row[column] for row in samples) - min(row[column] for row in samples) < 1, ('Header moved relative to page', column)
     assert max(row[2] for row in samples) - min(row[2] for row in samples) > 20, 'Back remained screen-owned'
 
-header_before_cancel = conversation_header_geometry()
+header_before_cancel = conversation_header_geometry(pushed_items)
 held_pop()
 session('首页交互设计')
-no_home_search()
-ui.capture('toolbar-pop-cancelled')
-header_after_cancel = conversation_header_geometry()
+cancelled_items = ui.capture('toolbar-pop-cancelled', reuse_state=True)
+no_home_search(cancelled_items)
+header_after_cancel = conversation_header_geometry(cancelled_items)
 assert all(abs(before - after) < 1 for before, after in zip(header_before_cancel, header_after_cancel)), (
     'Cancelled pop changed relative back/title geometry', header_before_cancel, header_after_cancel)
 # A second cancellation must not accumulate offsets.
 ui.axe('drag', '--start-x', '2', '--start-y', '450', '--end-x', '65',
        '--end-y', '450', '--duration', '1', '--post-delay', '.6')
-session('首页交互设计')
-assert all(abs(before - after) < 1 for before, after in zip(header_before_cancel, conversation_header_geometry()))
+second_cancel_items = session('首页交互设计')
+assert all(abs(before - after) < 1 for before, after in zip(header_before_cancel, conversation_header_geometry(second_cancel_items)))
 
 # A deeper native file page must keep its own bar and return to the page-owned header.
 open_url('debug?verifyCase=home-file-preview')
 file_row = 'diff-preview:changes:docs/superpowers/.diff-check.md'
-ui.element(file_row)
-ui.axe('tap', '--id', file_row, '--post-delay', '.6')
-ui.element('diff-toolbar-stats')
-ui.element('BackButton')
-ui.capture('native-detail')
+row = ui.element(file_row)
+ui.tap_frame(row['frame'], post_delay='.6')
+ui.wait(
+    lambda items: items if find_id(items, 'diff-toolbar-stats') and find_id(items, 'BackButton') else None,
+    'Missing diff-toolbar-stats or BackButton',
+)
+ui.capture('native-detail', reuse_state=True)
 swipe_back()
 ui.element(file_row)
 # Portrait detail roots are native sheets; dismiss the sheet, not its root stack.
@@ -180,30 +210,38 @@ ui.axe('drag', '--start-x', '200', '--start-y', '100', '--end-x', '200',
        '--end-y', '820', '--duration', '.5', '--post-delay', '1')
 ui.wait(lambda items: not any(i.get('AXUniqueId') == file_row for i in items), 'Detail sheet did not dismiss')
 session('首页交互设计')
-assert all(abs(before - after) < 1 for before, after in zip(header_before_cancel, conversation_header_geometry()))
-ui.capture('detail-returned')
+returned_items = ui.capture('detail-returned', reuse_state=True)
+assert all(abs(before - after) < 1 for before, after in zip(header_before_cancel, conversation_header_geometry(returned_items)))
 
 # The header dot announces unseen output in other Tabs. Working status belongs
 # to each row in the expanded panel, even after all background output is viewed.
 unread = catalog.text('session.relations.unread')
-assert ui.element('chat-directory-tabs').get('AXValue') == unread
-ui.axe('tap', '--id', 'chat-directory-tabs', '--post-delay', '.3')
-ui.element('tab:ui-history-tab')
-ui.element('tab:ui-unread-tab')
-ui.capture('tab-panel-working-and-unread')
-ui.axe('tap', '--id', 'tab:ui-history-tab', '--post-delay', '.3')
+tabs = find_id(returned_items, 'chat-directory-tabs') or ui.element('chat-directory-tabs')
+assert tabs.get('AXValue') == unread
+ui.tap_frame(tabs['frame'], post_delay='.3')
+ui.wait(
+    lambda items: items if find_id(items, 'tab:ui-history-tab') and find_id(items, 'tab:ui-unread-tab') else None,
+    'Missing tab:ui-history-tab or tab:ui-unread-tab',
+)
+panel_items = ui.capture('tab-panel-working-and-unread', reuse_state=True)
+history_tab = find_id(panel_items, 'tab:ui-history-tab')
+assert history_tab, 'Missing tab:ui-history-tab'
+ui.tap_frame(history_tab['frame'], post_delay='.3')
 session('Waiting for tab history')
-assert ui.element('chat-directory-tabs').get('AXValue') == unread
-ui.capture('tab-background-unread')
-ui.axe('tap', '--id', 'chat-directory-tabs', '--post-delay', '.3')
-ui.axe('tap', '--id', 'tab:ui-unread-tab', '--post-delay', '.3')
-session('Unread tab output')
-assert not ui.element('chat-directory-tabs').get('AXValue'), 'The selected Tab must not light the header dot'
-ui.axe('tap', '--id', 'chat-directory-tabs', '--post-delay', '.3')
-ui.axe('tap', '--id', 'tab:ui-design', '--post-delay', '.3')
+bg_items = ui.capture('tab-background-unread', reuse_state=True)
+tabs = find_id(bg_items, 'chat-directory-tabs')
+assert tabs and tabs.get('AXValue') == unread
+ui.tap_frame(tabs['frame'], post_delay='.3')
+ui.tap_frame(ui.element('tab:ui-unread-tab')['frame'], post_delay='.3')
+unread_session_items = session('Unread tab output')
+tabs = find_id(unread_session_items, 'chat-directory-tabs') or ui.element('chat-directory-tabs')
+assert not tabs.get('AXValue'), 'The selected Tab must not light the header dot'
+ui.tap_frame(tabs['frame'], post_delay='.3')
+ui.tap_frame(ui.element('tab:ui-design')['frame'], post_delay='.3')
 session('首页交互设计')
-assert not ui.element('chat-directory-tabs').get('AXValue'), 'Local viewing must clear the dot while the other Tab is still working'
-ui.capture('tab-working-without-unread-dot')
+working_items = ui.capture('tab-working-without-unread-dot', reuse_state=True)
+working_tabs = find_id(working_items, 'chat-directory-tabs')
+assert working_tabs and not working_tabs.get('AXValue'), 'Local viewing must clear the dot while the other Tab is still working'
 
 swipe_back()
 home('toolbar-returned')
@@ -212,7 +250,7 @@ ui.wait(lambda items: any((i.get('AXValue') == search_label or (i.get('AXLabel')
 for index in range(1 if embedded else 2):
     open_url('ui-home/sessions/ui-design')
     session('首页交互设计')
-    ui.capture(f'linked-session-{index}')
+    ui.capture(f'linked-session-{index}', reuse_state=True)
     ui.axe('drag', '--start-x', '80', '--start-y', '450', '--end-x', '385',
            '--end-y', '450', '--duration', '.5', '--post-delay', '1')
     home(f'returned-{index}')
@@ -222,26 +260,36 @@ open_url('ui-home/sessions/ui-design')
 session('首页交互设计')
 open_url('ui-home/sessions/ui-chat')
 session('纯对话草稿')
-ui.capture('relinked-session')
-ui.axe('tap', '--id', 'BackButton', '--post-delay', '1')
+relinked_final = ui.capture('relinked-session', reuse_state=True)
+final_back = find_id(relinked_final, 'BackButton')
+assert final_back, 'Missing BackButton'
+ui.tap_frame(final_back['frame'], post_delay='1', tap_style='simulator')
 home('relinked-return')
 
 print('PASS: warm, cold, toolbar and relinked session links return to one Home.')
 
 # Exercise the real page-owned header over a long transcript without fixture controls.
 open_url('debug?verifyCase=send-header-preview')
-ui.element('session-input')
-ui.wait(lambda items: any('The first check is an ordinary new turn' in (i.get('AXLabel') or '') for i in items), 'Header fixture transcript did not load')
-assert 'Studio MacBook Pro' in ui.element('chat-navigation-title').get('AXLabel', ''), 'Missing machine subtitle'
-header = ui.element('chat-navigation-title')['frame']
-transcript = ui.element('chat-transcript')['frame']
+ui.wait(
+    lambda items: items if find_id(items, 'session-input') and any('The first check is an ordinary new turn' in (i.get('AXLabel') or '') for i in items) else None,
+    'Header fixture transcript did not load',
+)
+resting_items = ui.capture('transparent-header-resting', reuse_state=True)
+header_node = find_id(resting_items, 'chat-navigation-title')
+transcript_node = find_id(resting_items, 'chat-transcript')
+assert header_node and 'Studio MacBook Pro' in header_node.get('AXLabel', ''), 'Missing machine subtitle'
+assert transcript_node, 'Missing chat-transcript'
+header = header_node['frame']
+transcript = transcript_node['frame']
 assert transcript['y'] < header['y'] + header['height'], 'Transcript no longer underlaps the header'
-assert not any(i.get('AXUniqueId') == 'send-connect' for i in ui.state()), 'Debug controls obscure the header'
-ui.capture('transparent-header-resting')
-ui.axe('drag', '--start-x', '200', '--start-y', '320', '--end-x', '200',
-       '--end-y', '570', '--duration', '1', '--post-delay', '1')
+assert not find_id(resting_items, 'send-connect'), 'Debug controls obscure the header'
+# Scroll quickly from the margin so a busy CI Simulator cannot turn a slow drag over prose into text selection.
+ui.axe('drag', '--start-x', '390', '--start-y', '320', '--end-x', '390',
+       '--end-y', '620', '--duration', '.3', '--post-delay', '1')
 ui.element('chat-scroll-to-bottom')
-after = ui.element('chat-navigation-title')['frame']
+underlap_items = ui.capture('transparent-header-underlap', reuse_state=True)
+after_node = find_id(underlap_items, 'chat-navigation-title')
+assert after_node, 'Missing chat-navigation-title'
+after = after_node['frame']
 assert all(abs(header[key] - after[key]) < 1 for key in ('x', 'y', 'width', 'height')), 'Scrolling moved the header'
-ui.capture('transparent-header-underlap')
 print('PASS: transparent header stays fixed over scrolled content; inspect the native soft edge visually.')

@@ -23,8 +23,8 @@ const bundleOptions = {
           namespace: 'test',
         }));
         b.onLoad({ filter: /.*/, namespace: 'test' }, () => ({
-          contents:
-            'export class StreamsClient { constructor(args) { return new globalThis.__settingsClient(args); } }',
+          contents: `export * from ${JSON.stringify(import.meta.resolve('@loro-dev/streams-client').replace(/^file:\/\//, ''))}; export class StreamsClient { constructor(args) { return new globalThis.__settingsClient(args); } }`,
+          resolveDir: '/',
         }));
       },
     },

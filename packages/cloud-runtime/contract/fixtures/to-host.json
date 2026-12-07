@@ -135,6 +135,7 @@
     "payload": {
       "sessionId": "session-1",
       "synced": true,
+      "historyAnchorId": "turn-1",
       "backgroundWork": {
         "id": "task-1",
         "state": "receiving"
@@ -1331,6 +1332,101 @@
           "countdown": "4d"
         }
       ]
+    }
+  },
+  {
+    "v": 1,
+    "gen": 3,
+    "kind": "result",
+    "id": "req-mark-unread",
+    "method": "markSessionUnread",
+    "payload": {}
+  },
+  {
+    "v": 1,
+    "gen": 3,
+    "kind": "result",
+    "id": "req-today-list",
+    "method": "todayListDates",
+    "payload": {
+      "workspaceId": "workspace-1",
+      "userId": "user-1",
+      "dates": ["2026-11-29", "2026-11-28"]
+    }
+  },
+  {
+    "v": 1,
+    "gen": 3,
+    "kind": "result",
+    "id": "req-today-open",
+    "method": "todayOpenPage",
+    "payload": {
+      "workspaceId": "workspace-1",
+      "userId": "user-1",
+      "date": "2026-11-29",
+      "visible": [],
+      "isEmpty": true,
+      "canUndo": false,
+      "canRedo": false,
+      "syncState": "syncing",
+      "revision": 0
+    }
+  },
+  {
+    "v": 1,
+    "gen": 3,
+    "kind": "result",
+    "id": "req-today-command",
+    "method": "todayCommand",
+    "payload": {
+      "changed": true,
+      "page": {
+        "workspaceId": "workspace-1",
+        "userId": "user-1",
+        "date": "2026-11-29",
+        "visible": [
+          {
+            "id": "0@1",
+            "parentId": null,
+            "depth": 0,
+            "text": "Plan release",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "descendantCount": 0
+          }
+        ],
+        "isEmpty": false,
+        "canUndo": true,
+        "canRedo": false,
+        "syncState": "syncing",
+        "revision": 1,
+        "focusIntent": {
+          "kind": "caret",
+          "nodeId": "0@1",
+          "offset": 12,
+          "toEnd": false
+        }
+      }
+    }
+  },
+  {
+    "v": 1,
+    "gen": 3,
+    "kind": "result",
+    "id": "req-today-close-all",
+    "method": "todayCloseAll",
+    "payload": {}
+  },
+  {
+    "v": 1,
+    "gen": 3,
+    "kind": "event",
+    "method": "todayDatesChanged",
+    "payload": {
+      "workspaceId": "workspace-1",
+      "userId": "user-1",
+      "dates": ["2026-11-29"]
     }
   }
 ]

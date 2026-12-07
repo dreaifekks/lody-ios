@@ -131,4 +131,33 @@ final class SessionDecision {
     next.configOptionValues = values
     return next
   }
+
+  static func turnPayload(
+    id: String, sessionId: String, session: SessionItem, userId: String,
+    text: String, choice: ModelChoice, capability: Capability?, deliveryKind: String? = nil
+  ) -> [String: Any] {
+    var payload: [String: Any] = [
+      "id": id, "sessionId": sessionId, "machineId": session.machineId, "userId": userId,
+      "cliType": session.cliType, "agentType": session.agentType, "text": text, "attachments": [Any](),
+      "queue": false, "guide": false,
+    ]
+    payload["deliveryKind"] = deliveryKind
+    payload["resume"] = session.resume
+    payload["modeId"] = choice.modeId
+    payload["reasoningEffortConfigId"] = capability?.reasoningEffortConfigId
+    let chosenModel = CreateLogic.chosenModelId(capability, choice)
+    let chosenEffort = CreateLogic.chosenEffort(capability, choice)
+    for (key, value) in [("modelId", chosenModel), ("reasoningEffort", chosenEffort)] {
+      if let value { payload[key] = value } else if capability != nil { payload[key] = NSNull() }
+    }
+    if let values = choice.configOptionValues {
+      payload["configOptionValues"] = values.mapValues { value -> Any in
+        switch value {
+        case .string(let text): text
+        case .bool(let flag): flag
+        }
+      }
+    }
+    return payload
+  }
 }

@@ -20,6 +20,17 @@ export const QuotaReason = z
   ])
   .meta({ id: 'QuotaReason' });
 
+export const CreateSessionRejectReason = z
+  .enum([
+    'workspace_payment_required',
+    'free_session_limit_reached',
+    'free_session_turn_limit_reached',
+    'metadata_not_ready',
+    'machine_not_ready',
+    'connection_switched',
+  ])
+  .meta({ id: 'CreateSessionRejectReason' });
+
 // Absent keeps the session's previous value; a boxed null clears it. The host
 // folds a bare JSON null into absent, so the null travels inside the box.
 export const ClearableString = z
@@ -49,6 +60,8 @@ export const CreateSessionParams = z
     preferRoost: z.boolean().optional(),
     title: z.string(),
     branch: z.string().optional(),
+    /** Local projects: start in a new git worktree (web `project.useWorktree`). */
+    useWorktree: z.boolean().optional(),
     /** Provenance only (web): the Role this session starts as, frozen at its revision. */
     agentRoleId: z.string().min(1).optional(),
     agentRoleRevision: z.number().int().positive().optional(),
@@ -88,7 +101,7 @@ export const CreateSessionResult = z
     }),
     z.object({
       state: z.literal('rejected'),
-      reason: z.enum([...QuotaReason.options, 'metadata_not_ready']).optional(),
+      reason: CreateSessionRejectReason.optional(),
     }),
   ])
   .meta({ id: 'CreateSessionResult' });
@@ -109,17 +122,78 @@ export const SetTabClosedParams = z
   .object({ workspaceId, sessionId, closed: z.boolean() })
   .meta({ id: 'SetTabClosedParams' });
 
+export const UnlinkPullRequestParams = z
+  .object({ workspaceId, sessionId, url: z.string() })
+  .meta({ id: 'UnlinkPullRequestParams' });
+
 export const PinSessionParams = z
   .object({ workspaceId, sessionId, pinned: z.boolean() })
   .meta({ id: 'PinSessionParams' });
 
 export const MarkSessionReadParams = z
-  .object({ workspaceId, sessionId, lastReadAt: z.number() })
+  .object({
+    workspaceId,
+    sessionId,
+    lastReadAt: z.number().optional(),
+    seenFailedUserMsgId: z.string().min(1).optional(),
+  })
+  .refine(
+    (value) =>
+      value.lastReadAt !== undefined || value.seenFailedUserMsgId !== undefined,
+    { message: 'markSessionRead requires lastReadAt or seenFailedUserMsgId' },
+  )
   .meta({ id: 'MarkSessionReadParams' });
+
+export const MarkSessionUnreadParams = z
+  .object({ workspaceId, sessionId })
+  .meta({ id: 'MarkSessionUnreadParams' });
 
 export const RenameSessionParams = z
   .object({ workspaceId, sessionId, title: z.string() })
   .meta({ id: 'RenameSessionParams' });
+
+export const GenerateSessionTitleErrorCode = z
+  .enum([
+    'session_not_found',
+    'session_archived',
+    'machine_access_denied',
+    'empty_history',
+    'provider_unavailable',
+    'generation_failed',
+    'timeout',
+    'cancelled',
+    'unsupported',
+    'internal_error',
+  ])
+  .meta({ id: 'GenerateSessionTitleErrorCode' });
+
+export const GenerateSessionTitleParams = z
+  .discriminatedUnion('action', [
+    z.object({
+      action: z.literal('generate'),
+      workspaceId,
+      sessionId,
+      requestId: z.string().min(1).max(128).optional(),
+    }),
+    z.object({
+      action: z.literal('cancel'),
+      workspaceId,
+      sessionId,
+      requestId: z.string().min(1).max(128),
+    }),
+  ])
+  .meta({ id: 'GenerateSessionTitleParams' });
+
+export const GenerateSessionTitleResult = z
+  .discriminatedUnion('state', [
+    z.object({ state: z.literal('ready'), title: z.string().min(1) }),
+    z.object({
+      state: z.literal('failed'),
+      code: GenerateSessionTitleErrorCode,
+      message: z.string().optional(),
+    }),
+  ])
+  .meta({ id: 'GenerateSessionTitleResult' });
 
 export const SetSessionOwnerParams = z
   .object({ workspaceId, sessionId, userId: z.string().min(1) })
@@ -222,7 +296,16 @@ export const ForgetPendingInputParams = z
   .meta({ id: 'ForgetPendingInputParams' });
 
 export const RetryPendingInputResult = z
-  .object({ state: z.enum(['pending', 'accepted', 'settled']) })
+  .object({
+    state: z.enum([
+      'pending',
+      'accepted',
+      'queued',
+      'settled',
+      'not_saved',
+      'terminal',
+    ]),
+  })
   .meta({ id: 'RetryPendingInputResult' });
 export type RetryPendingInputResult = z.infer<typeof RetryPendingInputResult>;
 
@@ -265,6 +348,11 @@ export const SendTurnParams = z
      * explicit None that ends the conversation's Role; omitted inherits it.
      */
     agentRoleId: ClearableString.optional(),
+    /**
+     * Explicit per-turn MCP server selection; `[]` disables all MCP servers.
+     * Omitted uses the session's persisted selection or project/workspace defaults.
+     */
+    mcpServerIds: z.array(z.string().min(1).max(256)).max(256).optional(),
     billingEntitlement: BillingEntitlement.nullable(),
   })
   .meta({ id: 'SendTurnParams' });
@@ -289,7 +377,11 @@ export const SendTurnResult = z
       awaitingGuide: z.boolean().optional(),
     }),
     z.object({ state: z.literal('queued'), id: z.string() }),
-    z.object({ state: z.literal('accepted'), id: z.string() }),
+    z.object({
+      state: z.literal('accepted'),
+      id: z.string(),
+      rpcAccepted: z.boolean().optional(),
+    }),
   ])
   .meta({ id: 'SendTurnResult' });
 
@@ -395,6 +487,64 @@ export const ControlTurnResult = z
   ])
   .meta({ id: 'ControlTurnResult' });
 
+export const ManageMessageQueueParams = z
+  .discriminatedUnion('action', [
+    z.object({
+      action: z.literal('remove'),
+      sessionId,
+      itemId: z.string().min(1),
+    }),
+    z.object({
+      action: z.literal('reorder'),
+      sessionId,
+      orderedIds: z.array(z.string().min(1)).min(1),
+    }),
+    z.object({
+      action: z.literal('lock'),
+      sessionId,
+      itemId: z.string().min(1),
+    }),
+    z.object({
+      action: z.literal('unlock'),
+      sessionId,
+      itemId: z.string().min(1),
+    }),
+    z.object({
+      action: z.literal('save'),
+      sessionId,
+      itemId: z.string().min(1),
+      userId: z.string().min(1),
+      userName: z.string().optional(),
+      text: z.string(),
+      quotes: z.array(MessageQuoteInput).optional(),
+      retainedIds: z.array(z.string()).optional(),
+      attachmentBlocks: blocks.optional(),
+      configChanged: z.boolean().optional(),
+      modelId: ClearableString.optional(),
+      modeId: z.string().optional(),
+      reasoningEffort: ClearableString.optional(),
+      reasoningEffortConfigId: z.string().optional(),
+      configOptionValues: z.record(z.string(), z.unknown()).optional(),
+      agentRoleId: ClearableString.optional(),
+    }),
+    z.object({
+      action: z.literal('send'),
+      sessionId,
+      machineId: z.string().min(1),
+      itemId: z.string().min(1),
+      userId: z.string().min(1),
+      userName: z.string().optional(),
+    }),
+  ])
+  .meta({ id: 'ManageMessageQueueParams' });
+
+export const ManageMessageQueueResult = z
+  .object({
+    state: z.enum(['ok', 'gone', 'rejected', 'unknown']),
+    reason: z.string().optional(),
+  })
+  .meta({ id: 'ManageMessageQueueResult' });
+
 export const RespondPermissionParams = z
   .object({
     sessionId,
@@ -481,6 +631,7 @@ export type CheckTurnQuotaResult = z.input<typeof CheckTurnQuotaResult>;
 export type SendTurnResult = z.input<typeof SendTurnResult>;
 export type EditSessionResult = z.input<typeof EditSessionResult>;
 export type ControlTurnResult = z.input<typeof ControlTurnResult>;
+export type ManageMessageQueueResult = z.input<typeof ManageMessageQueueResult>;
 
 export const ConfirmSessionTurnParams = z
   .object({ sessionId, id: z.string().min(1) })

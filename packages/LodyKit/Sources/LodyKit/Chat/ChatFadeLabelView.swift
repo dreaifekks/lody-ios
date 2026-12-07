@@ -8,14 +8,23 @@ final class ChatFadeLayout: TextLabel.Layout {
   var fades: () -> [CKTextFade.RangeFade] = { [] }
   var shines: () -> Bool = { false }
   var displayScale: () -> CGFloat = { 1 }
+  var sourceText = NSAttributedString()
+  private var cachedTextWidth: (size: CGSize, text: NSAttributedString, width: CGFloat)?
 
   override func draw(in context: CGContext, visibleRect: CGRect?) {
     super.draw(in: context, visibleRect: visibleRect)
     guard shines() else { return }
-    let textWidth = min(
-      containerSize.width,
-      max(1, sizeThatFits(CGSize(width: containerSize.width, height: .greatestFiniteMagnitude)).width)
-    )
+    let textWidth: CGFloat
+    if let cached = cachedTextWidth, cached.size == containerSize, cached.text.isEqual(to: sourceText) {
+      textWidth = cached.width
+    } else {
+      let computed = min(
+        containerSize.width,
+        max(1, sizeThatFits(CGSize(width: containerSize.width, height: .greatestFiniteMagnitude)).width)
+      )
+      cachedTextWidth = (containerSize, sourceText, computed)
+      textWidth = computed
+    }
     let bounds = CGRect(origin: .zero, size: containerSize)
     let overlay = CKTextShine.overlay(
       for: CGRect(x: 0, y: 0, width: textWidth, height: containerSize.height),
@@ -91,11 +100,15 @@ final class ChatFadeLayout: TextLabel.Layout {
 /// they never touch the attributed string or the layout.
 final class ChatFadeLabelView: TextLabelView {
   private var fade = CKTextFade()
-  private var timer: Timer?
+  private(set) var timer: Timer?
+  private(set) var timerInterval: TimeInterval = 0
   private var animateNext = false
   private var resetNext = false
   private var wasAnimating = false
   private var shineEnabled = false
+  private var displayActive = true
+  private var appActive = UIApplication.shared.applicationState == .active
+  private var observingLifecycle = false
   private weak var fadeLayout: ChatFadeLayout?
   private var fadeRect: CGRect?
   private var fadeRectSize: CGSize = .zero
@@ -108,6 +121,13 @@ final class ChatFadeLabelView: TextLabelView {
   func setShine(_ on: Bool) {
     guard shineEnabled != on else { pokeTimer(); return }
     shineEnabled = on
+    setNeedsDisplay()
+    pokeTimer()
+  }
+
+  func setDisplayActive(_ active: Bool) {
+    guard displayActive != active else { return }
+    displayActive = active
     setNeedsDisplay()
     pokeTimer()
   }
@@ -146,17 +166,19 @@ final class ChatFadeLabelView: TextLabelView {
 
   override func makeTextLayout(_ attributedText: NSAttributedString) -> TextLabel.Layout {
     let layout = ChatFadeLayout(attributedString: attributedText)
+    layout.sourceText = attributedText
     fadeLayout = layout
     layout.fades = { [weak self] in self?.fade.active ?? [] }
     layout.shines = { [weak self] in
-      self?.shineEnabled == true && !UIAccessibility.isReduceMotionEnabled
+      guard let self else { return false }
+      return self.shineEnabled && self.displayActive && self.appActive && !UIAccessibility.isReduceMotionEnabled
     }
     layout.displayScale = { [weak self] in max(1, self?.traitCollection.displayScale ?? 1) }
     return layout
   }
 
   private func redrawFade() {
-    guard !shineEnabled, let layout = fadeLayout, layout.containerSize == bounds.size,
+    guard !(shineEnabled && displayActive), let layout = fadeLayout, layout.containerSize == bounds.size,
           let first = fade.active.first, let last = fade.active.last else {
       setNeedsDisplay()
       return
@@ -178,11 +200,30 @@ final class ChatFadeLabelView: TextLabelView {
 
   override func didMoveToWindow() {
     super.didMoveToWindow()
+    if !observingLifecycle {
+      observingLifecycle = true
+      let center = NotificationCenter.default
+      center.addObserver(self, selector: #selector(appWillResignActive), name: UIApplication.willResignActiveNotification, object: nil)
+      center.addObserver(self, selector: #selector(appDidBecomeActive), name: UIApplication.didBecomeActiveNotification, object: nil)
+    }
+    appActive = UIApplication.shared.applicationState == .active
     if window == nil {
       activeTouch = nil
       lastEndedTouch = nil
       finishAnimation()
     }
+    pokeTimer()
+  }
+
+  @objc private func appWillResignActive() {
+    appActive = false
+    setNeedsDisplay()
+    pokeTimer()
+  }
+
+  @objc private func appDidBecomeActive() {
+    appActive = UIApplication.shared.applicationState == .active
+    setNeedsDisplay()
     pokeTimer()
   }
 
@@ -218,22 +259,30 @@ final class ChatFadeLabelView: TextLabelView {
   }
 
   private func pokeTimer() {
-    let keep = window != nil && !UIAccessibility.isReduceMotionEnabled
-      && (shineEnabled || fade.isAnimating(at: CACurrentMediaTime()))
-    guard keep else { timer?.invalidate(); timer = nil; return }
-    guard timer == nil else { return }
-    let ticker = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+    let now = CACurrentMediaTime()
+    let fading = fade.isAnimating(at: now)
+    let activeShine = shineEnabled && displayActive
+    let keep = window != nil && appActive && !UIAccessibility.isReduceMotionEnabled && (activeShine || fading)
+    guard keep else {
+      timer?.invalidate()
+      timer = nil
+      timerInterval = 0
+      return
+    }
+    let desiredInterval: TimeInterval = fading ? (1.0 / 60) : (1.0 / 30)
+    if timer != nil && timerInterval == desiredInterval { return }
+    timer?.invalidate()
+    timer = nil
+    timerInterval = desiredInterval
+    let ticker = Timer(timeInterval: desiredInterval, repeats: true) { [weak self] timer in
       guard self != nil else { timer.invalidate(); return }
       MainActor.assumeIsolated {
         guard let self else { return }
         self.redrawFade()
-        if self.window == nil || UIAccessibility.isReduceMotionEnabled
-          || !(self.shineEnabled || self.fade.isAnimating(at: CACurrentMediaTime())) {
-          self.timer?.invalidate()
-          self.timer = nil
-        }
+        self.pokeTimer()
       }
     }
+    ticker.tolerance = fading ? 0.004 : 0.008
     timer = ticker
     RunLoop.main.add(ticker, forMode: .common)
   }

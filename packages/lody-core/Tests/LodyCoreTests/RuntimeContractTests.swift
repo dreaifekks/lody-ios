@@ -76,7 +76,7 @@ final class RuntimeContractTests: XCTestCase {
       .file(.init(editId: "original:1", fileName: "notes.md", mimeType: "text/markdown", sizeBytes: 12, fileId: "file-1",
         sha256: "abc123", textPreview: true, transport: "r2", uploadedAt: 1_700_000_000_000)),
     ]
-    XCTAssertEqual(decoded.map(\.gen), Array(repeating: 3, count: 93))
+    XCTAssertEqual(decoded.map(\.gen), Array(repeating: 3, count: 99))
     XCTAssertEqual(decoded.map(\.message), [
       .result(id: "req-hello", .hello(.init(protocol: 1, methods: ["hello", "ensureSession"]))),
       .result(id: "req-ensure", .ensureSession(.init())),
@@ -94,7 +94,7 @@ final class RuntimeContractTests: XCTestCase {
       .event(.syncError(.init(reason: .networkOrAuth, stream: "meta"))),
       .event(.sessionSubscriptions(.init(ids: ["session-1", "session-2"], reserved: ["session-2"]))),
       .event(.session(.init(sessionId: "session-1", session: #"{"v":1,"history":[]}"#, synced: true,
-        backgroundWork: .init(id: "task-1", state: .receiving)))),
+        historyAnchorId: "turn-1", backgroundWork: .init(id: "task-1", state: .receiving)))),
       .event(.sessionCache(.init(sessionId: "session-2", session: #"{"v":1,"history":[]}"#, synced: false))),
       .event(.sessionCache(.init(sessionId: "session-2", backgroundWork: .init(id: "task-2", state: .failed)))),
       .event(.diagnostic(.init(stage: "bootstrap_ok", stream: "meta"))),
@@ -205,6 +205,18 @@ final class RuntimeContractTests: XCTestCase {
         .init(id: .tomorrowMorning, until: 1_763_773_200_000, countdown: "17h"),
         .init(id: .nextWeek, until: 1_764_032_400_000, countdown: "4d"),
       ]))),
+      .result(id: "req-mark-unread", .markSessionUnread(.init())),
+      .result(id: "req-today-list", .todayListDates(.init(workspaceId: "workspace-1", userId: "user-1", dates: ["2026-11-29", "2026-11-28"]))),
+      .result(id: "req-today-open", .todayOpenPage(.init(workspaceId: "workspace-1", userId: "user-1", date: "2026-11-29",
+        visible: [], isEmpty: true, canUndo: false, canRedo: false, syncState: .syncing, revision: 0))),
+      .result(id: "req-today-command", .todayCommand(.init(changed: true, page: .init(
+        workspaceId: "workspace-1", userId: "user-1", date: "2026-11-29",
+        visible: [.init(id: "0@1", parentId: nil, depth: 0, text: "Plan release", mentions: [], collapsed: false, hasChildren: false, descendantCount: 0)],
+        isEmpty: false, canUndo: true, canRedo: false, syncState: .syncing, revision: 1,
+        focusIntent: .caret(.init(nodeId: "0@1", offset: 12, toEnd: false))
+      )))),
+      .result(id: "req-today-close-all", .todayCloseAll(.init())),
+      .event(.todayDatesChanged(.init(workspaceId: "workspace-1", userId: "user-1", dates: ["2026-11-29"]))),
     ])
   }
 
@@ -271,10 +283,10 @@ final class RuntimeContractTests: XCTestCase {
       try await roundTrip(call, try JSONDecoder().decode(C.Params.self, from: JSONSerialization.data(withJSONObject: payload)))
     }
     try await roundTrip(Contract.Calls.Start.self, .init(workspaceId: "workspace-1", userId: "user-1", active: true))
-    try await roundTrip(Contract.Calls.RestoreSessions.self, .init(ids: ["session-1", "session-2"], current: "session-1", reserved: ["session-2"]))
+    try await roundTrip(Contract.Calls.RestoreSessions.self, .init(ids: ["session-1", "session-2"], current: "session-1", reserved: ["session-2"], historyAnchorId: "turn-1"))
     try await roundTrip(Contract.Calls.RestoreSessions.self, .init(ids: [], current: nil, reserved: []))
     try await roundTrip(Contract.Calls.SetActive.self, .init(active: false))
-    try await roundTrip(Contract.Calls.OpenSession.self, .init(sessionId: "session-1"))
+    try await roundTrip(Contract.Calls.OpenSession.self, .init(sessionId: "session-1", historyAnchorId: "turn-1"))
     try await roundTrip(Contract.Calls.CloseSession.self, .init())
     try await roundTrip(Contract.Calls.ReleaseReserve.self, .init(sessionId: "session-2"))
     try await roundTrip(Contract.Calls.Ping.self, .init())
@@ -344,6 +356,11 @@ final class RuntimeContractTests: XCTestCase {
     try await fixtureTrip(Contract.Calls.ForgetPendingInput.self, 48)
     for index in 49...51 { try await fixtureTrip(Contract.Calls.StatusViewCommand.self, index) }
     try await fixtureTrip(Contract.Calls.SnoozePresets.self, 52)
+    try await fixtureTrip(Contract.Calls.MarkSessionUnread.self, 53)
+    try await fixtureTrip(Contract.Calls.TodayListDates.self, 54)
+    try await fixtureTrip(Contract.Calls.TodayOpenPage.self, 55)
+    try await fixtureTrip(Contract.Calls.TodayCommand.self, 56)
+    try await fixtureTrip(Contract.Calls.TodayCloseAll.self, 57)
     XCTAssertEqual(harness.posts.count, expected.count)
     for index in 4..<expected.count {
       XCTAssertEqual(try json(harness.posts[index]), try json(expected[index]))
@@ -432,7 +449,7 @@ final class RuntimeContractTests: XCTestCase {
       guard case .event(let event) = try JSONDecoder().decode(Contract.Envelope.self, from: Data(text.utf8)).message else { return nil }
       return event
     }
-    XCTAssertEqual(expected.count, 10)
+    XCTAssertEqual(expected.count, 11)
     XCTAssertEqual(events, expected)
   }
 

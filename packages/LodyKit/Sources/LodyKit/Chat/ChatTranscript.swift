@@ -9,6 +9,63 @@ struct ChatFileDiff: Decodable, Equatable {
   let status: String?
 }
 
+struct ChatMessageAuthor: Decodable, Equatable {
+  struct Role: Decodable, Equatable {
+    let id: String
+    let revision: Int
+    let name: String
+    let emoji: String
+    var instanceLabel: String? = nil
+  }
+  struct Model: Decodable, Equatable {
+    let id: String
+    let name: String?
+    let displayName: String?
+    let source: String
+  }
+  let kind: String
+  let sessionId: String
+  let turnId: String
+  var agentConfigId: String? = nil
+  var cliType: String? = nil
+  var agentType: String? = nil
+  var brandId: String? = nil
+  let name: String
+  var role: Role? = nil
+  var model: Model? = nil
+  var reasoningEffort: String? = nil
+  var fastMode: Bool? = nil
+  var planMode: Bool? = nil
+
+  var displayName: String {
+    if let roleName = role?.name.trimmingCharacters(in: .whitespacesAndNewlines), !roleName.isEmpty {
+      if let instance = role?.instanceLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !instance.isEmpty {
+        return roleName + " · " + instance
+      }
+      return roleName
+    }
+    return name
+  }
+
+  var resolvedEmoji: String? {
+    guard let role else { return nil }
+    let trimmed = role.emoji.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return "\u{1FABC}" }
+    return trimmed
+  }
+
+  var resolvedModelDisplayName: String? {
+    guard let model else { return nil }
+    if let displayName = model.displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !displayName.isEmpty {
+      return displayName
+    }
+    if let rawName = model.name?.trimmingCharacters(in: .whitespacesAndNewlines), !rawName.isEmpty, rawName != model.id {
+      return rawName
+    }
+    return model.id
+  }
+}
+
 struct ChatEntry: Decodable {
   struct ModelInfo: Decodable {
     let modelId: String?
@@ -23,23 +80,6 @@ struct ChatEntry: Decodable {
         .filter { !$0.isEmpty }.joined(separator: " · ")
     }
   }
-  struct Author: Decodable, Sendable {
-    struct Role: Decodable, Sendable {
-      let name: String
-      let instanceLabel: String?
-    }
-    let kind: String
-    let name: String?
-    let role: Role?
-    let model: String?
-
-    var title: String? {
-      guard kind == "agent", let name else { return nil }
-      let roleTitle = role.map { [$0.name, $0.instanceLabel].compactMap { $0 }.joined(separator: " · ") }
-      return [roleTitle, name, model].compactMap { $0 }.joined(separator: " · ")
-    }
-  }
-  var author: Author? = nil
   let id: String
   let role: String
   let status: String
@@ -56,6 +96,8 @@ struct ChatEntry: Decodable {
   var userTurnId: String? = nil
   /// A user turn's sender, for its avatar and name.
   var userId: String? = nil
+  /// Frozen sender snapshot when an Agent or Role sent this user turn.
+  var author: ChatMessageAuthor? = nil
   var executionId: String? = nil
   var executionFinished: Bool? = nil
   var steerCount: Int? = nil
@@ -64,6 +106,7 @@ struct ChatEntry: Decodable {
   var deliveryKind: String? = nil
   var inputState: String? = nil
   var inputRetryable: Bool? = nil
+  var delivered: Bool? = nil
   var holdOpen: Bool? = nil
   var canSteer: Bool? = nil
   var isRunning: Bool { role == "assistant" && !finished }
@@ -92,7 +135,7 @@ extension ChatEntry {
       result.items = entry.items.flatMap { item -> [ChatItem] in
         guard let markdown = item.carriedPlan else { return [item] }
         var plan = item
-        plan.itemId = ChatItem.carriedPlanID(item.itemId)
+        plan.itemId = ChatCarriedPlan.itemID(item.itemId)
         plan.type = "proposed_plan"
         plan.markdown = markdown
         plan.status = "completed"
@@ -107,8 +150,6 @@ extension ChatEntry {
 }
 
 extension ChatItem {
-  static func carriedPlanID(_ itemId: String) -> String { itemId + ":plan" }
-
   var carriedPlan: String? {
     guard type == "tool_call", kind == "switch_mode",
           let plan = plan?.trimmingCharacters(in: .whitespacesAndNewlines), !plan.isEmpty else { return nil }
@@ -457,8 +498,9 @@ struct ChatRow: Equatable {
   var authorName = ""
   var authorTime = ""
   var readState = ""
-  /// Delegated agent/role author label rendered inside a user bubble (e.g., Board orchestration).
-  var delegatedAuthor: String? = nil
+  var agentAuthor: ChatMessageAuthor? = nil
+  var authorSourceNavigable = false
+  var authorSourceTitle = ""
 }
 
 /// Formatting shared by user-turn headers and local sends.
@@ -474,12 +516,15 @@ enum ChatAuthors {
     return date.formatted(.dateTime.month(.defaultDigits).day().hour().minute())
   }
 
-  static func readState(_ status: String) -> String {
+  static func readState(_ status: String, delivered: Bool = false) -> String {
+    if delivered && status != "queued" && status != "delivery_unknown" {
+      return "seen"
+    }
     switch status {
     // Execution outcomes acknowledge receipt even if the run failed or was canceled.
-    case "seen", "processing", "handled", "failed", "canceled", "completed", "done": "seen"
-    case "queued": "queued"
-    default: "sent"
+    case "seen", "processing", "handled", "failed", "canceled", "completed", "done": return "seen"
+    case "queued": return "queued"
+    default: return "sent"
     }
   }
 }
@@ -710,7 +755,13 @@ struct ChatTranscript {
     }
     let ordinary = Dictionary(grouping: entryRows(now: now, turnStartedAt: turnStartedAt), by: \.entryID)
     var emitted = Set<String>()
-    return entries.flatMap { entry -> [ChatRow] in
+    var usedDurationOwners = Set<String>()
+    func recordDurationOwners(_ rows: [ChatRow]) {
+      for row in rows where row.kind == "duration" && row.id.hasSuffix(":duration") {
+        usedDurationOwners.insert(String(row.id.dropLast(":duration".count)))
+      }
+    }
+    return entries.enumerated().flatMap { entryIndex, entry -> [ChatRow] in
       if let groupID = entry.executionId, let members = groups[groupID],
          let tail = members.last(where: { $0.role == "assistant" }),
          tail.executionFinished == true, members.filter({ $0.role == "assistant" }).allSatisfy(\.finished), !executionResultIDs(tail).isEmpty {
@@ -733,9 +784,20 @@ struct ChatTranscript {
         result += ChatTranscript(entries: [tail]).entryRows(now: now).filter { ["meta", "changesHeader", "changes"].contains($0.kind) }
         return result
       }
+      // Preserve existing duration attribution for ordinary conversation rows.
+      if entry.executionId == nil && entry.holdOpen != true {
+        let rows = ChatTranscript.hangSubagents(ordinary[entry.id] ?? [])
+        recordDurationOwners(rows)
+        return rows
+      }
       var visible = entry
-      if entry.holdOpen == true || entry.executionId != nil { visible.finished = false }
-      var result = ChatTranscript(entries: [visible], expandedThoughts: expandedThoughts).entryRows(now: now, turnStartedAt: turnStartedAt)
+      visible.finished = false
+      var result = ChatTranscript(entries: [visible], expandedThoughts: expandedThoughts).entryRows(
+        now: now,
+        turnStartedAt: turnStartedAt,
+        reservedDurationOwners: usedDurationOwners,
+        entryIndexOffset: entryIndex
+      )
       if entry.finished && !visible.finished {
         result.removeAll { $0.kind == "duration" }
         for index in result.indices {
@@ -743,10 +805,7 @@ struct ChatTranscript {
           result[index].running = false
         }
       }
-      // Preserve existing duration attribution for ordinary conversation rows.
-      if entry.executionId == nil && entry.holdOpen != true {
-        return ChatTranscript.hangSubagents(ordinary[entry.id] ?? [])
-      }
+      recordDurationOwners(result)
       return ChatTranscript.hangSubagents(result)
     }.groupedSubagents()
   }
@@ -831,9 +890,27 @@ struct ChatTranscript {
     processStartID: String = "",
     now: Double = Date().timeIntervalSince1970 * 1000,
     turnStartedAt: [String: Double] = [:],
-    flatItems: Bool = false
+    flatItems: Bool = false,
+    reservedDurationOwners: Set<String> = [],
+    entryIndexOffset: Int = 0
   ) -> [ChatRow] {
-    entries.enumerated().flatMap { entryIndex, source -> [ChatRow] in
+    var explicitRepliedIDs: Set<String> = []
+    var repliedIDs: Set<String> = []
+    var precedingUserID: String?
+    for item in entries {
+      if item.role == "user" {
+        precedingUserID = item.id
+      } else if item.role == "assistant" {
+        if let target = item.userTurnId, !target.isEmpty {
+          explicitRepliedIDs.insert(target)
+          repliedIDs.insert(target)
+        } else if let precedingUserID {
+          repliedIDs.insert(precedingUserID)
+        }
+      }
+    }
+    var usedDurationIDs = reservedDurationOwners
+    return entries.enumerated().flatMap { entryIndex, source -> [ChatRow] in
       var entry = source
       if entry.role == "system", !entry.items.isEmpty,
          entry.items.allSatisfy(\.isSilentNotice) { return [] }
@@ -878,22 +955,24 @@ struct ChatTranscript {
           text += value
         }
         if !text.isEmpty {
-          result.append(ChatRow(id: entry.id + (result.isEmpty ? ":user" : ":user-text"), entryID: entry.id, kind: "user", text: text, references: references, delegatedAuthor: entry.author?.title))
+          result.append(ChatRow(id: entry.id + (result.isEmpty ? ":user" : ":user-text"), entryID: entry.id, kind: "user", text: text, references: references))
         }
         // The turn's first row (its attachments, else its bubble) carries its sender, time and
         // read state (web's header), so attachments read as part of the message.
         if !result.isEmpty {
-          result[0].author = entry.userId ?? ChatAuthors.unknownSender
+          if let agentAuthor = entry.author, agentAuthor.kind == "agent" {
+            result[0].agentAuthor = agentAuthor
+            result[0].author = "agent:" + agentAuthor.sessionId + ":" + agentAuthor.turnId
+            result[0].authorName = agentAuthor.displayName
+          } else {
+            result[0].author = entry.userId ?? ChatAuthors.unknownSender
+          }
           result[0].authorTime = ChatAuthors.time(entry.timestamp)
-          result[0].readState = entry.inputState == nil || entry.inputState == "confirmed" ? ChatAuthors.readState(entry.status) : "sending"
-        }
-        if entry.inputState == "unknown" {
-          let label = String(localized: "send.status.unknown", bundle: .lody) + " · " + String(localized: "send.forget.hint", bundle: .lody)
-          result.append(ChatRow(id: entry.id + ":delivery", entryID: entry.id, kind: "delivery", text: label, actionable: true, attention: true))
-        }
-        if entry.inputRetryable == true {
-          result.append(ChatRow(id: entry.id + ":retryPending", entryID: entry.id, kind: "delivery",
-            text: String(localized: "native.chat.error.retry", bundle: .lody), actionable: true, attention: true))
+          let delivered = entry.delivered == true
+            || entry.delivery == "accepted"
+            || (entry.status == "pending" && repliedIDs.contains(entry.id))
+            || (entry.status == "pending_apply" && explicitRepliedIDs.contains(entry.id))
+          result[0].readState = ChatAuthors.readState(entry.status, delivered: delivered)
         }
         if let delivery = entry.delivery, delivery != "accepted" {
           let key = "native.chat.message.guide." + delivery
@@ -976,17 +1055,35 @@ struct ChatTranscript {
       var absorbed: Int?
       if entry.role == "assistant", !processOnly {
         let turn: ChatEntry?
-        if let userTurnID = entry.userTurnId {
+        let explicitUserTurnID = entry.userTurnId.flatMap { $0.isEmpty ? nil : $0 }
+        if let userTurnID = explicitUserTurnID {
           // A reply may arrive before its input; never borrow a neighboring turn's clock.
           turn = entries.first { ($0.role == "user" || $0.role == "system") && $0.id == userTurnID }
+        } else if let userIndex = entries[..<entryIndex].lastIndex(where: { $0.role == "user" }),
+                  !entries[(userIndex + 1)..<entryIndex].contains(where: { $0.role == "assistant" }) {
+          // Only the first unlinked assistant entry after a user turn inherits that turn's clock;
+          // later autonomous/goal turns measure from their own entry clock and keep a unique row id.
+          turn = entries[userIndex]
         } else {
-          turn = entries[..<entryIndex].last { $0.role == "user" }
+          turn = nil
         }
-        let turnID = entry.userTurnId ?? turn?.id ?? entry.id
-        let start = turnStartedAt[turnID] ?? turn.flatMap(ChatWorkDuration.startMilliseconds)
+        let candidateTurnID = explicitUserTurnID ?? turn?.id ?? entry.id
+        let durationOwnerID: String
+        let start: Double?
+        if !usedDurationIDs.contains(candidateTurnID) {
+          durationOwnerID = candidateTurnID
+          start = turnStartedAt[candidateTurnID] ?? turn.flatMap(ChatWorkDuration.startMilliseconds)
+        } else {
+          // A second assistant entry sharing the same userTurnId keeps a unique row/section id
+          // and measures from its own clock instead of colliding with the first reply.
+          let globalIndex = entryIndex + entryIndexOffset
+          durationOwnerID = usedDurationIDs.contains(entry.id) ? "\(entry.id):\(globalIndex)" : entry.id
+          start = turnStartedAt[entry.id]
+        }
         if let duration = ChatWorkDuration.milliseconds(for: entry, now: now, startOverride: start) {
+          usedDurationIDs.insert(durationOwnerID)
           var row = ChatRow(
-            id: turnID + ":duration",
+            id: durationOwnerID + ":duration",
             entryID: entry.id,
             kind: "duration",
             text: ChatWorkDuration.title(duration, running: entry.isRunning),
@@ -1533,9 +1630,12 @@ extension ChatPendingSend {
   }
 
   func rows(entries: [ChatEntry]) -> [ChatRow] {
-    guard (queue != true || failed == true), !entries.contains(where: { $0.id == id && $0.isQueued }) else { return [] }
+    let recoverable = ["unknown", "uploaded"].contains(phase ?? "") && guide != true
+    let hasQueuedEntry = entries.contains { $0.id == id && $0.isQueued }
+    guard queue != true || failed == true || recoverable else { return [] }
+    guard recoverable || failed == true || !hasQueuedEntry else { return [] }
     var result: [ChatRow] = []
-    if !entries.contains(where: { $0.id == id }) {
+    if !entries.contains(where: { $0.id == id && !$0.isQueued }) {
       let media = attachments.compactMap { attachment -> ChatMessageAttachment? in
         guard URL(string: attachment.uri)?.isFileURL == true else { return nil }
         let image = attachment.kind == "image"
@@ -1566,7 +1666,15 @@ extension ChatPendingSend {
       if !result.isEmpty {
         result[0].author = ChatAuthors.unknownSender
         result[0].authorTime = ChatAuthors.time(Date().ISO8601Format())
-        result[0].readState = "sending"
+        if phase == "queued" {
+          result[0].readState = "queued"
+        } else if phase == "accepted" && rpcAccepted != false {
+          result[0].readState = "seen"
+        } else if phase == "accepted" {
+          result[0].readState = "sent"
+        } else {
+          result[0].readState = "sending"
+        }
       }
     }
     if failed == true {
@@ -1579,14 +1687,22 @@ extension ChatPendingSend {
       if entry.role == "user" { precedingUserID = entry.id }
       return entry.role == "assistant" && (entry.userTurnId ?? precedingUserID) == id
     }
-    let hasDelivery = entries.contains { $0.id == id && $0.delivery != nil }
-    let acknowledged = phase == "accepted"
+    let hasDelivery = entries.contains {
+      $0.id == id && $0.delivery != nil
+    }
+    let acknowledged = phase == "accepted" && rpcAccepted != false
     if !hasReply && !acknowledged && !hasDelivery {
       let delivery = status.isEmpty ? String(localized: "send.status.awaitingConnection", bundle: .lody) : status
-      let recoverable = ["unknown", "uploaded"].contains(phase ?? "") && queue != true && guide != true
-      let label = phase == "unknown" && !recoverable
-        ? delivery + " · " + String(localized: "send.forget.hint", bundle: .lody)
-        : delivery
+      let label: String
+      if phase == "unknown" && reconciling == true {
+        label = delivery
+      } else if phase == "unknown" && recoverable {
+        label = String(localized: "send.recover.title", bundle: .lody) + " · " + String(localized: "send.recover.action", bundle: .lody)
+      } else if phase == "unknown" {
+        label = String(localized: "send.recover.title", bundle: .lody) + " · " + String(localized: "send.forget.hint", bundle: .lody)
+      } else {
+        label = delivery
+      }
       result.append(ChatRow(id: id + ":delivery", entryID: id, kind: "delivery", text: label,
         actionable: phase == "unknown" || recoverable, attention: phase == "unknown"))
     }

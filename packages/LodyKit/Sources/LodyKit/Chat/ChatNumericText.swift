@@ -5,18 +5,26 @@ final class ChatNumericTextModel: ObservableObject {
   @Published var attributed = AttributedString()
   @Published var value = ""
   @Published var shines = false
+  @Published var inScene = false
   @Published var color = Color.primary
 }
 
 struct ChatNumericTextBridge: View {
   @ObservedObject var model: ChatNumericTextModel
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.scenePhase) private var scenePhase
+
+  private var scenePaused: Bool {
+    model.inScene && scenePhase != .active
+  }
 
   var body: some View {
-    TimelineView(.animation(minimumInterval: 1.0 / 60, paused: !model.shines || reduceMotion)) { context in
+    TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !model.shines || reduceMotion || scenePaused)) { context in
       let period = 1.5
       let progress = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: period) / period
-      let highlight = model.shines && !reduceMotion ? model.color.lodyMixed(with: .white, by: 0.64) : model.color
+      let highlight = model.shines && !reduceMotion && !scenePaused
+        ? model.color.lodyMixed(with: .white, by: 0.64)
+        : model.color
       Text(model.attributed)
         .foregroundStyle(LinearGradient(
           stops: [
@@ -36,8 +44,31 @@ struct ChatNumericTextBridge: View {
 }
 
 final class ChatNumericTextHost: UIView {
-  private let model: ChatNumericTextModel
+  let model: ChatNumericTextModel
   private let hosting: UIHostingController<ChatNumericTextBridge>
+  private(set) var desiredShines = false
+  private var displayActive = true
+  private var appActive = ChatNumericTextHost.currentAppActive
+
+  private static var currentAppActive: Bool {
+    #if LODY_SHARE_EXTENSION
+    return true
+    #else
+    return UIApplication.shared.applicationState == .active
+    #endif
+  }
+
+  private static var hasConnectedScenes: Bool {
+    #if LODY_SHARE_EXTENSION
+    return false
+    #else
+    return !UIApplication.shared.connectedScenes.isEmpty
+    #endif
+  }
+
+  private var effectiveShines: Bool {
+    desiredShines && displayActive && window != nil && appActive
+  }
 
   override init(frame: CGRect) {
     let model = ChatNumericTextModel()
@@ -57,20 +88,38 @@ final class ChatNumericTextHost: UIView {
     isAccessibilityElement = false
     accessibilityElementsHidden = true
     addSubview(hosting.view)
+    let center = NotificationCenter.default
+    center.addObserver(self, selector: #selector(appWillResignActive), name: UIApplication.willResignActiveNotification, object: nil)
+    center.addObserver(self, selector: #selector(appWillResignActive), name: UIApplication.didEnterBackgroundNotification, object: nil)
+    center.addObserver(self, selector: #selector(appDidBecomeActive), name: UIApplication.didBecomeActiveNotification, object: nil)
+  }
+
+  @objc private func appWillResignActive() {
+    appActive = false
+    syncShines()
+  }
+
+  @objc private func appDidBecomeActive() {
+    appActive = Self.currentAppActive
+    syncShines()
   }
 
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
   func apply(text: NSAttributedString, animated: Bool, shines: Bool) {
+    desiredShines = shines
     let styled = NSMutableAttributedString(attributedString: text)
     let color = text.length > 0 ? text.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor : nil
     styled.removeAttribute(.foregroundColor, range: NSRange(location: 0, length: styled.length))
     let attributed = AttributedString(styled)
     let value = text.string
+    let nextShines = effectiveShines
+    let inScene = Self.hasConnectedScenes
     let update = {
       self.model.attributed = attributed
       self.model.value = value
-      self.model.shines = shines
+      self.model.shines = nextShines
+      self.model.inScene = inScene
       self.model.color = Color(uiColor: color ?? .label)
     }
     let motion = animated
@@ -88,7 +137,31 @@ final class ChatNumericTextHost: UIView {
     }
   }
 
+  func setDisplayActive(_ active: Bool) {
+    guard displayActive != active else { return }
+    displayActive = active
+    syncShines()
+  }
+
+  override func didMoveToWindow() {
+    super.didMoveToWindow()
+    syncShines()
+  }
+
+  private func syncShines() {
+    let next = effectiveShines
+    let inScene = Self.hasConnectedScenes
+    guard model.shines != next || model.inScene != inScene else { return }
+    var transaction = Transaction()
+    transaction.disablesAnimations = true
+    withTransaction(transaction) {
+      model.shines = next
+      model.inScene = inScene
+    }
+  }
+
   func reset() {
+    desiredShines = false
     var transaction = Transaction()
     transaction.disablesAnimations = true
     withTransaction(transaction) {

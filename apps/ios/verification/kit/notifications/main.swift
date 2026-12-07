@@ -163,3 +163,183 @@ precondition(ApsEnvironment.of(profile: nil) == "production")
 precondition(ApsEnvironment.of(profile: Data("<key>aps-environment</key><string>development</string>".utf8)) == "development")
 precondition(ApsEnvironment.of(profile: Data("<key>aps-environment</key><string>production</string>".utf8)) == "production")
 print("PASS: APNs environment follows the signed profile")
+
+// Direct-APNs ActivityKit token sync must wait for confirmed installation registration,
+// re-sync on each committed registration epoch, retry failed uploads, and stop on logout/switch.
+let activitySync = ActivityTokenSync()
+var syncEvents: [ActivityTokenSync.Action] = []
+var activityRegistration: PushRegistration!
+activityRegistration = PushRegistration(installation: "activity-fixture", call: backend.call, changed: { provider, isRegistered in
+  let action = activitySync.transition(
+    provider: provider,
+    authorized: activityRegistration.authorized,
+    registered: isRegistered,
+    session: activityRegistration.session,
+    registrationEpoch: activityRegistration.registrationEpoch
+  )
+  if action != .unchanged { syncEvents.append(action) }
+}, failure: {})
+backend.configuration = Data(#"{"selfHostedEnabled":true}"#.utf8)
+activityRegistration.identify(user: "alice", credential: "session-1")
+activityRegistration.refresh(authorized: true)
+await activityRegistration.drain()
+precondition(syncEvents.isEmpty && activitySync.active == nil, "ActivityKit token upload must wait until pushSubscriptions:register commits")
+activityRegistration.deviceToken(String(repeating: "ef", count: 32), bundle: "ai.lody.actual-test-app")
+activityRegistration.refresh(authorized: true)
+await activityRegistration.drain()
+let firstTarget = ActivityTokenSync.Target(
+  session: PushRegistration.Session(user: "alice", credential: "session-1", installation: "activity-fixture"),
+  epoch: 1
+)
+precondition(syncEvents == [.start(firstTarget)], "first committed registration starts ActivityKit token upload")
+activityRegistration.refresh(authorized: true)
+await activityRegistration.drain()
+let secondTarget = ActivityTokenSync.Target(session: firstTarget.session, epoch: 2)
+precondition(syncEvents == [.start(firstTarget), .start(secondTarget)], "re-registration advances epoch so ActivityKit tokens re-upload after server-side resets without tearing down mid-refresh")
+activitySync.recordUploadFailure(for: firstTarget)
+precondition(
+  activitySync.transition(provider: .apns, authorized: true, registered: true, session: firstTarget.session, registrationEpoch: 2) == .unchanged,
+  "stale upload failure from an older epoch must not retrigger sync"
+)
+activitySync.recordUploadFailure(for: secondTarget)
+precondition(
+  activitySync.transition(provider: .apns, authorized: true, registered: true, session: firstTarget.session, registrationEpoch: 2) == .start(secondTarget),
+  "current-epoch upload failure retries on next refresh"
+)
+activityRegistration.identify(user: nil, credential: nil)
+precondition(syncEvents.last == .stop && activitySync.active == nil, "logout immediately fences ActivityKit token upload")
+print("PASS: ActivityKit token registration gating, epoch re-sync, failure retry and logout fencing")
+
+// Live Activity reconciliation must not tear down valid same-user activities during transient
+// catalog loading or unresolved workspace mode, while still fencing logout, disabled toggles,
+// wrong-user activities, and E2EE workspaces immediately.
+let aliceWorkActivity = ConversationActivityPolicy.ExistingActivity(
+  id: "native-1",
+  activityId: "lody-conversations:v5:ws-b:alice",
+  workspaceId: "ws-b",
+  lifecycle: .active,
+  workspaceMode: .plaintext
+)
+let bobActivity = ConversationActivityPolicy.ExistingActivity(
+  id: "native-2",
+  activityId: "lody-conversations:v5:ws-b:bob",
+  workspaceId: "ws-b",
+  lifecycle: .active,
+  workspaceMode: .plaintext
+)
+let encryptedActivity = ConversationActivityPolicy.ExistingActivity(
+  id: "native-3",
+  activityId: "lody-conversations:v5:ws-e2ee:alice",
+  workspaceId: "ws-e2ee",
+  lifecycle: .active,
+  workspaceMode: .e2ee
+)
+let loadingPlan = ConversationActivityPolicy.planExisting(
+  [aliceWorkActivity, bobActivity, encryptedActivity],
+  context: ConversationActivityPolicy.ReconcileContext(
+    supported: true,
+    preferenceEnabled: true,
+    systemAuthorized: true,
+    userId: "alice",
+    workspaceId: "ws-a",
+    workspaceMode: .plaintext,
+    loading: true
+  )
+)
+precondition(
+  loadingPlan == .deferReconcile(endImmediately: ["native-2", "native-3"]),
+  "transient loading preserves same-user plaintext activities across workspace scoping while fencing wrong-user and E2EE activities"
+)
+let unknownModePlan = ConversationActivityPolicy.planExisting(
+  [aliceWorkActivity, encryptedActivity],
+  context: ConversationActivityPolicy.ReconcileContext(
+    supported: true,
+    preferenceEnabled: true,
+    systemAuthorized: true,
+    userId: "alice",
+    workspaceId: "ws-b",
+    workspaceMode: .unknown,
+    loading: false
+  )
+)
+precondition(
+  unknownModePlan == .deferReconcile(endImmediately: ["native-3"]),
+  "unresolved workspace mode defers killing same-user non-E2EE activity without starting plaintext work"
+)
+let e2eeSelectedPlan = ConversationActivityPolicy.planExisting(
+  [aliceWorkActivity],
+  context: ConversationActivityPolicy.ReconcileContext(
+    supported: true,
+    preferenceEnabled: true,
+    systemAuthorized: true,
+    userId: "alice",
+    workspaceId: "ws-e2ee",
+    workspaceMode: .e2ee,
+    loading: false
+  )
+)
+precondition(
+  e2eeSelectedPlan == .disabled(endImmediately: ["native-1"]),
+  "selecting an E2EE workspace immediately ends existing Live Activities"
+)
+let duplicateActivity = ConversationActivityPolicy.ExistingActivity(
+  id: "native-4",
+  activityId: "lody-conversations:v5:ws-b:alice",
+  workspaceId: "ws-b",
+  lifecycle: .stale,
+  workspaceMode: .plaintext
+)
+let endedSummaryActivity = ConversationActivityPolicy.ExistingActivity(
+  id: "native-5",
+  activityId: "lody-conversations:v5:ws-b:alice",
+  workspaceId: "ws-b",
+  lifecycle: .ended,
+  workspaceMode: .plaintext
+)
+let steadyPlan = ConversationActivityPolicy.planExisting(
+  [endedSummaryActivity, aliceWorkActivity, duplicateActivity, bobActivity],
+  context: ConversationActivityPolicy.ReconcileContext(
+    supported: true,
+    preferenceEnabled: true,
+    systemAuthorized: true,
+    userId: "alice",
+    workspaceId: "ws-b",
+    workspaceMode: .plaintext,
+    loading: false
+  )
+)
+precondition(
+  steadyPlan == .ready(keepId: "native-1", endImmediately: ["native-4", "native-2"], endedSummaryIds: ["native-5"]),
+  "steady state keeps the first live activity, separates ended summary cards, and removes duplicates/mismatches"
+)
+
+let now = Date(timeIntervalSince1970: 1_700_000_000)
+precondition(
+  ConversationActivityPolicy.needsStaleRefresh(staleDate: nil, now: now),
+  "missing staleDate triggers proactive refresh"
+)
+precondition(
+  ConversationActivityPolicy.needsStaleRefresh(staleDate: now.addingTimeInterval(600), now: now),
+  "staleDate within 15 minutes triggers proactive refresh on foreground reconcile"
+)
+precondition(
+  !ConversationActivityPolicy.needsStaleRefresh(staleDate: now.addingTimeInterval(1500), now: now),
+  "fresh staleDate avoids redundant ActivityKit updates"
+)
+precondition(
+  ConversationActivityPolicy.endStrategy(activeCount: 1, hasItems: true, hasActiveActivity: true) == .none,
+  "running work keeps the Live Activity active"
+)
+precondition(
+  ConversationActivityPolicy.endStrategy(activeCount: 0, hasItems: true, hasActiveActivity: true) == .keepCompletedSummary,
+  "completing active work with unread items preserves the Lock Screen summary instead of immediate dismissal"
+)
+precondition(
+  ConversationActivityPolicy.endStrategy(activeCount: 0, hasItems: true, hasActiveActivity: false) == .preserveEndedSummary,
+  "subsequent catalog ticks keep an already-ended unread Lock Screen summary until items are read"
+)
+precondition(
+  ConversationActivityPolicy.endStrategy(activeCount: 0, hasItems: false, hasActiveActivity: true) == .dismissImmediately,
+  "clearing all unread items immediately dismisses the Live Activity"
+)
+print("PASS: Live Activity loading/mode preservation, E2EE fencing, proactive stale refresh, and completion summary policy")

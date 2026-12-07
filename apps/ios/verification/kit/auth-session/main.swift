@@ -111,10 +111,11 @@ actor ModeRefreshGate {
     visual.layoutIfNeeded()
     let metal = visual.subviews.compactMap { $0 as? MTKView }.first
     precondition(metal != nil, "The login Metal shader must compile on the simulator")
-    let scale = visual.traitCollection.displayScale > 0 ? visual.traitCollection.displayScale : UIScreen.main.scale
-    let cell = CGFloat(max(2, Int((1.5 * scale).rounded()))) / scale
+    let scale = max(visual.traitCollection.displayScale, UIScreen.main.scale)
+    let cell = max(2, (1.5 * scale).rounded()) / scale
     let drawableSize = metal!.drawableSize
-    precondition(drawableSize == CGSize(width: floor(378 / cell), height: floor(360 / cell)), "Login dither uses whole-pixel 1.5 pt cells")
+    precondition(drawableSize == CGSize(width: floor(378 / cell), height: floor(360 / cell)),
+                 "Login dither snaps 1.5 pt cells to whole pixels")
     visual.frame.size.height = 0
     visual.setNeedsLayout()
     visual.layoutIfNeeded()
@@ -123,7 +124,7 @@ actor ModeRefreshGate {
     visual.frame.size.height = 300
     visual.setNeedsLayout()
     visual.layoutIfNeeded()
-    precondition(metal!.drawableSize == CGSize(width: floor(378 / cell), height: floor(300 / cell)),
+    precondition(metal!.drawableSize == CGSize(width: drawableSize.width, height: floor(300 / cell)),
                  "Reopening the login visual must resize to its new visible bounds")
     print("PASS: login Metal compiles and folding retains whole-cell rendering")
     let session = AuthSession()

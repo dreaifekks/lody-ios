@@ -14,8 +14,15 @@ Mobile attachment drafts and the durable send scheduler remain mobile-owned.
 HTML document with the existing CSP and inline WASM and copies dependency license
 text alongside it. Platform builders supply their own output directory.
 
-The runtime and native decoder pin Flock 0.5.0, Streams Client 0.13.1,
-Streams CRDT 0.21.1 and Loro 1.17.0, matching the Lody workspace.
+The runtime and native decoder pin Flock 0.5.0, Loro Repo 0.29.2, Streams Client 0.17.1,
+Streams CRDT 0.26.2 and Loro 1.19.1, matching the Lody workspace.
+When IndexedDB is available, `src/runtime/workspace-repo.ts` opens one workspace-scoped
+`LoroRepo` backed by `IndexedDBStorageAdaptor`, `ResilientRemoteCursorStore`,
+`IncompleteRecoveryStore`, and `StreamsTransportAdapter` so `:meta`, `:wf:workspace`,
+`:mf:*`, and `:s:<id>` replicas and their remote cursors persist across restarts and
+catch up incrementally over the pooled `loro-ds-v1` WebSocket without redundant
+`/bootstrap` calls. Synced live `workspaceReplica` serves read-only MCP selection,
+Agent Role resolution/mentions, and workspace Project reads directly.
 Control reads and durable uploads retain separate 15-second budgets; long-poll
 uses a 35-second poll budget. Uploads explicitly set `uploadTimeoutMs` because
 Streams Client 0.12+ otherwise defaults to 60 seconds, beyond native command
@@ -28,84 +35,78 @@ Run `pnpm --filter @lody/cloud-runtime typecheck`. Existing behavioral fixtures
 under `apps/ios/tests` now load these shared production sources, retaining
 protocol, write ordering, uncertain delivery and recovery checks.
 
+## Streams WebSocket
+
+Built runtimes enable `LODY_MOBILE_STREAMS_WS` by default (set
+`LODY_LORO_STREAMS_WS_ENABLED=0` or `false` in `.env.local` or the build
+environment to opt out to HTTP long-poll). It does not change the storage
+namespace. When on, one pooled `loro-ds-v1` socket per workspace and gateway,
+authenticated with the workspace Streams grant, carries:
+
+- caught-up catalog watchers (`:meta`, machine streams, the workspace stream) and
+  Loro session reads;
+- Machine RPC replies and Roost session-history (`:sh:`) streams;
+- machine presence: a read-only ephemeral JOIN of `:meta` `presence` on the grant
+  gateway, even when HTTP presence would use the shard host. Stopping it disposes
+  the room, which releases its socket lease;
+- appends from every `clientFor` and catalog client once that socket is ready.
+  Before it is ready, appends use HTTP. The SDK resends over HTTP only when the
+  server reports the frame not executed; an unacknowledged socket append is an
+  unknown outcome and is not replayed.
+
+The socket renews its grant for the active workspace even after the RPC that
+opened it ends. A server auth close invalidates the refused grant before the
+read falls back to HTTP. Bootstrap, catch-up, stream creation and every other
+request stay on HTTP.
+
+`createTailReader` returns each up-to-date checkpoint in the shape of a
+`readOnce({live: 'long-poll'})` result (JSON streams as one JSON array, as HTTP
+returns them), so the callers' budgets, cursors and retry rules are unchanged; 30
+quiet seconds return an empty up-to-date window, as a long-poll timeout does. Bytes
+inside an unfinished batch are never returned past the last offset the server
+confirmed. A dropped socket or error finishes that read over HTTP long-poll from
+that offset and keeps WebSocket reads off for 30 seconds, doubling to 10 minutes
+while it keeps failing.
+
 ## Roost sessions
 
 The Developer Mode / Roost History beta preference selects Roost for new sessions
-only when the owner advertises `sessionHistory` v4, using the pinned upstream
+only when the owner advertises `sessionHistory` v5, using the pinned upstream
 `resolveNewSessionHistoryBackend` policy. The preference is off by default;
 unsupported machines create Loro sessions. The resulting backend is written in
 session metadata and never changed by this preference. New Tabs use the same
 selection policy.
 
 The session's metadata selects its history backend. A remote plaintext Roost
-session requests an exact-session Streams grant, including before its metadata
-contains publication fields. Pending publication, a request for machine
-authorization, temporary transport failure, or local replica quota exhaustion
-can use the owning machine after a fresh session read admits access. The native
-host reports a backend without the read-grant route (HTTP 404) as required
-machine authorization, so the machine read path remains. A Streams
-access refusal ends the read route. Streams prepares its first readable
-window independently during machine admission and while the machine serves
-history. A source switch releases waiting reads to the new source and expires
-former replies and cursors. The sync status shows the selected source and the
-current Streams outcome, including when a previous publication is still readable.
-Sharing from Streams applies the captured tail and reads a complete history.
-Permission responses and history writes use owner RPC. The control document
-carries the shared queue and human-input receipts.
+session syncs bidirectionally over its Loro Streams session-history stream
+`{workspaceId}:sh:{sessionId}` in bucket `lody` through `@loro-dev/roost@0.4.0`
+and Native Effect `@loro-dev/streams-crdt/effect`, reusing the workspace Streams
+grant and pooled `loro-ds-v1` WebSocket (`workspaceSocketPoolKey`). No separate
+`historyToken`, `lody-rh` read-grant, or owner history RPC exists. Each account
+and backend scope persists its Roost writer identity seed in `localStorage`
+(`lody:roost-device-identity-v1:<scope>`), cleared on sign-out alongside
+IndexedDB. Active replicas for the same session are ref-counted so sharing
+exports reuse the live replica instead of opening a competing IndexedDB owner,
+and `disableWebLocks: true` prevents WebKit Web Locks stalls.
 
-The native `historyToken` broker obtains an exact-session Streams lease for the
-published history and intent-bound owner RPC proofs for writes. The runtime
-long-polls the history stream from its last locally applied position. The account
-credential stays native.
-
-Both the control stream and published history must be ready before the runtime
-reports a Roost session as live. A failed read clears that reader's readiness
-while the other reader continues. The host obtains a short-lived exact-session
-Streams grant. The runtime opens the latest published window, backs scroll with
-older windows, and resumes from its durable applied offset. After a history
-subscription failure, live readiness requires a fresh checkpoint that the
-transcript has loaded.
-The replica checkpoint includes its forward offset. A caught-up checkpoint that
-differs from the installed window reloads the window. An idle tail long poll
-starts again. An access refusal clears readiness and stops retries for that
-binding. Binding observers follow the current meta replica across reconnects
-(`RuntimeContext.observeMeta`).
-With the control stream caught up and a readable history window installed, Stop
-and Steer can target the known turn and permission requests can be answered
-while the subscription reconnects. Sending
-also requires the session's history metadata. These commands keep their existing
-owner checks. The host displays the sync status independently of command readiness.
-New history on the same source queues a metadata refresh after the in-flight
-read finishes. The runtime can use the last complete metadata from that source
-while the refresh runs. Changing the source clears that metadata.
+Both the control stream (`:s:<id>`) and the Roost history replica must be ready
+before the runtime reports a Roost session as live. The replica joins at tail,
+loads the latest page, backs scroll with cursor-based older pages, and restores
+a reopened session to its last readable `historyAnchorId` turn. User turns
+persist `humanInputReceipts` on `:s:<id>` and write directly into the local
+Roost CRDT (`acceptUserTurn`), awaiting up to 5 seconds for upload confirmation
+before recording the newer-pointer-guarded dispatch pointer on `:meta` and
+sending best-effort `session/dispatch-turn` RPC acceleration (an unconfirmed
+upload stays `uploaded` and completes dispatch in the background when sync
+recovers, reconciled via `RetryPendingInput` and native Outbox). Permission
+replies and proposal-notice outcomes write directly to the Roost CRDT and wait
+for upload confirmation. HTTP 403 with `space_read_only` latches `writeBlocked`
+in `historySync` without interrupting reads. Sharing snapshots read the full
+history through the shared replica.
 
 The iOS runtime package holds the authoring source in `vendor/upstream-roost`.
 The iOS asset build verifies the generated `src/runtime/upstream-roost.js` against
 that source. Android's runtime snapshot carries the verified module and licenses.
-Ready Roost inputs use the same workspace input coordinator as Lody and its
-account/workspace-scoped IndexedDB storage. It persists the exact input before
-handoff, orders inputs by session and checks the owner after an uncertain
-acceptance. If the owner reports the input unobserved, the coordinator may submit
-the same immutable entry again. Guide delivery uses the upstream delivery code
-and its durable delivery-started fence; it does not repeat a guide after that
-fence. Queued inputs use the shared control-document queue and wait behind earlier
-Roost inputs. That wait depends on the owner, so it does not hold the session:
-Stop, steer and edits stay available, and only later sends of the same session
-wait behind it. It ends before the host's send deadline with
-`previous_input_pending` and writes nothing; both hosts keep the message pending
-and send it again with the same identity, as Web keeps waiting. A queue item remains in the control document until its guide input
-is saved. The mobile runtime uploads the human-input receipt before the owner
-handoff and retries a failed upload with the same input identity. A user can
-retry the original input from the transcript after a failure, or cancel a pending
-input while its session is syncing; an owner may already
-have accepted it. Archiving or deleting a Roost session cancels its pending inputs through the shared
-coordinator before changing metadata. Signing out does not erase pending input data.
-
-The transcript opens with the latest published page and requests older pages as
-the reader scrolls. The full history directory is read in the background for
-send configuration and turn counts. Both mobile runtime WebViews allow
-persistent storage for the replica and pending inputs. Sharing captures the
-full published snapshot.
 
 ## Host contract
 
@@ -296,10 +297,11 @@ whenever a calibration changes the offset, since hosts learn it from `nowMs`.
 `statusViewCommand({ workspaceId, command, scope? })` plans against the current
 replicas (`scope` names the list a `move` happened in, default `team`) and
 writes session fields to the meta Flock and sections to the workspace Flock,
-one append each; it returns `{ writes }`, 0 when the planner refused. A write
-commits to the live replica before its append, so a failed append (this or a
-dispatch pointer) discards that replica and bootstraps it again: the unsent
-commit is neither shown nor replayed. `snoozePresets()` resolves the four presets
+one append each; it returns `{ writes }`, 0 when the planner refused. Each write
+stages on a temporary cloned Flock, appends once, and imports into the live
+replica via `importJson` only after server confirmation so failed appends never
+dirty live replicas or trigger redundant re-bootstraps, and `StreamsCrdt` never
+double-uploads. `snoozePresets()` resolves the four presets
 on the server clock. Every send clears Later / Settled on the conversation it
 belongs to (a Tab or side chat resolves to its conversation, `touchOnSend`): a
 dispatch in its pointer append, Loro or Roost, and a guide or an accepted edit

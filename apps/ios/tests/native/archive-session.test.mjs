@@ -23,8 +23,8 @@ const bundle = await build({
           namespace: 'test',
         }));
         b.onLoad({ filter: /.*/, namespace: 'test' }, () => ({
-          contents:
-            'export class StreamsClient { constructor(args) { return new globalThis.__archiveClient(args); } }',
+          contents: `export * from ${JSON.stringify(import.meta.resolve('@loro-dev/streams-client').replace(/^file:\/\//, ''))}; export class StreamsClient { constructor(args) { return new globalThis.__archiveClient(args); } }`,
+          resolveDir: '/',
         }));
       },
     },
@@ -38,6 +38,7 @@ const {
   markSessionRead,
   renameSession,
   setSessionOwner,
+  unlinkPullRequest,
 } = await import(
   `data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`
 );
@@ -185,11 +186,47 @@ test('mark read writes lastReadAt onto the session meta', async () => {
       },
     },
   };
-  await markSessionRead({ sessionId: 's1', lastReadAt: 250 }, replica);
+  assert.deepEqual(
+    await markSessionRead({ sessionId: 's1', lastReadAt: 250 }, replica),
+    { lastReadAt: 250 },
+  );
   assert.equal(remoteMeta.get(['m', 'session-s1', 'lastReadAt']), 250);
   assert.equal(meta.get(['m', 'session-s1', 'lastReadAt']), 250);
-  await markSessionRead({ sessionId: 's1', lastReadAt: 200 }, replica);
+  assert.equal(
+    await markSessionRead({ sessionId: 's1', lastReadAt: 200 }, replica),
+    null,
+  );
   assert.equal(meta.get(['m', 'session-s1', 'lastReadAt']), 250);
+  assert.deepEqual(
+    await markSessionRead(
+      { sessionId: 's1', seenFailedUserMsgId: 'turn-2' },
+      replica,
+    ),
+    { lastSeenFailedUserMsgId: 'turn-2' },
+  );
+  assert.equal(
+    remoteMeta.get(['m', 'session-s1', 'lastSeenFailedUserMsgId']),
+    'turn-2',
+  );
+  assert.equal(
+    await markSessionRead(
+      { sessionId: 's1', seenFailedUserMsgId: 'turn-2' },
+      replica,
+    ),
+    null,
+  );
+  assert.deepEqual(
+    await markSessionRead(
+      { sessionId: 's1', lastReadAt: 300, seenFailedUserMsgId: 'turn-3' },
+      replica,
+    ),
+    { lastReadAt: 300, lastSeenFailedUserMsgId: 'turn-3' },
+  );
+  assert.equal(remoteMeta.get(['m', 'session-s1', 'lastReadAt']), 300);
+  assert.equal(
+    remoteMeta.get(['m', 'session-s1', 'lastSeenFailedUserMsgId']),
+    'turn-3',
+  );
   await assert.rejects(
     markSessionRead({ sessionId: 'missing', lastReadAt: 1 }, replica),
     /session_not_found/,
@@ -508,6 +545,65 @@ test('closing and reopening a Tab changes only that shared flag after acknowledg
   assert.equal(remote.get(['m', 'session-root', 'isTabClosed']), false);
   await assert.rejects(
     setTabClosed({ sessionId: 'missing', closed: true }, meta),
+    /session_not_found/,
+  );
+});
+
+test("unlinking a PR writes only the user's case-folded link record after acknowledgement", async () => {
+  const flock = new Flock('pr-links'),
+    remote = new Flock('pr-links-remote');
+  const url = 'https://github.com/Acme/Web/pull/7';
+  const field = 'prLink:https://github.com/acme/web/pull/7';
+  flock.set(['e', 'session-s1'], true);
+  flock.set(['m', 'session-s1'], {
+    id: 's1',
+    pullRequests: [{ url, status: 'open' }],
+  });
+  // A skewed clock elsewhere wrote a newer link; the unlink must still win.
+  flock.set(['m', 'session-s1', field], { k: 'l', o: 'a', t: 2000 });
+  flock.commit();
+  remote.importFile(flock.exportFile());
+  let fail = true;
+  const meta = {
+    flock,
+    client: {
+      async append({ part }) {
+        if (fail) throw new Error('offline');
+        remote.importJson(unframe(part.body));
+        return { ok: true };
+      },
+    },
+  };
+  const args = { sessionId: 's1', url: `${url}/files` };
+  await assert.rejects(
+    unlinkPullRequest(args, meta, () => 1000),
+    /offline/,
+  );
+  assert.deepEqual(flock.get(['m', 'session-s1', field]), {
+    k: 'l',
+    o: 'a',
+    t: 2000,
+  });
+  fail = false;
+  await unlinkPullRequest(args, meta, () => 1000);
+  for (const replica of [flock, remote])
+    assert.deepEqual(replica.get(['m', 'session-s1', field]), {
+      k: 'u',
+      o: 'u',
+      t: 2001,
+    });
+  assert.deepEqual(remote.get(['m', 'session-s1']).pullRequests, [
+    { url, status: 'open' },
+  ]);
+  await assert.rejects(
+    unlinkPullRequest(
+      { sessionId: 's1', url: 'https://gitlab.com/a/b/-/merge_requests/1' },
+      meta,
+    ),
+    /pull_request_unlink_unavailable/,
+  );
+  await assert.rejects(
+    unlinkPullRequest({ sessionId: 'missing', url }, meta),
     /session_not_found/,
   );
 });

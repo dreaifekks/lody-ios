@@ -5,6 +5,14 @@ export function wakeSessionReads() {
   for (const wake of [...retryWaiters]) wake();
 }
 
+function retryAfterOf(error: unknown): number | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const value = (error as { retryAfterMs?: unknown }).retryAfterMs;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0)
+    return undefined;
+  return value;
+}
+
 export async function retrySessionRead<T>(
   signal: AbortSignal,
   read: () => Promise<T>,
@@ -22,6 +30,9 @@ export async function retrySessionRead<T>(
       signal.throwIfAborted();
       onRetry(error);
       signal.throwIfAborted();
+      const retryAfter = retryAfterOf(error);
+      const waitMs =
+        retryAfter !== undefined ? Math.max(delay, retryAfter) : delay;
       let woke = false;
       await new Promise<void>((resolve, reject) => {
         const cleanup = () => {
@@ -41,7 +52,7 @@ export async function retrySessionRead<T>(
         const timer = setTimeout(() => {
           cleanup();
           resolve();
-        }, delay);
+        }, waitMs);
         retryWaiters.add(wake);
         signal.addEventListener('abort', abort, { once: true });
       });

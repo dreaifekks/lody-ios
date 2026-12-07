@@ -37,12 +37,34 @@ struct LodyAgentLogo: View {
     let kind: String
     let text: String
 
+    private var normalizedKind: String {
+        switch kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "claude-p", "claude-code":
+            return "claude"
+        case "antigravity-acp":
+            return "antigravity"
+        case "kimi-code":
+            return "kimi"
+        case "grok-build":
+            return "grok"
+        case "pi-acp":
+            return "pi"
+        case "minimax-code":
+            return "minimax"
+        case "glm-acp-agent":
+            return "glm"
+        case let value:
+            return value
+        }
+    }
+
     var body: some View {
+        let logoKind = normalizedKind
         ZStack {
             RoundedRectangle(cornerRadius: 5, style: .continuous)
-                .fill(agentLogoBackground(kind))
+                .fill(agentLogoBackground(logoKind))
 
-            switch kind {
+            switch logoKind {
             case "codex":
                 AgentAssetImage(name: "AgentCodex")
             case "claude":
@@ -51,6 +73,22 @@ struct LodyAgentLogo: View {
                 AgentAssetImage(name: "AgentKimi")
             case "deepseek":
                 AgentAssetImage(name: "AgentDeepSeek")
+            case "antigravity":
+                AgentAssetImage(name: "AgentAntigravity")
+            case "devin":
+                AgentAssetImage(name: "AgentDevin")
+            case "grok":
+                AgentAssetImage(name: "AgentGrok")
+            case "pi":
+                AgentAssetImage(name: "AgentPi")
+            case "bub":
+                AgentAssetImage(name: "AgentBub")
+            case "dimcode":
+                AgentAssetImage(name: "AgentDimcode")
+            case "sorbet":
+                AgentAssetImage(name: "AgentSorbet")
+            case "glm":
+                AgentAssetImage(name: "AgentGlm")
             case "mimo":
                 Text("mi")
                     .font(.system(size: 9, weight: .black, design: .rounded))

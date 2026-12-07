@@ -278,7 +278,11 @@ final class DiagnosticsStore: @unchecked Sendable {
         return value.count == 16 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
       case "message", "attempt", "oneSignalApp", "requestId": return UUID(uuidString: value) != nil
       case "stage":
-        return ["image_upload", "file_upload", "multipart_create", "multipart_part", "multipart_complete", "multipart_abort"].contains(value)
+        return [
+          "image_upload", "file_upload", "multipart_create", "multipart_part", "multipart_complete", "multipart_abort",
+          "file_content_rpc", "file_content_response", "file_content_store", "file_content_decode",
+          "quicklook_rpc", "quicklook_parse", "quicklook_response", "quicklook_prepare",
+        ].contains(value)
       case "httpStatus": return Int(value).map { (100...599).contains($0) } ?? false
       case "cfRay":
         return value.utf8.count <= 36 && value.range(of: "^[0-9a-f]{16,32}-[A-Z]{3}$", options: .regularExpression) != nil
@@ -303,7 +307,8 @@ final class DiagnosticsStore: @unchecked Sendable {
       case "readStage": return ["bootstrap", "catchup", "poll"].contains(value)
       case "syncStatus", "runtimePhase":
         return ["starting", "syncing", "live", "offline", "background", "failed", "stopped"].contains(value)
-      case "syncCode", "runtimeReason": return Self.syncCode(value) == value
+      case "syncCode", "runtimeReason", "diagnosticStage", "fileErrorCode": return Self.syncCode(value) == value
+      case "streamKind": return ["meta", "workspace", "machine", "session", "repo"].contains(value)
       case "permission": return ["notDetermined", "denied", "authorized", "provisional", "ephemeral"].contains(value)
       case "reason":
         return ["start", "background", "foreground", "catalog_inactive", "create_cancelled", "toggle_off",

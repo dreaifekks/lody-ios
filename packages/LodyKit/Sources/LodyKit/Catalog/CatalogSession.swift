@@ -1,5 +1,8 @@
 import Foundation
 import LodyCore
+#if canImport(UIKit)
+import UIKit
+#endif
 
 @MainActor
 final class CatalogSession {
@@ -16,6 +19,7 @@ final class CatalogSession {
     var state = "syncing"
     var machines = 0
     var syncedAt: Int?
+    var decodeSeq = 0
 
     init(owner: String, key: String, workspaceId: String, generation: Int) {
       self.owner = owner
@@ -33,9 +37,17 @@ final class CatalogSession {
     let mode: WorkspaceContentMode
   }
 
+  private struct PendingPersist {
+    let key: String
+    let value: String
+    let generation: Int
+    let owner: String
+  }
+
   private weak var runtime: DataRuntime?
   private var observer: NSObjectProtocol?
   private var modeObserver: NSObjectProtocol?
+  private var lifecycleObservers: [NSObjectProtocol] = []
   private var choice = (user: "", workspace: "")
   private var trigger: Trigger?
   private var refreshes = 0
@@ -44,6 +56,9 @@ final class CatalogSession {
   private var snapshot = CatalogSnapshot()
   private var raw = "null"
   private var latestUserMessages: [String: String] = [:]
+  private static let decodeQueue = DispatchQueue(label: "ai.lody.mobile.catalog-decode", qos: .userInitiated)
+  private var pendingPersist: PendingPersist?
+  private var persistTask: Task<Void, Never>?
 
   func attach(_ runtime: DataRuntime) {
     if self.runtime !== runtime {
@@ -68,6 +83,15 @@ final class CatalogSession {
         MainActor.assumeIsolated { CatalogSession.shared.reconcile() }
       }
     }
+    #if canImport(UIKit)
+    if lifecycleObservers.isEmpty {
+      lifecycleObservers = [UIApplication.willResignActiveNotification, UIApplication.didEnterBackgroundNotification].map { name in
+        NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { _ in
+          MainActor.assumeIsolated { CatalogSession.shared.flushPendingPersist() }
+        }
+      }
+    }
+    #endif
     reconcile()
   }
 
@@ -111,6 +135,9 @@ final class CatalogSession {
     trigger = next
     let previous = watch
     watch = nil
+    persistTask?.cancel()
+    persistTask = nil
+    pendingPersist = nil
     if let previous { runtime.stop(owner: previous.owner) }
     snapshot.userId = userId
     snapshot.workspaceId = selected?.id ?? ""
@@ -184,21 +211,61 @@ final class CatalogSession {
 
   private func receive(owner: String, state phase: String, catalog: String?) {
     guard let watch, watch.owner == owner else { return }
-    var phase = phase
     if let catalog {
-      if let digest = CatalogDigest.decode(catalog) {
-        runtime?.knownRepos = digest.repos
-        let syncedAt = Int(Date().timeIntervalSince1970 * 1000)
-        watch.received = true
-        watch.syncedAt = syncedAt
-        watch.machines = digest.machineIds.count
-        let saved = #"{"catalog":"# + catalog + #","syncedAt":\#(syncedAt)}"#
-        setCatalog(saved, sessions: digest.latestUserMessages)
-        persist(saved, watch: watch)
-      } else {
-        phase = "failed"
+      watch.decodeSeq += 1
+      let seq = watch.decodeSeq
+      let syncedAt = Int(Date().timeIntervalSince1970 * 1000)
+      let saved = #"{"catalog":"# + catalog + #","syncedAt":\#(syncedAt)}"#
+      // Decode multi-MB catalog payloads off the main actor and pre-seed SessionPublished
+      // so neither CatalogDigest nor SessionCatalog blocks UI/outbox main-thread work.
+      Self.decodeQueue.async {
+        let digest = CatalogDigest.decode(catalog)
+        let decoded = digest == nil ? nil : SessionCatalog.decode(saved: Data(saved.utf8))
+        DispatchQueue.main.async {
+          MainActor.assumeIsolated {
+            CatalogSession.shared.finishReceive(
+              owner: owner, seq: seq, phase: phase, syncedAt: syncedAt,
+              saved: saved, digest: digest, decoded: decoded
+            )
+          }
+        }
       }
+      return
     }
+    applyPhase(phase, watch: watch)
+  }
+
+  private func finishReceive(
+    owner: String,
+    seq: Int,
+    phase: String,
+    syncedAt: Int,
+    saved: String,
+    digest: CatalogDigest?,
+    decoded: SessionCatalog?
+  ) {
+    guard let watch, watch.owner == owner, watch.decodeSeq == seq else { return }
+    var phase = phase
+    if let digest {
+      runtime?.knownRepos = digest.repos
+      watch.received = true
+      watch.syncedAt = syncedAt
+      watch.machines = digest.machineIds.count
+      setCatalog(saved, sessions: digest.latestUserMessages)
+      if let decoded {
+        SessionPublished.seed(
+          userId: snapshot.userId, workspaceId: watch.workspaceId,
+          revision: snapshot.catalogRevision, catalog: decoded
+        )
+      }
+      persist(saved, watch: watch)
+    } else {
+      phase = "failed"
+    }
+    applyPhase(phase, watch: watch)
+  }
+
+  private func applyPhase(_ phase: String, watch: Watch) {
     if ["starting", "failed", "stopped", "background"].contains(phase) {
       snapshot.presence = CatalogPresence(workspaceId: watch.workspaceId)
     }
@@ -221,11 +288,28 @@ final class CatalogSession {
   }
 
   private func persist(_ value: String, watch: Watch) {
-    let key = watch.key, generation = watch.generation, owner = watch.owner
+    // Coalesce bursty catalog updates so multi-MB SQLite writes do not serialize behind urgent outbox writes.
+    pendingPersist = PendingPersist(key: watch.key, value: value, generation: watch.generation, owner: watch.owner)
+    persistTask?.cancel()
+    persistTask = Task { @MainActor [weak self] in
+      do {
+        try await Task.sleep(nanoseconds: 500_000_000)
+      } catch {
+        return
+      }
+      self?.flushPendingPersist()
+    }
+  }
+
+  func flushPendingPersist() {
+    persistTask?.cancel()
+    persistTask = nil
+    guard let pending = pendingPersist else { return }
+    pendingPersist = nil
     LocalStore.queue.async {
-      do { try LocalStore.shared.write(key, value, generation: generation) } catch {
+      do { try LocalStore.shared.write(pending.key, pending.value, generation: pending.generation) } catch {
         DispatchQueue.main.async {
-          MainActor.assumeIsolated { CatalogSession.shared.saveFailed(owner: owner) }
+          MainActor.assumeIsolated { CatalogSession.shared.saveFailed(owner: pending.owner) }
         }
       }
     }

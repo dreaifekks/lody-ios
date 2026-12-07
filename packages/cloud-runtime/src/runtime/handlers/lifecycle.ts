@@ -8,28 +8,24 @@ import {
   releaseReserve,
   traceSessionResume,
   traceStalledReads,
-  startAcceptedInputs,
   stopSessions,
-  resumeAcceptedInputs,
   resumeSessions,
 } from '../session';
-import type { RuntimeContext } from './context.ts';
-import type { HistoryTokenIntent } from '../../contract/sharing.ts';
-import { sessionActionMeta } from '../fork-session';
-
+import { suspendAllMobileRoostReplicas } from '../upstream-roost-history';
+import { scopedWorkspaceGrant, type RuntimeContext } from './context.ts';
 import {
-  machineSupportsSessionHistoryIncremental,
-  machineSupportsSessionHistorySubscription,
-  machineSupportsSessionHistoryPatches,
-  machineSupportsSessionHistoryInspection,
-  machineSupportsSessionInputAcceptance,
-  machineSupportsSessionInputDispatch,
-  type SendMetadata,
-} from '../upstream-roost.js';
+  isStreamsWebSocketEnabled,
+  resumeTailReaders,
+  setWorkspaceSocketGrant,
+} from '../live-read.ts';
+import { sessionActionMeta } from '../fork-session';
+import { machineSupportsSessionHistoryProtocol } from '../upstream-roost.js';
 
 export function registerLifecycle(ctx: RuntimeContext) {
   const { channel, state, getGrant, emitSession, markDispatch } = ctx;
-  const getDocMeta = (roomId: string): SendMetadata | undefined => {
+  const getDocMeta = (
+    roomId: string,
+  ): { exists: boolean; meta?: Record<string, unknown> } | undefined => {
     const replica = state.metaReplica;
     if (!replica || state.unhealthy.has('meta')) return undefined;
     const exists = replica.flock.get(['e', roomId]);
@@ -71,28 +67,16 @@ export function registerLifecycle(ctx: RuntimeContext) {
         | undefined;
       return {
         backend: 'roost' as const,
-        cloud: {
-          metadata: () =>
-            isCurrent() ? getDocMeta(`session-${id}`)?.meta : undefined,
-          observe: (wake: () => void) => ctx.observeMeta(wake),
-        },
         accountId: user,
         machineId: meta.machineId as string,
-        incremental:
-          machineSupportsSessionHistoryIncremental(capabilityCarrier),
-        live: machineSupportsSessionHistorySubscription(capabilityCarrier),
-        getHistoryProof: (intent: HistoryTokenIntent) =>
-          ctx.broker('historyToken', { intent }),
-        acceptsInput: machineSupportsSessionInputAcceptance(capabilityCarrier),
-        dispatchesInput: machineSupportsSessionInputDispatch(capabilityCarrier),
+        protocolSupported:
+          machine === undefined ||
+          machineSupportsSessionHistoryProtocol(capabilityCarrier),
         isArchived: meta.isArchived === true,
         latestUserMsgId:
           typeof meta.latestUserMsgId === 'string'
             ? meta.latestUserMsgId
             : undefined,
-        patches: machineSupportsSessionHistoryPatches(capabilityCarrier),
-        coherentInspection:
-          machineSupportsSessionHistoryInspection(capabilityCarrier),
         isCurrent,
       };
     };
@@ -126,7 +110,14 @@ export function registerLifecycle(ctx: RuntimeContext) {
   let scopeStartVersion = 0;
   channel.handle(
     'start',
-    async ({ workspaceId, userId, active, knownRepos, workspaceReadOnly }) => {
+    async ({
+      workspaceId,
+      userId,
+      active,
+      knownRepos,
+      workspaceReadOnly,
+      nativeRepoStorage,
+    }) => {
       channel.emit('diagnostic', {
         stage: globalThis.isSecureContext
           ? 'secure_context'
@@ -134,41 +125,37 @@ export function registerLifecycle(ctx: RuntimeContext) {
         stream: globalThis.location?.origin ?? 'unknown',
       });
       const version = ++scopeStartVersion;
-      if (workspaceId !== state.workspace || userId !== state.userId) {
+      const nextNativeRepoStorage = nativeRepoStorage === true;
+      if (
+        workspaceId !== state.workspace ||
+        userId !== state.userId ||
+        nextNativeRepoStorage !== state.nativeRepoStorage
+      ) {
         forgetSettings();
         forgetShortcuts();
+        await suspendAllMobileRoostReplicas();
         await ctx.disposeProviderOperations?.();
+        await ctx.resetWorkspaceRepo?.();
       }
       if (version !== scopeStartVersion) return {};
       const scopeChanged =
         workspaceId !== state.workspace || userId !== state.userId;
       if (scopeChanged) {
         stopSessions();
+        ctx.closeTodayPages?.();
         state.workspaceReplica = undefined;
         state.pinSections = { sections: [], loaded: false };
       }
       state.workspace = workspaceId;
       state.userId = userId;
+      state.nativeRepoStorage = nextNativeRepoStorage;
+      if (scopeChanged && isStreamsWebSocketEnabled())
+        setWorkspaceSocketGrant(
+          workspaceId,
+          scopedWorkspaceGrant(ctx, workspaceId, userId),
+          userId,
+        );
       state.workspaceReadOnly = workspaceReadOnly === true;
-      startAcceptedInputs({
-        accountId: userId,
-        workspaceId,
-        getGrant,
-        emit: emitSession,
-        markDispatch,
-        async getDocMeta(roomId) {
-          if (state.workspace !== workspaceId || state.userId !== userId)
-            throw new Error('workspace_changed');
-          if (!state.metaReplica || state.unhealthy.has('meta'))
-            throw new Error('metadata_not_ready');
-          return getDocMeta(roomId);
-        },
-        resolveTarget: (id) => {
-          if (state.workspace !== workspaceId || state.userId !== userId)
-            throw new Error('workspace_changed');
-          return resolveTarget(id);
-        },
-      });
       state.knownProjects = Object.entries(knownRepos ?? {}).map(
         ([id, repoFullName]) => ({ id, repoFullName }),
       );
@@ -192,31 +179,52 @@ export function registerLifecycle(ctx: RuntimeContext) {
       refreshClock();
       ctx.publish();
       ctx.startPresence();
+      ctx.reconnectWorkspaceRepo?.();
+      resumeTailReaders();
       resumeSessions();
       traceSessionResume();
-      resumeAcceptedInputs();
-    } else ctx.stopPresence();
+    } else {
+      ctx.stopPresence();
+      void suspendAllMobileRoostReplicas();
+    }
     return {};
   });
   channel.handle('ping', () => {
     traceStalledReads();
     return {};
   });
-  channel.handle('openSession', async ({ sessionId, historyStart }) => {
-    const result = openSession(
+  ctx.warmSession = (sessionId: string) => {
+    if (!state.workspace) return;
+    void openSession(
       sessionId,
       state.workspace,
       getGrant,
       emitSession,
       markDispatch,
-      true,
+      false,
       resolveTarget(sessionId),
-      historyStart,
     );
     ctx.publishSubscriptions();
-    await result;
-    return {};
-  });
+  };
+  channel.handle(
+    'openSession',
+    async ({ sessionId, historyStart, historyAnchorId }) => {
+      const result = openSession(
+        sessionId,
+        state.workspace,
+        getGrant,
+        emitSession,
+        markDispatch,
+        true,
+        resolveTarget(sessionId),
+        historyStart,
+        historyAnchorId,
+      );
+      ctx.publishSubscriptions();
+      await result;
+      return {};
+    },
+  );
   channel.handle('loadOlderSession', async ({ sessionId }) => {
     await loadOlderSession(sessionId);
     return {};
@@ -233,7 +241,7 @@ export function registerLifecycle(ctx: RuntimeContext) {
   });
   channel.handle(
     'restoreSessions',
-    ({ ids, current, reserved, historyStart }) => {
+    ({ ids, current, reserved, historyStart, historyAnchorId }) => {
       const { workspace } = state;
       for (const id of ids) {
         if (id === current || reserved.includes(id)) continue;
@@ -266,6 +274,7 @@ export function registerLifecycle(ctx: RuntimeContext) {
           true,
           resolveTarget(current),
           historyStart,
+          historyAnchorId,
         );
       else closeSession();
       ctx.publishSubscriptions();

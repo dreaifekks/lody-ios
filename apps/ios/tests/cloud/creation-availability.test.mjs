@@ -57,7 +57,7 @@ function fixture() {
   };
   return { meta, machine, state };
 }
-test('creation lists a healthy online machine while another machine cannot sync', () => {
+test('creation lists a healthy online machine while another machine cannot sync', async () => {
   const { state } = fixture(),
     handlers = new Map();
   registerProjects({
@@ -67,23 +67,70 @@ test('creation lists a healthy online machine while another machine cannot sync'
     publish() {},
   });
   assert.deepEqual(
-    handlers
-      .get('creationOptions')({ workspaceId: 'w' })
-      .agents.map((a) => a.id),
+    (await handlers.get('creationOptions')({ workspaceId: 'w' })).agents.map(
+      (a) => a.id,
+    ),
     ['coder'],
   );
   state.unhealthy.add('online');
   assert.deepEqual(
-    handlers.get('creationOptions')({ workspaceId: 'w' }).agents,
+    (await handlers.get('creationOptions')({ workspaceId: 'w' })).agents,
     [],
   );
   state.metaReplica = undefined;
-  assert.throws(
+  await assert.rejects(
     () => handlers.get('creationOptions')({ workspaceId: 'w' }),
     /metadata_not_ready/,
   );
 });
-test('schedule targets keep an offline computer that new chats cannot use', () => {
+test('creation waits for active error-free meta and online machine bootstraps without stalling on offline machines', async () => {
+  const { meta, machine, state } = fixture(),
+    handlers = new Map();
+  state.catchingUp = new Map();
+  state.metaReplica = undefined;
+  state.machineReplicas.clear();
+  let finishMeta;
+  let finishOnline;
+  state.catchingUp.set(
+    'meta',
+    new Promise((resolve) => {
+      finishMeta = () => {
+        state.metaReplica = { flock: meta };
+        state.catchingUp.delete('meta');
+        resolve();
+      };
+    }),
+  );
+  state.catchingUp.set(
+    'online',
+    new Promise((resolve) => {
+      finishOnline = () => {
+        state.machineReplicas.set('online', machine);
+        state.catchingUp.delete('online');
+        resolve();
+      };
+    }),
+  );
+  // An offline machine still catching up must not delay an online-only creation read.
+  state.catchingUp.set('offline-slow', new Promise(() => {}));
+  registerProjects({
+    state,
+    channel: { handle: (name, fn) => handlers.set(name, fn) },
+    getGrant: () => assert.fail('listing must not request a grant'),
+    publish() {},
+  });
+  const pending = handlers.get('creationOptions')({ workspaceId: 'w' });
+  await Promise.resolve();
+  finishMeta();
+  await Promise.resolve();
+  finishOnline();
+  const result = await pending;
+  assert.deepEqual(
+    result.agents.map((a) => a.id),
+    ['coder'],
+  );
+});
+test('schedule targets keep an offline computer that new chats cannot use', async () => {
   const { state } = fixture(),
     handlers = new Map();
   registerProjects({
@@ -99,8 +146,8 @@ test('schedule targets keep an offline computer that new chats cannot use', () =
     { state: 'syncing', onlineMachineIds: [] },
   ]) {
     state.presence = presence;
-    assert.deepEqual(options({}).agents, []);
-    const schedule = options({ includeOffline: true });
+    assert.deepEqual((await options({})).agents, []);
+    const schedule = await options({ includeOffline: true });
     assert.deepEqual(
       schedule.agents.map((a) => [a.machineId, a.id]),
       [['online', 'coder']],
@@ -108,7 +155,7 @@ test('schedule targets keep an offline computer that new chats cannot use', () =
     assert.equal(schedule.availability, undefined);
   }
   state.unhealthy.add('online');
-  assert.deepEqual(options({ includeOffline: true }).agents, []);
+  assert.deepEqual((await options({ includeOffline: true })).agents, []);
 });
 test('creation uses matching per-model declarations instead of the probed model snapshot', () => {
   const { meta, machine, state } = fixture();
@@ -321,4 +368,178 @@ test('creation merges live metadata agents with authoritative machine configs', 
     ),
     ['coder'],
   );
+});
+
+test('createSession waits for active meta and target machine catch-ups and classifies transient readiness rejections', async () => {
+  const { state, meta, machine } = fixture();
+  const handlers = new Map();
+  state.catchingUp = new Map();
+  state.metaReplica = undefined;
+  state.machineReplicas.clear();
+  state.unhealthy.add('meta');
+  state.unhealthy.add('online');
+  let finishMeta;
+  let finishOnline;
+  state.catchingUp.set(
+    'meta',
+    new Promise((resolve) => {
+      finishMeta = () => {
+        state.metaReplica = {
+          flock: meta,
+          client: { append: async () => ({ ok: true }) },
+        };
+        state.unhealthy.delete('meta');
+        state.catchingUp.delete('meta');
+        resolve();
+      };
+    }),
+  );
+  state.catchingUp.set(
+    'online',
+    new Promise((resolve) => {
+      finishOnline = () => {
+        state.machineReplicas.set('online', machine);
+        state.unhealthy.delete('online');
+        state.catchingUp.delete('online');
+        resolve();
+      };
+    }),
+  );
+  registerSessions(
+    {
+      state,
+      getGrant: async () => ({
+        token: 'fixture',
+        gatewayBaseUrl: 'https://example.invalid',
+      }),
+      channel: { handle: (name, fn) => handlers.set(name, fn) },
+      publish() {},
+    },
+    () => {},
+  );
+  const args = {
+    workspaceId: 'w',
+    sessionId: crypto.randomUUID(),
+    machineId: 'online',
+    agentConfigId: 'coder',
+    userId: 'u',
+    title: 'Shared task',
+    billingEntitlement: null,
+  };
+  let settled = false;
+  const pending = handlers
+    .get('createSession')(args)
+    .then((result) => {
+      settled = true;
+      return result;
+    });
+  await Promise.resolve();
+  assert.equal(
+    settled,
+    false,
+    'createSession must wait for active meta catch-up',
+  );
+  finishMeta();
+  await Promise.resolve();
+  assert.equal(
+    settled,
+    false,
+    'createSession must wait for active target machine catch-up',
+  );
+  finishOnline();
+  assert.equal((await pending).state, 'created');
+
+  // Unsynced machine known in meta without an active catch-up returns machine_not_ready.
+  state.machineReplicas.delete('online');
+  assert.deepEqual(
+    await handlers.get('createSession')({
+      ...args,
+      sessionId: crypto.randomUUID(),
+    }),
+    { state: 'rejected', reason: 'machine_not_ready' },
+  );
+
+  // A removed/unknown computer still returns a plain rejection.
+  assert.deepEqual(
+    await handlers.get('createSession')({
+      ...args,
+      sessionId: crypto.randomUUID(),
+      machineId: 'missing-machine',
+    }),
+    { state: 'rejected' },
+  );
+
+  // Unhealthy meta without an active catch-up returns metadata_not_ready.
+  state.machineReplicas.set('online', machine);
+  state.unhealthy.add('meta');
+  assert.deepEqual(
+    await handlers.get('createSession')({
+      ...args,
+      sessionId: crypto.randomUUID(),
+    }),
+    { state: 'rejected', reason: 'metadata_not_ready' },
+  );
+  state.unhealthy.delete('meta');
+
+  // Workspace mismatch returns connection_switched.
+  assert.deepEqual(
+    await handlers.get('createSession')({
+      ...args,
+      workspaceId: 'other-workspace',
+      sessionId: crypto.randomUUID(),
+    }),
+    { state: 'rejected', reason: 'connection_switched' },
+  );
+});
+
+test('createTab waits for active meta and parent machine catch-ups before creating', async () => {
+  const { state, meta, machine } = fixture();
+  const handlers = new Map();
+  const parentId = crypto.randomUUID();
+  meta.set(['e', `session-${parentId}`], true);
+  meta.set(['m', `session-${parentId}`], {
+    id: parentId,
+    machineId: 'online',
+    agentConfigId: 'coder',
+    cliType: 'builtin',
+    agentType: 'codex',
+    title: 'Parent',
+    createdAt: new Date().toISOString(),
+  });
+  state.catchingUp = new Map();
+  state.machineReplicas.clear();
+  state.metaReplica.client = { append: async () => ({ ok: true }) };
+  let finishOnline;
+  state.catchingUp.set(
+    'online',
+    new Promise((resolve) => {
+      finishOnline = () => {
+        state.machineReplicas.set('online', machine);
+        state.catchingUp.delete('online');
+        resolve();
+      };
+    }),
+  );
+  registerSessions(
+    {
+      state,
+      getGrant: async () => ({
+        token: 'fixture',
+        gatewayBaseUrl: 'https://example.invalid',
+      }),
+      channel: { handle: (name, fn) => handlers.set(name, fn) },
+      publish() {},
+    },
+    () => {},
+  );
+  const pending = handlers.get('createTab')({
+    workspaceId: 'w',
+    sessionId: crypto.randomUUID(),
+    parentSessionId: parentId,
+    title: 'Tab 2',
+    billingEntitlement: null,
+  });
+  await Promise.resolve();
+  finishOnline();
+  assert.equal((await pending).state, 'created');
 });

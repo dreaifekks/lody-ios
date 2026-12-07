@@ -19,9 +19,14 @@ export type RuntimeState = {
   userId: string;
   /** From `start`: the member cannot write the workspace (viewer). */
   workspaceReadOnly: boolean;
+  /** From `start`: the host provides native SQLite-backed LoroRepo storage. */
+  nativeRepoStorage: boolean;
   metaReplica: MetaReplica | undefined;
   metaReadAt?: number;
   presence: MachinePresence;
+  getLiveSessionPresence?: (
+    sessionId: string,
+  ) => 'running' | 'initializing' | 'waiting' | undefined;
   knownProjects: Pick<Project, 'id' | 'repoFullName'>[];
   readonly machineReplicas: Map<string, Flock>;
   readonly catalogs: Map<string, Catalog>;
@@ -35,12 +40,26 @@ export type RuntimeState = {
   pinSections: { sections: PinSection[]; loaded: boolean };
 };
 
+export type MetaObserverBatch = {
+  readonly events?: readonly { readonly key: readonly unknown[] }[];
+};
+
 export type RuntimeContext = {
   channel: RuntimeChannel;
   state: RuntimeState;
   getGrant: GrantProvider;
   broker: (operation: string, args: object) => Promise<unknown>;
   publish: () => void;
+  /** Re-projects `meta` after a local mutation and dedupes any pending Flock subscriber scan. */
+  projectMeta?: (flock: Flock) => void;
+  /** Incrementally re-projects specific `session-*` rooms in `meta`, falling back to full scan if needed. */
+  projectMetaRooms?: (flock: Flock, rooms: readonly string[]) => void;
+  /** Patches a single session in the cached `meta` catalog without a full Flock scan when no concurrent update landed. */
+  patchMetaSession?: (
+    flock: Flock,
+    sessionId: string,
+    patch: Partial<Catalog['sessions'][number]>,
+  ) => boolean;
   publishSubscriptions: () => void;
   emitSession: (event: SessionRuntimeEvent) => void;
   markDispatch: (
@@ -61,13 +80,23 @@ export type RuntimeContext = {
     flock: Flock,
   ) => void;
   /** Observes the current meta replica, following it across reconnects. */
-  observeMeta: (wake: () => void) => () => void;
+  observeMeta: (
+    wake: (batch?: MetaObserverBatch) => void,
+    filter?: (batch: MetaObserverBatch) => boolean,
+  ) => () => void;
   /** Restarts the live workspace settings read, keeping the current replica. */
   refreshWorkspace: () => void;
+  /** Reinitializes the workspace LoroRepo when account or workspace changes. */
+  resetWorkspaceRepo?: () => Promise<void>;
+  /** Reconnects LoroRepo rooms after foreground resume. */
+  reconnectWorkspaceRepo?: () => void;
   watch: (mode: string) => void;
   startPresence: () => void;
   stopPresence: () => void;
   disposeProviderOperations?: () => Promise<{ unconfirmedFlowIds: string[] }>;
+  closeTodayPages?: () => void;
+  /** Starts syncing a newly created session stream while its metadata write completes. */
+  warmSession?: (sessionId: string) => void;
 };
 
 export function scopedWorkspaceGrant(
@@ -100,14 +129,13 @@ export function machineFor(
   sessionId: string,
   path: string,
 ): FileContext & { localProjectId?: string } {
-  if (!state.metaReplica || state.unhealthy.size)
+  if (!state.metaReplica || state.unhealthy.has('meta'))
     throw new Error('metadata_not_ready');
   if (typeof path !== 'string' || path.length > 32768 || path.includes('\0'))
     throw new Error('invalid_path');
   const sessions = state.catalogs.get('meta')?.sessions;
   const session = sessions?.find((item) => item.id === sessionId);
-  if (!session || !state.machineReplicas.has(session.machineId))
-    throw new Error('machine_unavailable');
+  if (!session || !session.machineId) throw new Error('machine_unavailable');
   const localPrefix = `${session.machineId}:local:`;
   // File roots belong to the owner: a child Tab reads its parent's Project group.
   const owner = session.parentSessionId

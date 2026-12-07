@@ -14,6 +14,17 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
   var draftRestoreToken = 0
   var activeSession: SessionItem? { source.state.catalog.session(sessionId) ?? draftTab }
   var isDraftTab: Bool { draftTab != nil && !draftTabSubmitted && source.state.catalog.session(sessionId) == nil }
+
+  /// Whether this page still owns a cataloged session, a pending Outbox creation, or an unsent draft Tab whose root conversation exists.
+  func retainsSession(in state: SessionListState) -> Bool {
+    if state.catalog.session(sessionId) != nil { return true }
+    if draftTabSubmitted,
+       environment.store(state.userId, state.workspaceId)?.snapshot.records.contains(where: { $0.sessionId == sessionId }) == true {
+      return true
+    }
+    guard isDraftTab, let parentId = draftTab?.parentSessionId, !parentId.isEmpty else { return false }
+    return state.catalog.session(parentId) != nil
+  }
   var environment: SessionSendEnvironment
   private let feedService: SessionFeedService
   private let findQuery: String
@@ -68,6 +79,7 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
   var githubUpdates = SessionPullRequestUpdates()
   var githubSettle: Task<Void, Never>?
   var optionsRefresh: Task<Void, Never>?
+  var pendingRoleRefresh = false
   var connectingShown = false
   var connectingTask: Task<Void, Never>?
   /// The open run-config sheet, refreshed when the computer's options arrive.
@@ -76,20 +88,34 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
   private var observers: [NSObjectProtocol] = []
   private var findToken = 0
   private var listed = false
-  private let moreButton = UIButton(type: .system)
+  private let moreButton = SessionMoreMenuButton(type: .system)
+  private let moreMenuAnchor = UIView()
   private let backButton = UIButton(type: .system)
   private let sidebarButton = UIButton(type: .system)
   private var sidebarAction: UIAction?
   private let pageHeader = UIStackView()
+  private let sideRail = UIStackView()
+  private let rootView = SessionRootView()
+  private var usingSideRail = false
+  private var defaultHeaderConstraints: [NSLayoutConstraint] = []
+  private var topBarHeaderConstraints: [NSLayoutConstraint] = []
+  private var topBarHeaderTop: NSLayoutConstraint?
+  private var topBarHeaderLeading: NSLayoutConstraint?
+  private var topBarHeaderWidth: NSLayoutConstraint?
+  private var currentTopHeaderFrame: CGRect?
+  var sideRailEnvironment: (() -> LodyVerticalBarRail.Environment)?
   private lazy var tabsButton: DirectoryTabsButton = {
     let button = DirectoryTabsButton()
     button.addAction(UIAction { [weak self] _ in self?.presentTabs() }, for: .touchUpInside)
     return button
   }()
   private var tabViews: [String: Double] = [:]
+  private var tabSeenFailures: [String: String] = [:]
   private var tabViewsKey = ""
   private var tabViewsLoad = 0
   private var browsingVisible = false
+  var isQueueEditVisible: Bool { browsingVisible }
+  let queueEditState = SessionQueueEditState()
   var navigationVisit = UUID()
   private var renderedEntries: String?
   private var memberScope = ""
@@ -100,6 +126,59 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
   var pendingOwner: (sessionId: String, userId: String)?
   /// Read receipts already sent from this page, by session, so each render does not resend them.
   private var sentReadReceipts: [String: Double] = [:]
+  private var sentSeenFailures: [String: String] = [:]
+  private struct OperationMapsCacheKey: Equatable {
+    let scope: String
+    let revision: Int
+    let pendingIds: [String]
+  }
+  private struct OperationMaps {
+    let titles: [String: String]
+    let agentTypes: [String: String]
+    let cliTypes: [String: String]
+    let roots: [String: String]
+    let opened: Set<String>
+
+    static func build(sessions: [SessionItem]) -> OperationMaps {
+      let count = sessions.count
+      var indexed: [String: SessionItem] = [:]
+      indexed.reserveCapacity(count)
+      var agentTypes: [String: String] = [:]
+      agentTypes.reserveCapacity(count)
+      var cliTypes: [String: String] = [:]
+      cliTypes.reserveCapacity(count)
+      var opened: Set<String> = []
+      for session in sessions {
+        if indexed[session.id] == nil {
+          indexed[session.id] = session
+          agentTypes[session.id] = session.agentType
+          cliTypes[session.id] = session.cliType
+        }
+        if session.parentSessionId == nil && session.openedBySessionId != nil {
+          opened.insert(session.id)
+        }
+      }
+      var titles: [String: String] = [:]
+      titles.reserveCapacity(count)
+      var roots: [String: String] = [:]
+      roots.reserveCapacity(count)
+      for (id, session) in indexed {
+        guard !session.archived, session.childSessionPlacement != "side-panel" else { continue }
+        if let parent = session.parentSessionId {
+          guard let root = indexed[parent], !root.archived, root.parentSessionId == nil,
+            root.childSessionPlacement != "side-panel" else { continue }
+          titles[id] = session.title
+          roots[id] = parent
+        } else {
+          titles[id] = session.title
+          roots[id] = id
+        }
+      }
+      return OperationMaps(titles: titles, agentTypes: agentTypes, cliTypes: cliTypes, roots: roots, opened: opened)
+    }
+  }
+  private static var sharedOperationMaps: (key: OperationMapsCacheKey, maps: OperationMaps)?
+  private var appliedOperationMapsKey: OperationMapsCacheKey?
 
   init(sessionId: String, findQuery: String = "", choice: ModelChoice? = nil, targetTurnID: String? = nil, source: SessionSource = .live,
        feed: SessionFeedService = .live, environment: SessionSendEnvironment = .live, permission: PermissionService = .live,
@@ -153,6 +232,7 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
     optionsRefresh?.cancel()
     connectingTask?.cancel()
     browserCheckTask?.cancel()
+    queueEditState.leaseTask?.cancel()
     feed?.finish()
     for store in devicePreviews.values where !previewCache.isDeviceCached(store) { store.finish() }
     if sender != nil { environment.foreground(sessionId, false) }
@@ -168,12 +248,25 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
   // The chat binds its title and scroll edges to its nearest controller; the shell page shows this item.
   override var navigationItem: UINavigationItem { parent?.navigationItem ?? super.navigationItem }
 
+  override func loadView() {
+    rootView.onReservedRegionsChanged = { [weak self] in self?.view.setNeedsLayout() }
+    view = rootView
+  }
+
   override func viewDidLoad() {
     super.viewDidLoad()
     chat.pageOwnsHeader = true
     view.backgroundColor = .lodyBackground
     view.addSubview(chat)
     installPageHeader()
+    installKeyboardProbe()
+    #if compiler(>=6.4)
+    if #available(iOS 27.1, *) {
+      registerForTraitChanges(UITraitCollection.systemTraitsAffectingVerticalBarEdge) { (self: SessionController, _) in
+        self.view.setNeedsLayout()
+      }
+    }
+    #endif
     wireEvents()
     find(query: findQuery, keyboard: false)
     if let initialTurnID, !initialTurnID.isEmpty { chat.targetTurnID = initialTurnID }
@@ -184,21 +277,29 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
       if let action = body["action"] as? String { self?.contextAction(action) }
     }
     wireMentionEvents()
-    observers = (source.changes + [UIApplication.didBecomeActiveNotification, .lodyPreferencesDidChange, .lodyWorkspaceRoleDidChange, .lodyWorkspaceEncryptionObserved]).map { name in
+    observers = (source.changes + [UIApplication.didBecomeActiveNotification, UIApplication.didEnterBackgroundNotification, .lodyPreferencesDidChange, .lodyWorkspaceRoleDidChange, .lodyWorkspaceEncryptionObserved]).map { name in
       NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
         let activated = note.name == UIApplication.didBecomeActiveNotification
+        let backgrounded = note.name == UIApplication.didEnterBackgroundNotification
         let viewsChanged = note.name == .lodySessionViewsDidChange
         MainActor.assumeIsolated {
           if viewsChanged { self?.loadTabViews() }
+          if backgrounded {
+            self?.stopQueueEditLeaseRenewal()
+            return
+          }
           self?.render()
           if activated {
             self?.markViewed()
             self?.chat.rereadProposals()
+            self?.updateQueueEditLeaseRenewal()
           }
         }
       }
     }
     observers.append(observeCreationOptions())
+    observers.append(observeAgentRoles())
+    observers.append(observeMcpCatalog())
     render()
   }
 
@@ -217,12 +318,14 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
   override func viewDidAppear(_ animated: Bool) {
     super.viewDidAppear(animated)
     updatePageBack()
+    view.setNeedsLayout()
     renderPermission()
+    updateQueueEditLeaseRenewal()
   }
 
   override func viewWillDisappear(_ animated: Bool) {
     super.viewWillDisappear(animated)
-    #if DEBUG
+    #if DEBUG || targetEnvironment(simulator)
     if LodyUIVerify.enabled, let coordinator = transitionCoordinator ?? parent?.transitionCoordinator,
        coordinator.isInteractive {
       let probe = SessionHeaderTransitionProbe(page: view, controls: [backButton, chat.titleButton, moreButton], coordinator: coordinator)
@@ -230,6 +333,7 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
     }
     #endif
     browsingVisible = false
+    stopQueueEditLeaseRenewal()
     navigationVisit = UUID()
     PushNotifications.shared.visibleRoute = ""
     if SettingsPage.leaving(self) {
@@ -250,14 +354,19 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
           await WorkspaceMembers.load(userId: state.userId, workspaceId: state.workspaceId) { [weak self] members in
             guard let self, self.source.state.key == state.key else { return }
             self.chat.members = members
-            if self.source.state.catalog.session(self.sessionId) != nil {
+            if self.activeSession != nil {
               self.render()
             }
           }
         }
       }
     }
-    if state.catalog.session(sessionId) != nil { draftTab = nil }
+    if state.catalog.session(sessionId) != nil {
+      draftTab = nil
+    } else if !state.loading, draftTab != nil, !retainsSession(in: state) {
+      draftTab = nil
+      listed = true
+    }
     if let activeSelection = chat.shareSelection {
       let validScope = state.userId == activeSelection.userId
         && state.workspaceId == activeSelection.workspaceId
@@ -279,6 +388,7 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
     if tabViewsKey != state.key {
       tabViewsKey = state.key
       tabViews = [:]
+      tabSeenFailures = [:]
       loadTabViews()
     }
     chat.showsThoughts = session.cliType == "builtin" && session.agentType == "deepseek"
@@ -304,6 +414,7 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
     let viewedTabs = tabs.map { session in
       var viewed = session
       if let at = tabViews[session.id] { viewed.lastViewedMessageAt = max(viewed.lastViewedMessageAt ?? -.infinity, at) }
+      if let seen = tabSeenFailures[session.id] { viewed.localSeenFailedUserMsgId = seen }
       return viewed
     }
     tabsButton.setUnread(DirectoryTabs.hasBackgroundUnread(viewedTabs, currentId: sessionId))
@@ -317,19 +428,29 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
     }
     chat.setTitleMenu("[]")
     chat.mentionRepository = session.projectId.hasPrefix("github:") ? String(session.projectId.dropFirst(7)) : ""
-    let operationTitles = SessionRelations.titles(sessions: state.catalog.sessions)
-    let operationAgentTypes = Dictionary(state.catalog.sessions.map { ($0.id, $0.agentType) }, uniquingKeysWith: { first, _ in first })
-    let operationCLITypes = Dictionary(state.catalog.sessions.map { ($0.id, $0.cliType) }, uniquingKeysWith: { first, _ in first })
-    let operationRoots = Dictionary(state.catalog.sessions.filter { operationTitles[$0.id] != nil }.map { ($0.id, $0.parentSessionId ?? $0.id) }, uniquingKeysWith: { first, _ in first })
-    let operationOpened = Set(state.catalog.sessions.filter { $0.parentSessionId == nil && $0.openedBySessionId != nil }.map(\.id))
-    if chat.operationCurrentID != sessionId || chat.operationTitles != operationTitles || chat.operationAgentTypes != operationAgentTypes || chat.operationCLITypes != operationCLITypes || chat.operationRoots != operationRoots || chat.operationOpened != operationOpened {
-      chat.operationCurrentID = sessionId
-      chat.operationRoots = operationRoots
-      chat.operationOpened = operationOpened
-      chat.operationAgentTypes = operationAgentTypes
-      chat.operationCLITypes = operationCLITypes
-      chat.operationTitles = operationTitles
-      chat.applyRows()
+    let cacheKey = state.catalogRevision.map {
+      OperationMapsCacheKey(scope: state.key, revision: $0, pendingIds: state.pendingSessionIds)
+    }
+    if let cacheKey, appliedOperationMapsKey == cacheKey, chat.operationCurrentID == sessionId {
+      // Catalog sessions have not changed since this page applied the operation maps.
+    } else {
+      let maps: OperationMaps
+      if let cacheKey, let cached = Self.sharedOperationMaps, cached.key == cacheKey {
+        maps = cached.maps
+      } else {
+        maps = OperationMaps.build(sessions: state.catalog.sessions)
+        if let cacheKey { Self.sharedOperationMaps = (cacheKey, maps) }
+      }
+      appliedOperationMapsKey = cacheKey
+      if chat.operationCurrentID != sessionId || chat.operationTitles != maps.titles || chat.operationAgentTypes != maps.agentTypes || chat.operationCLITypes != maps.cliTypes || chat.operationRoots != maps.roots || chat.operationOpened != maps.opened {
+        chat.operationCurrentID = sessionId
+        chat.operationRoots = maps.roots
+        chat.operationOpened = maps.opened
+        chat.operationAgentTypes = maps.agentTypes
+        chat.operationCLITypes = maps.cliTypes
+        chat.operationTitles = maps.titles
+        chat.applyRows()
+      }
     }
     renderMentions(state, session)
     renderFeed(session)
@@ -337,15 +458,21 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
   }
 
   private func startFeed(_ state: SessionListState) {
-    guard feed == nil, !state.userId.isEmpty, !state.workspaceId.isEmpty else { return }
-    let feed = SessionFeed(sessionId: sessionId, userId: state.userId, workspaceId: state.workspaceId, service: feedService)
-    feed.changed = { [weak self] in
-      guard let self, let session = self.source.state.catalog.session(self.sessionId) else { return }
-      self.renderFeed(session)
-    }
-    self.feed = feed
+    guard !state.userId.isEmpty, !state.workspaceId.isEmpty else { return }
     startSender(state)
-    feed.start()
+    if feed == nil {
+      let feed = SessionFeed(sessionId: sessionId, userId: state.userId, workspaceId: state.workspaceId, service: feedService)
+      feed.changed = { [weak self] in
+        guard let self, let session = self.source.state.catalog.session(self.sessionId) else { return }
+        self.renderFeed(session)
+      }
+      self.feed = feed
+    }
+    // Defer remote stream watch until `createSession` finishes so opening a newly submitted chat
+    // does not hit 404 and enter exponential backoff before the stream exists.
+    if sender?.record?.creation == nil, let feed, !feed.watching {
+      feed.start()
+    }
   }
 
   private func renderFeed(_ session: SessionItem) {
@@ -363,6 +490,13 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
       return
     }
     chat.setTabClosed(false)
+    chat.setQueuedItems(
+      state.queuedMessages,
+      transcriptEntryIDs: state.transcript.entryIds,
+      authoritative: state.status == "live" || state.controlReady || !state.queuedMessages.isEmpty
+    )
+    reconcileOptimisticQueueRemovals(with: state.queuedMessages)
+    reconcileQueueEdit(ready: state.status == "live" || state.controlReady, items: state.queuedMessages)
     renderComposer(session, state)
     if !isDraftTab { renderPermission() }
     chat.transcriptLive = state.status == "live"
@@ -398,6 +532,7 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
     tabs.map { session in
       var viewed = session
       if let at = tabViews[session.id] { viewed.lastViewedMessageAt = max(viewed.lastViewedMessageAt ?? -.infinity, at) }
+      if let seen = tabSeenFailures[session.id] { viewed.localSeenFailedUserMsgId = seen }
       return ChatTabItem(id: session.id, title: session.title, attention: Attention(viewed), current: session.id == sessionId)
     }
   }
@@ -461,7 +596,7 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
 
   /// Opens a local draft Tab in the current working directory (matching Web's draftTabs):
   /// no remote write happens until the user sends the first message.
-  private func createTab() {
+  func createTab() {
     let state = source.state
     guard let current = activeSession, state.workspace?.resolvedMode == .plaintext else { return }
     let rootId = DirectoryTabs.root(current, all: state.catalog.sessions)
@@ -487,22 +622,174 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
       projectRun: owner.projectRun,
       pending: true
     )
-    if let home = HomeController.current {
-      home.openDraftTab(draft, choice: composerModel.active)
+    if HomeController.current != nil {
+      LodyShell.shared.openDraftTabFromExternal(draft, choice: composerModel.active)
     } else {
       let page = SessionController(sessionId: draft.id, choice: composerModel.active, source: source, draftTab: draft)
       LodyShell.shared.pushRootNative(page, title: "")
     }
   }
 
+  override func viewSafeAreaInsetsDidChange() {
+    super.viewSafeAreaInsetsDidChange()
+    view.setNeedsLayout()
+  }
+
+  override func viewDidLayoutSubviews() {
+    super.viewDidLayoutSubviews()
+    updatePageBack()
+    updateSideRail()
+  }
+
   private func updateHeaderButtons() {
     moreButton.isHidden = isDraftTab && closedDirectoryTabs.isEmpty
     tabsButton.isHidden = directoryTabs.count <= 1
+    tabsButton.largeContentTitle = tabsButton.accessibilityLabel
+    updateSideRail()
+  }
+
+  private func installKeyboardProbe() {
+    let probe = UIView()
+    probe.isHidden = true
+    probe.isUserInteractionEnabled = false
+    probe.isAccessibilityElement = false
+    probe.accessibilityElementsHidden = true
+    probe.translatesAutoresizingMaskIntoConstraints = false
+    view.addSubview(probe)
+    rootView.ignoredAccessibilityViews.insert(ObjectIdentifier(probe))
+    NSLayoutConstraint.activate([
+      probe.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+      probe.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+      probe.topAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
+      probe.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+    ])
+  }
+
+  private func updateSideRail() {
+    guard isViewLoaded else { return }
+    let visibleCount = (backButton.isHidden ? 0 : 1) + (tabsButton.isHidden ? 0 : 1) + (moreButton.isHidden ? 0 : 1)
+    let env: LodyVerticalBarRail.Environment
+    if let sideRailEnvironment {
+      env = sideRailEnvironment()
+    } else {
+      var systemHasVerticalBar = false
+      var occlusions = rootView.occlusions
+      var divisions = rootView.divisions
+      #if compiler(>=6.4)
+      if #available(iOS 27.1, *) {
+        systemHasVerticalBar = traitCollection.verticalBarEdge != .unspecified
+        let liveOcclusions = view.reservedRegions(kind: .occlusion).map(\.frame)
+        let liveDivisions = view.reservedRegions(kind: .division).map(\.frame)
+        if !liveOcclusions.isEmpty || !occlusions.isEmpty { occlusions = liveOcclusions }
+        if !liveDivisions.isEmpty || !divisions.isEmpty { divisions = liveDivisions }
+      }
+      #endif
+      env = LodyVerticalBarRail.Environment(
+        systemHasVerticalBar: systemHasVerticalBar,
+        occlusions: occlusions,
+        divisions: divisions,
+        keyboardFrame: view.keyboardLayoutGuide.layoutFrame
+      )
+    }
+    let placement = LodyVerticalBarRail.placement(
+      in: view.bounds,
+      systemHasVerticalBar: env.systemHasVerticalBar,
+      safeArea: view.safeAreaInsets,
+      occlusions: env.occlusions,
+      divisions: env.divisions,
+      keyboardFrame: env.keyboardFrame,
+      itemCount: visibleCount
+    )
+    applySideRail(placement: placement)
+
+    let cornerH: CGRect
+    if #available(iOS 26.0, *) {
+      cornerH = view.layoutGuide(for: .safeArea(cornerAdaptation: .horizontal)).layoutFrame
+    } else {
+      cornerH = view.safeAreaLayoutGuide.layoutFrame
+    }
+    let topHeaderFrame = LodyVerticalBarRail.topBarHeaderPlacement(
+      in: view.bounds,
+      systemHasVerticalBar: env.systemHasVerticalBar,
+      safeArea: view.safeAreaInsets,
+      cornerAdaptedHorizontal: cornerH,
+      occlusions: env.occlusions
+    )
+    applyTopBarHeader(frame: topHeaderFrame)
+  }
+
+  private func applyTopBarHeader(frame: CGRect?) {
+    guard frame != currentTopHeaderFrame else { return }
+    currentTopHeaderFrame = frame
+    if let frame {
+      NSLayoutConstraint.deactivate(defaultHeaderConstraints)
+      topBarHeaderTop?.constant = frame.minY
+      topBarHeaderLeading?.constant = frame.minX
+      topBarHeaderWidth?.constant = frame.width
+      NSLayoutConstraint.activate(topBarHeaderConstraints)
+      chat.pageHeaderSitsInTopSafeArea = true
+    } else {
+      NSLayoutConstraint.deactivate(topBarHeaderConstraints)
+      NSLayoutConstraint.activate(defaultHeaderConstraints)
+      chat.pageHeaderSitsInTopSafeArea = false
+    }
+    view.setNeedsLayout()
+  }
+
+  func applySideRail(placement: LodyVerticalBarRail.Placement?) {
+    let shouldUseRail = placement != nil
+    if shouldUseRail != usingSideRail {
+      usingSideRail = shouldUseRail
+      let railControls: [UIButton] = [backButton, tabsButton, moreButton]
+      if shouldUseRail {
+        for button in railControls {
+          pageHeader.removeArrangedSubview(button)
+          button.removeFromSuperview()
+          sideRail.addArrangedSubview(button)
+        }
+      } else {
+        for button in railControls {
+          sideRail.removeArrangedSubview(button)
+          button.removeFromSuperview()
+        }
+        // Restore canonical header order: sidebar, back, title, tabs, more.
+        let ordered: [UIView] = [sidebarButton, backButton, chat.titleButton, tabsButton, moreButton]
+        for control in pageHeader.arrangedSubviews {
+          pageHeader.removeArrangedSubview(control)
+          control.removeFromSuperview()
+        }
+        for control in ordered {
+          pageHeader.addArrangedSubview(control)
+        }
+      }
+      UIAccessibility.post(notification: .layoutChanged, argument: nil)
+    }
+    if let placement {
+      sideRail.isHidden = false
+      sideRail.accessibilityElementsHidden = false
+      if sideRail.frame != placement.frame {
+        sideRail.frame = placement.frame
+      }
+      let safeFrame = view.safeAreaLayoutGuide.layoutFrame
+      let itemSize = LodyVerticalBarRail.itemSize
+      let aboveMoreCount = (backButton.isHidden ? 0 : 1) + (tabsButton.isHidden ? 0 : 1)
+      let moreY = placement.frame.minY + CGFloat(aboveMoreCount) * (itemSize + LodyVerticalBarRail.spacing)
+      let anchorX = placement.edge == .left
+        ? safeFrame.minX + 16
+        : safeFrame.maxX - 16 - itemSize
+      moreMenuAnchor.frame = CGRect(x: anchorX, y: moreY, width: itemSize, height: itemSize)
+      moreButton.menuAnchorView = moreMenuAnchor
+      view.bringSubviewToFront(sideRail)
+    } else {
+      sideRail.isHidden = true
+      sideRail.accessibilityElementsHidden = true
+      moreButton.menuAnchorView = nil
+    }
   }
 
   /// Built on demand when the More button opens (uncached), so background catalog/status
   /// renders never replace an open `UIMenu` and cause UIKit to reload/flash it.
-  private func moreMenuElements() -> [UIMenuElement] {
+  func moreMenuElements() -> [UIMenuElement] {
     if isDraftTab {
       guard !closedDirectoryTabs.isEmpty else { return [] }
       return [UIAction(title: String(localized: "session.tabs.closed", bundle: .lody), image: UIImage(systemName: "clock.arrow.circlepath")) { [weak self] _ in
@@ -540,17 +827,28 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
       })
     }
     children += sessionMenuItems(session, canManage: canManage)
-    if WorkspaceModePins.shared.mode(state.workspaceId) == .plaintext {
-      let shareImage = UIAction(title: String(localized: "session.action.shareImage", bundle: .lody), image: UIImage(systemName: "photo")) { [weak self] _ in
-        self?.beginShareAsImage()
-      }
-      shareImage.accessibilityIdentifier = "session.more.shareImage"
-      children.append(shareImage)
+    if let remotePreview = remotePreviewMenu(session) {
+      children.append(remotePreview)
     }
-    if !isLANSession, AuthSession.shared.snapshot.account?.lan == nil {
-      children.append(UIAction(title: String(localized: "session.action.share", bundle: .lody), image: UIImage(systemName: "square.and.arrow.up")) { [weak self] _ in
-        self?.perform("share")
+    if !session.archived, state.workspace?.resolvedMode == .plaintext {
+      children.append(UIAction(
+        title: String(localized: "today.action.addToToday", bundle: .lody),
+        image: UIImage(systemName: "calendar.badge.plus")
+      ) { [weak self] _ in
+        guard let self else { return }
+        TodayCoordinator.shared.appendSessionToToday(
+          sessionId: session.id,
+          workspaceId: state.workspaceId,
+          accountUserId: state.userId,
+          from: self
+        )
       })
+    }
+    if let share = shareMenu(session) {
+      children.append(share)
+    }
+    if let status = statusMenu(session) {
+      children.append(status)
     }
     if canManage {
       children.append(UIAction(
@@ -583,9 +881,17 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
     }
     backButton.accessibilityIdentifier = "BackButton"
     backButton.accessibilityLabel = String(localized: "common.back", bundle: .lody)
+    backButton.showsLargeContentViewer = true
+    backButton.scalesLargeContentImage = true
+    backButton.largeContentTitle = backButton.accessibilityLabel
+    backButton.largeContentImage = UIImage(systemName: "chevron.backward")
     backButton.addAction(UIAction { [weak self] _ in self?.goBack() }, for: .touchUpInside)
     moreButton.accessibilityIdentifier = "chat-more"
     moreButton.accessibilityLabel = String(localized: "common.more", bundle: .lody)
+    moreButton.showsLargeContentViewer = true
+    moreButton.scalesLargeContentImage = true
+    moreButton.largeContentTitle = moreButton.accessibilityLabel
+    moreButton.largeContentImage = UIImage(systemName: "ellipsis")
     moreButton.showsMenuAsPrimaryAction = true
     moreButton.menu = UIMenu(children: [
       UIDeferredMenuElement.uncached { [weak self] completion in
@@ -597,9 +903,19 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
     tabsConfiguration.baseForegroundColor = .label
     tabsConfiguration.cornerStyle = .capsule
     tabsButton.configuration = tabsConfiguration
+    tabsButton.showsLargeContentViewer = true
+    tabsButton.scalesLargeContentImage = true
+    tabsButton.largeContentImage = tabsConfiguration.image
     sidebarButton.isHidden = sidebarAction == nil
     NSLayoutConstraint.activate([sidebarButton.widthAnchor.constraint(equalToConstant: 44), sidebarButton.heightAnchor.constraint(equalToConstant: 44)])
     for control in [sidebarButton, backButton, chat.titleButton, tabsButton, moreButton] { pageHeader.addArrangedSubview(control) }
+    sideRail.axis = .vertical
+    sideRail.alignment = .center
+    sideRail.spacing = LodyVerticalBarRail.spacing
+    sideRail.accessibilityIdentifier = "chat-side-rail"
+    sideRail.isHidden = true
+    sideRail.accessibilityElementsHidden = true
+    sideRail.addInteraction(UILargeContentViewerInteraction())
     chat.titleButton.setContentHuggingPriority(.defaultLow, for: .horizontal)
     chat.titleButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     // Let UIKit shape the existing soft scroll edge around the page-owned controls.
@@ -608,8 +924,19 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
     tint.isUserInteractionEnabled = false
     tint.backgroundColor = UIColor.lodyBackground.withAlphaComponent(0.55)
     tint.translatesAutoresizingMaskIntoConstraints = false
+    moreMenuAnchor.backgroundColor = .clear
+    moreMenuAnchor.isUserInteractionEnabled = false
+    moreMenuAnchor.isAccessibilityElement = false
+    moreMenuAnchor.accessibilityElementsHidden = true
     view.addSubview(tint)
     view.addSubview(pageHeader)
+    view.addSubview(moreMenuAnchor)
+    view.addSubview(sideRail)
+    rootView.headerView = pageHeader
+    rootView.sideRailView = sideRail
+    rootView.chatView = chat
+    rootView.ignoredAccessibilityViews.insert(ObjectIdentifier(tint))
+    rootView.ignoredAccessibilityViews.insert(ObjectIdentifier(moreMenuAnchor))
     NSLayoutConstraint.activate([
       tint.topAnchor.constraint(equalTo: view.topAnchor),
       tint.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -629,13 +956,22 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
     let preferredTrailing = pageHeader.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16)
     preferredLeading.priority = .defaultHigh
     preferredTrailing.priority = .defaultHigh
-    NSLayoutConstraint.activate([
+    defaultHeaderConstraints = [
       pageHeader.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
       preferredLeading,
       preferredTrailing,
       pageHeader.leadingAnchor.constraint(greaterThanOrEqualTo: headerArea.leadingAnchor),
       pageHeader.trailingAnchor.constraint(lessThanOrEqualTo: headerArea.trailingAnchor),
-      pageHeader.heightAnchor.constraint(equalToConstant: chat.pageHeaderHeight),
+    ]
+    let liftedTop = pageHeader.topAnchor.constraint(equalTo: view.topAnchor)
+    let liftedLeading = pageHeader.leadingAnchor.constraint(equalTo: view.leadingAnchor)
+    let liftedWidth = pageHeader.widthAnchor.constraint(equalToConstant: 0)
+    topBarHeaderTop = liftedTop
+    topBarHeaderLeading = liftedLeading
+    topBarHeaderWidth = liftedWidth
+    topBarHeaderConstraints = [liftedTop, liftedLeading, liftedWidth]
+    NSLayoutConstraint.activate(defaultHeaderConstraints + [
+      pageHeader.heightAnchor.constraint(equalToConstant: LodyVerticalBarRail.topHeaderHeight),
       chat.topAnchor.constraint(equalTo: view.topAnchor),
       chat.leadingAnchor.constraint(equalTo: view.leadingAnchor),
       chat.trailingAnchor.constraint(equalTo: view.trailingAnchor),
@@ -682,6 +1018,7 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
     chat.onReconnect = { [weak self] _ in
       guard let self else { return }
       self.connectingShown = true
+      if self.chat.displayError != nil { self.renderedEntries = nil }
       self.feed?.reconnect()
       self.renderComposer()
     }
@@ -778,10 +1115,13 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
     let load = tabViewsLoad
     Task { [weak self] in
       let saved = await SessionSource.views(userId: state.userId, workspaceId: state.workspaceId)
+      let savedFailures = await SessionSource.seenFailures(userId: state.userId, workspaceId: state.workspaceId)
       guard let self, self.source.state.key == state.key, self.tabViewsLoad == load else { return }
       let merged = saved.merging(self.tabViews) { max($0, $1) }
-      guard merged != self.tabViews else { return }
+      let mergedFailures = savedFailures.merging(self.tabSeenFailures) { _, current in current }
+      guard merged != self.tabViews || mergedFailures != self.tabSeenFailures else { return }
       self.tabViews = merged
+      self.tabSeenFailures = mergedFailures
       self.render()
     }
   }
@@ -794,36 +1134,63 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
       SessionTabSelection().remember(session, all: state.catalog.sessions, user: state.userId, workspace: state.workspaceId)
     }
     sendReadReceipts(state, session)
-    guard let message = session.lastMessageAt, message.isFinite, message > (tabViews[sessionId] ?? -.infinity) else { return }
-    tabViews[sessionId] = message
-    SessionSource.markViewed(userId: state.userId, workspaceId: state.workspaceId, sessionId: sessionId, at: message)
-    if let panel = ChatTabsOverlay.shown(in: (parent ?? self).view) {
+    var updated = false
+    if session.latestTurnFailed, let failed = session.lastFailedUserMsgId, tabSeenFailures[sessionId] != failed {
+      tabSeenFailures[sessionId] = failed
+      SessionSource.markFailureSeen(userId: state.userId, workspaceId: state.workspaceId, sessionId: sessionId, turnId: failed)
+      updated = true
+    }
+    if let message = session.lastMessageAt, message.isFinite, message > (tabViews[sessionId] ?? -.infinity) {
+      tabViews[sessionId] = message
+      SessionSource.markViewed(userId: state.userId, workspaceId: state.workspaceId, sessionId: sessionId, at: message)
+      updated = true
+    }
+    if updated, let panel = ChatTabsOverlay.shown(in: (parent ?? self).view) {
       panel.state.tabs = tabItems(directoryTabs)
     }
   }
 
   /// Seeing the conversation marks it read for every device (`lastReadAt`), including a woken
   /// snooze on its root conversation, which only a receipt past the wake-up time clears
-  /// (`StatusViewRead`). Each receipt is sent once per value; a failed one is retried on a later visit.
+  /// (`StatusViewRead`), and acknowledges an unseen failed latest turn (`lastSeenFailedUserMsgId`).
+  /// Each receipt is sent once per value; a failed one is retried on a later visit.
   private func sendReadReceipts(_ state: SessionListState, _ session: SessionItem) {
     let rootId = DirectoryTabs.root(session, all: state.catalog.sessions)
     guard let root = state.catalog.session(rootId) else { return }
     let receipts = StatusViewRead.receipts(
       page: session, root: root, rootRow: statusActions.row(rootId), now: StatusViewActions.now
     )
-    for receipt in receipts where (sentReadReceipts[receipt.sessionId] ?? -.infinity) < receipt.at {
-      sentReadReceipts[receipt.sessionId] = receipt.at
-      if receipt.sessionId != sessionId || receipt.viewed > (session.lastMessageAt ?? -.infinity) {
+    for receipt in receipts {
+      let needsReadAt = receipt.at.map { (sentReadReceipts[receipt.sessionId] ?? -.infinity) < $0 } ?? false
+      let needsSeenFailure = receipt.seenFailedUserMsgId.map { sentSeenFailures[receipt.sessionId] != $0 } ?? false
+      guard needsReadAt || needsSeenFailure else { continue }
+      let readAt = needsReadAt ? receipt.at : nil
+      let seenFailed = needsSeenFailure ? receipt.seenFailedUserMsgId : nil
+      if let readAt {
+        sentReadReceipts[receipt.sessionId] = readAt
+      }
+      if let seenFailed {
+        sentSeenFailures[receipt.sessionId] = seenFailed
+      }
+      if let viewed = receipt.viewed, receipt.sessionId != sessionId || viewed > (session.lastMessageAt ?? -.infinity) {
         // A wake-up can be newer than the message watermark markViewed stores for the page.
-        SessionSource.markViewed(userId: state.userId, workspaceId: state.workspaceId, sessionId: receipt.sessionId, at: receipt.viewed)
+        SessionSource.markViewed(userId: state.userId, workspaceId: state.workspaceId, sessionId: receipt.sessionId, at: viewed)
+      }
+      if let seenFailed {
+        SessionSource.markFailureSeen(userId: state.userId, workspaceId: state.workspaceId, sessionId: receipt.sessionId, turnId: seenFailed)
       }
       let workspace = state.workspaceId
       Task { [weak self, source] in
         do {
-          try await source.write(workspace, receipt.sessionId, .read(receipt.at))
+          try await source.write(workspace, receipt.sessionId, .read(readAt, seenFailedUserMsgId: seenFailed))
         } catch {
-          guard let self, self.sentReadReceipts[receipt.sessionId] == receipt.at else { return }
-          self.sentReadReceipts[receipt.sessionId] = nil
+          guard let self else { return }
+          if let readAt, self.sentReadReceipts[receipt.sessionId] == readAt {
+            self.sentReadReceipts[receipt.sessionId] = nil
+          }
+          if let seenFailed, self.sentSeenFailures[receipt.sessionId] == seenFailed {
+            self.sentSeenFailures[receipt.sessionId] = nil
+          }
         }
       }
     }
@@ -834,8 +1201,9 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
   }
 }
 
-#if DEBUG
+#if DEBUG || targetEnvironment(simulator)
 /// Offline UI evidence uses only owned views and public presentation-layer coordinates.
+/// The navigation suite also runs against the signed Release Simulator build.
 @MainActor private final class SessionHeaderTransitionProbe: NSObject {
   private weak var page: UIView?
   private let controls: [UIView]
@@ -884,6 +1252,69 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
   }
 }
 #endif
+
+/// Anchors the native pull-down `UIMenu` beside the Duo vertical-bar rail when `menuAnchorView`
+/// is set, keeping the entire vertical-bar strip clear for one-handed dismissal and sibling taps.
+@MainActor
+private final class SessionMoreMenuButton: UIButton {
+  weak var menuAnchorView: UIView?
+
+  override func contextMenuInteraction(
+    _ interaction: UIContextMenuInteraction,
+    previewForHighlightingMenuWithConfiguration configuration: UIContextMenuConfiguration
+  ) -> UITargetedPreview? {
+    guard let menuAnchorView, menuAnchorView.window != nil else {
+      return super.contextMenuInteraction(interaction, previewForHighlightingMenuWithConfiguration: configuration)
+    }
+    let parameters = UIPreviewParameters()
+    parameters.backgroundColor = .clear
+    return UITargetedPreview(view: menuAnchorView, parameters: parameters)
+  }
+}
+
+/// Observes UIKit reserved regions for the vertical-bar side rail and preserves logical
+/// VoiceOver order (page header → side rail → transcript/composer) when the rail is shown.
+@MainActor
+private final class SessionRootView: UIView {
+  var onReservedRegionsChanged: (() -> Void)?
+  private(set) var occlusions: [CGRect] = []
+  private(set) var divisions: [CGRect] = []
+  weak var headerView: UIView?
+  weak var sideRailView: UIView?
+  weak var chatView: UIView?
+  var ignoredAccessibilityViews: Set<ObjectIdentifier> = []
+
+  override func updateConstraints() {
+    #if compiler(>=6.4)
+    if #available(iOS 27.1, *) {
+      let nextOcclusions = reservedRegions(kind: .occlusion).map(\.frame)
+      let nextDivisions = reservedRegions(kind: .division).map(\.frame)
+      if nextOcclusions != occlusions || nextDivisions != divisions {
+        occlusions = nextOcclusions
+        divisions = nextDivisions
+        onReservedRegionsChanged?()
+      }
+    }
+    #endif
+    super.updateConstraints()
+  }
+
+  override var accessibilityElements: [Any]? {
+    get {
+      guard let sideRailView, !sideRailView.isHidden else { return nil }
+      var ordered: [UIView] = []
+      if let headerView { ordered.append(headerView) }
+      ordered.append(sideRailView)
+      if let chatView { ordered.append(chatView) }
+      let known = Set(ordered.map(ObjectIdentifier.init)).union(ignoredAccessibilityViews)
+      for subview in subviews where !subview.isHidden && !subview.accessibilityElementsHidden && !known.contains(ObjectIdentifier(subview)) {
+        ordered.append(subview)
+      }
+      return ordered
+    }
+    set {}
+  }
+}
 
 /// Canvas tint only: UIKit retains ownership of the underlying soft-edge blur.
 @MainActor

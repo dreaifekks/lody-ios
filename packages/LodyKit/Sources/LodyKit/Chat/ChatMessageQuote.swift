@@ -1,7 +1,6 @@
+import Foundation
 #if canImport(UIKit)
 import UIKit
-#else
-import Foundation
 #endif
 
 extension NSAttributedString.Key {

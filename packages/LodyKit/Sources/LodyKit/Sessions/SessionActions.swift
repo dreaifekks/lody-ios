@@ -77,12 +77,31 @@ final class SessionActions {
         if failed { Self.toast(pinned ? "pinFailed" : "unpinFailed", kind: .error) }
       }
     case "read":
-      guard let message = session.lastMessageAt, (session.lastReadAt ?? -.infinity) < message else { return }
-      write(workspace, session.id, .read(max(LodyRelativeTime.now(), message))) { failed in
+      let unreadAt = session.lastMessageAt.flatMap { message in
+        (session.lastReadAt ?? -.infinity) < message ? max(LodyRelativeTime.now(), message) : nil
+      }
+      let seenFailed = session.latestTurnFailed ? session.lastFailedUserMsgId : nil
+      guard unreadAt != nil || seenFailed != nil else { return }
+      if let seenFailed {
+        SessionSource.markFailureSeen(userId: state.userId, workspaceId: workspace, sessionId: session.id, turnId: seenFailed)
+      }
+      write(workspace, session.id, .read(unreadAt, seenFailedUserMsgId: seenFailed)) { failed in
         if failed { Self.toast("readFailed", kind: .error) }
+      }
+    case "unread":
+      SessionSource.clearViewed(userId: state.userId, workspaceId: workspace, sessionId: session.id)
+      write(workspace, session.id, .unread) { failed in
+        if failed { Self.toast("unreadFailed", kind: .error) }
       }
     case "rename":
       promptRename(session, workspace: workspace, from: controller)
+    case "addToToday":
+      TodayCoordinator.shared.appendSessionToToday(
+        sessionId: session.id,
+        workspaceId: workspace,
+        accountUserId: state.userId,
+        from: controller
+      )
     default:
       break
     }
@@ -100,18 +119,23 @@ final class SessionActions {
   }
 
   private func promptRename(_ session: SessionItem, workspace: String, from controller: UIViewController) {
-    let title = String(localized: "session.action.rename", bundle: .lody)
-    let alert = UIAlertController(title: title, message: nil, preferredStyle: .alert)
-    alert.addTextField { $0.text = session.title }
-    alert.addAction(UIAlertAction(title: String(localized: "common.cancel", bundle: .lody), style: .cancel))
-    alert.addAction(UIAlertAction(title: title, style: .default) { [weak self, weak alert] _ in
-      let next = String((alert?.textFields?.first?.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
-      guard !next.isEmpty else { return }
-      self?.write(workspace, session.id, .rename(next)) { failed in
-        if failed { Self.toast("renameFailed", kind: .error) }
+    let sheet = RenameSessionSheetController(
+      session: session,
+      workspaceId: workspace,
+      source: source,
+      generateTitle: { requestId in
+        try await Self.generateTitle(workspace, session.id, requestId: requestId)
+      },
+      cancelGenerate: { requestId in
+        await Self.cancelGenerateTitle(workspace, session.id, requestId: requestId)
+      },
+      onSave: { [weak self] next in
+        self?.write(workspace, session.id, .rename(next)) { failed in
+          if failed { Self.toast("renameFailed", kind: .error) }
+        }
       }
-    })
-    controller.present(alert, animated: true)
+    )
+    controller.present(sheet, animated: true)
   }
 
   private func confirmDeletion(_ session: SessionItem, in state: SessionListState, from controller: UIViewController) {
@@ -156,6 +180,22 @@ final class SessionActions {
     (try? JSONSerialization.data(withJSONObject: object)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
   }
 
+  static func generateTitle(_ workspaceId: String, _ sessionId: String, requestId: String) async throws -> RuntimeContract.GenerateSessionTitleResult {
+    guard let runtime = DataRuntime.current, runtime.workspace == workspaceId else {
+      throw DataRuntime.failure("not_ready", String(localized: "native.runtime.sessionNotSynced", bundle: .lody))
+    }
+    return try await runtime.workspaceCall(RuntimeContract.Calls.GenerateSessionTitle.self) { workspace, _ in
+      .generate(.init(workspaceId: workspace, sessionId: sessionId, requestId: requestId))
+    }
+  }
+
+  static func cancelGenerateTitle(_ workspaceId: String, _ sessionId: String, requestId: String) async {
+    guard let runtime = DataRuntime.current, runtime.workspace == workspaceId else { return }
+    _ = try? await runtime.workspaceCall(RuntimeContract.Calls.GenerateSessionTitle.self, timeout: 5) { workspace, _ in
+      .cancel(.init(workspaceId: workspace, sessionId: sessionId, requestId: requestId))
+    }
+  }
+
   static func cloud(_ workspaceId: String, _ sessionId: String, _ write: SessionWrite) async throws {
     guard let runtime = DataRuntime.current, runtime.workspace == workspaceId else {
       throw DataRuntime.failure("not_ready", String(localized: "native.runtime.sessionNotSynced", bundle: .lody))
@@ -173,9 +213,18 @@ final class SessionActions {
       _ = try await runtime.workspaceCall(RuntimeContract.Calls.PinSession.self) { workspace, _ in
         .init(workspaceId: workspace, sessionId: sessionId, pinned: pinned)
       }
-    case .read(let at):
+    case .read(let at, let seenFailedUserMsgId):
       _ = try await runtime.workspaceCall(RuntimeContract.Calls.MarkSessionRead.self) { workspace, _ in
-        .init(workspaceId: workspace, sessionId: sessionId, lastReadAt: at)
+        .init(
+          workspaceId: workspace,
+          sessionId: sessionId,
+          lastReadAt: at,
+          seenFailedUserMsgId: seenFailedUserMsgId
+        )
+      }
+    case .unread:
+      _ = try await runtime.workspaceCall(RuntimeContract.Calls.MarkSessionUnread.self) { workspace, _ in
+        .init(workspaceId: workspace, sessionId: sessionId)
       }
     case .rename(let title):
       _ = try await runtime.workspaceCall(RuntimeContract.Calls.RenameSession.self) { workspace, _ in
@@ -184,6 +233,10 @@ final class SessionActions {
     case .owner(let userId):
       _ = try await runtime.workspaceCall(RuntimeContract.Calls.SetSessionOwner.self) { workspace, _ in
         .init(workspaceId: workspace, sessionId: sessionId, userId: userId)
+      }
+    case .unlinkPullRequest(let url):
+      _ = try await runtime.workspaceCall(RuntimeContract.Calls.UnlinkPullRequest.self) { workspace, _ in
+        .init(workspaceId: workspace, sessionId: sessionId, url: url)
       }
     case .delete(let ids):
       let payload = json(["workspaceId": workspaceId, "sessionId": sessionId, "sessionIds": ids])

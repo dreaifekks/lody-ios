@@ -3,6 +3,19 @@ import Foundation
 public enum CreateLogic {
   public static let chatTarget = "chat"
   public static let fullAccessModes = ["agent-full-access", "danger-full-access", "bypassPermissions", "yolo", "always-approve"]
+  public static let builtinDefaultModeIds: [String: String] = [
+    "antigravity": "default",
+    "kimi": "auto",
+    "grok": "default",
+    "claude": "auto",
+    "codex": "agent-auto-review",
+    "deepseek": "workspace-write",
+  ]
+
+  public static func builtinDefaultModeId(cliType: String?, agentType: String?) -> String? {
+    guard cliType == "builtin", let agentType else { return nil }
+    return builtinDefaultModeIds[agentType]
+  }
 
   /// Permission tier matching Lody's shared `permission-tier.ts`.
   public enum PermissionTier: String, Equatable, Sendable {
@@ -230,12 +243,34 @@ public enum CreateLogic {
     return configOptions(capability, modelId: model).first(where: isThoughtLevel)?.options.map(\.id) ?? []
   }
 
+  public static func chosenModelId(_ capability: Capability?, _ choice: ModelChoice) -> String? {
+    selectedModelId(capability, choice)
+  }
+
+  public static func selectedModelOptionId(_ capability: Capability, _ choice: ModelChoice) -> String? {
+    if let chosen = chosenModelId(capability, choice) { return chosen }
+    if let option = capability.configOptions?.first(where: isModelSelector),
+       case .string(let current)? = option.currentValue,
+       capability.models.contains(where: { $0.id == current }) {
+      return current
+    }
+    return nil
+  }
+
+  public static func chosenEffort(_ capability: Capability?, _ choice: ModelChoice) -> String? {
+    selectedEffort(capability, choice)
+  }
+
   // Display-only: an inherited Agent value must never be persisted or sent as an override.
   public static func resolvedModelId(_ capability: Capability?, modelId: String? = nil) -> String? {
     if let modelId, !modelId.isEmpty, modelId.lowercased() != "default" { return modelId }
     if case .string(let current)? = capability?.configOptions?.first(where: isModelSelector)?.currentValue,
        !current.isEmpty, current.lowercased() != "default" { return current }
     return nil
+  }
+
+  public static func resolvedModelId(_ capability: Capability?, _ choice: ModelChoice) -> String? {
+    resolvedModelId(capability, modelId: chosenModelId(capability, choice))
   }
 
   public static func resolvedEffort(_ capability: Capability?, _ choice: ModelChoice) -> String? {
@@ -300,8 +335,10 @@ public enum CreateLogic {
         if modelKey != "model" { next.configOptionValues?.removeValue(forKey: "model") }
       }
       if body["modelId"] != nil || body["effort"] != nil {
+        let previousEffortKey = effortOptionId(capability, modelId: choice.modelId)
         let effortKey = effortOptionId(capability, modelId: next.modelId)
-        for stale in [effortKey, "thought_level", "reasoning_effort", "effort"].compactMap({ $0 }) {
+        let defaultEffortKey = capability?.configOptions?.first(where: isThoughtLevel)?.id
+        for stale in [previousEffortKey, effortKey, defaultEffortKey, "thought_level", "reasoning_effort", "effort"].compactMap({ $0 }) {
           next.configOptionValues?.removeValue(forKey: stale)
         }
       }
@@ -341,22 +378,39 @@ public enum CreateLogic {
   {
     let selectors = configOptions(capability, modelId: selectedModelId(capability, choice)).filter { $0.type == "select" }
     let configDriven = isConfigOptionDriven(capability)
-    var option = selectors.first { $0.id == "permission_mode" || $0.category == "_permission" }
-    if option == nil, configDriven {
-      option = selectors.first { $0.category == "mode" && $0.id != "interaction_mode" && !isThoughtLevel($0) }
+    let explicitOption = selectors.first { $0.id == "permission_mode" || $0.category == "_permission" }
+    let modeOption = selectors.first { $0.category == "mode" && $0.id != "interaction_mode" && !isThoughtLevel($0) }
+    let builtinDefault = builtinDefaultModeId(cliType: capability?.cliType, agentType: capability?.agentType)
+    if explicitOption == nil, !(configDriven && modeOption != nil),
+       let modes = capability?.legacyModes ?? capability?.modes, !modes.isEmpty {
+      func validMode(_ candidate: String?) -> String? {
+        guard let candidate = normalizedModeId(candidate), modes.contains(where: { $0.id == candidate }) else { return nil }
+        return candidate
+      }
+      var modeFromConfig: String?
+      if let modeOption, case .string(let id)? = choice.configOptionValues?[modeOption.id] {
+        modeFromConfig = validMode(id)
+      }
+      var modeFromCurrent: String?
+      if let modeOption, case .string(let id)? = modeOption.currentValue {
+        modeFromCurrent = validMode(id)
+      }
+      let resolved = validMode(choice.modeId) ?? modeFromConfig ?? validMode(builtinDefault) ?? modeFromCurrent
+      return (modes, resolved, nil)
     }
-    if option == nil, let modes = capability?.legacyModes ?? capability?.modes, !modes.isEmpty {
-      return (modes, normalizedModeId(choice.modeId), nil)
+    guard let option = explicitOption ?? modeOption, !option.options.isEmpty else { return nil }
+    let selected = normalizedConfigValue(choice.configOptionValues?[option.id], optionId: option.id)
+    let migratedModeId = option.id == "mode" ? normalizedModeId(choice.modeId) : choice.modeId
+    var current: ConfigValue?
+    if validConfigValue(option, selected) {
+      current = selected
+    } else if explicitOption == nil, let modeId = migratedModeId, validConfigValue(option, .string(modeId)) {
+      current = .string(modeId)
+    } else if let builtinDefault, validConfigValue(option, .string(builtinDefault)) {
+      current = .string(builtinDefault)
+    } else if validConfigValue(option, option.currentValue) {
+      current = option.currentValue
     }
-    if option == nil {
-      option = selectors.first { $0.category == "mode" && $0.id != "interaction_mode" && !isThoughtLevel($0) }
-    }
-    guard let option, !option.options.isEmpty else { return nil }
-    var selected = normalizedConfigValue(choice.configOptionValues?[option.id], optionId: option.id)
-    if selected == nil, configDriven, let mode = normalizedModeId(choice.modeId), !mode.isEmpty {
-      selected = .string(mode)
-    }
-    let current = validConfigValue(option, selected) ? selected : option.currentValue
     var value: String?
     if case .string(let id) = current { value = id }
     return (option.options, value, option.id)

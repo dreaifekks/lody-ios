@@ -70,6 +70,21 @@ do {
   let drifted = ModelChoice(modelId: "mini", effort: "high", configOptionValues: ["fast": .bool(true)])
   check(SessionRoles.active(items, picked: nil, durable: "r", choice: drifted, effortId: "reasoning_effort") == nil, "a moved pin detaches")
   check(SessionRoles.active(items, picked: "b", durable: nil, choice: ModelChoice(), effortId: nil) == nil, "an unavailable Role never runs")
+
+  // Custom thought_level keys stay in configOptionValues on hydrated snapshots (effort == nil).
+  let leader = role(
+    "l", "Leader",
+    pins: .init(modelId: "gemini", modeId: "auto", configOptionValues: ["thought_level": .string("xhigh")])
+  )
+  let customItems = SessionRoles.items(roles: [leader], machineId: "m1", agentConfigId: "a1", online: ["a1"])
+  let snapshotChoice = ModelChoice(modelId: "gemini", modeId: "auto", configOptionValues: ["thought_level": .string("xhigh")])
+  let customActive = SessionRoles.active(customItems, picked: nil, durable: "l", choice: snapshotChoice, effortId: "thought_level")
+  check(customActive?.role.id == "l", "custom thought_level snapshot keeps durable Role active")
+  check(SessionRoles.send(loaded: true, active: customActive, picked: nil, durable: "l") == .role("l"), "custom thought_level snapshot sends Role")
+  let editedEffort = ModelChoice(modelId: "gemini", effort: "high", modeId: "auto", configOptionValues: ["thought_level": .string("xhigh")])
+  check(SessionRoles.active(customItems, picked: nil, durable: "l", choice: editedEffort, effortId: "thought_level") == nil, "explicit effort override takes precedence and detaches Role")
+  let wrongCustom = ModelChoice(modelId: "gemini", modeId: "auto", configOptionValues: ["thought_level": .string("high")])
+  check(SessionRoles.active(customItems, picked: nil, durable: "l", choice: wrongCustom, effortId: "thought_level") == nil, "mismatched custom thought_level detaches Role")
 }
 
 // What a turn carries: the Role while it applies, an explicit None once it no longer does, and

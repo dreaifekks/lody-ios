@@ -4,12 +4,20 @@ import UIKit
 
 @MainActor
 final class InboxChrome {
-  struct Model {
+  struct Model: Equatable {
     var accountEmail = ""
     var workspaces: [AuthWorkspace]
     var selected: AuthWorkspace?
     var devices: InboxDevices
     var connection: HomeSyncState = .live
+
+    static func == (lhs: Model, rhs: Model) -> Bool {
+      lhs.accountEmail == rhs.accountEmail
+        && lhs.workspaces == rhs.workspaces
+        && lhs.selected == rhs.selected
+        && lhs.devices.summary == rhs.devices.summary
+        && lhs.connection == rhs.connection
+    }
   }
 
   var selectWorkspace: ((String) -> Void)?
@@ -48,8 +56,16 @@ final class InboxChrome {
   private var syncState: HomeSyncState = .live
   private var syncShown: HomeSyncPill.Shown?
   private var recoveryTask: Task<Void, Never>?
+  private(set) var syncConfigurationUpdateCount = 0
+  private(set) var syncLayoutPassCount = 0
+  private(set) var workspaceApplyCount = 0
+  var currentSyncShown: HomeSyncPill.Shown? { syncShown }
+  var isWorkspaceCollapsed: Bool { workspaceCollapsed }
 
   init(searchPlaceholder: String = String(localized: "search.field.placeholder", bundle: .lody)) {
+    syncPill.backgroundColor = .clear
+    syncPill.isUserInteractionEnabled = false
+    syncPill.accessibilityIdentifier = "home-sync-status"
     workspace.accessibilityIdentifier = "workspace-menu"
     workspace.selected = { [weak self] id in self?.selected(id) }
     workspace.sized = { [weak self] width in
@@ -96,38 +112,41 @@ final class InboxChrome {
       clear()
       return
     }
+    let modelChanged = lastModel != model
     lastModel = model
-    let name = model.selected?.name ?? String(localized: "common.workspace", bundle: .lody)
-    workspace.setAccessibilityName(
-      "\(String.localizedStringWithFormat(String(localized: "inbox.workspaceSwitch.accessibility", bundle: .lody), String(describing: name))), \(model.devices.summary)"
-    )
-    var avatar = LodyMenuAvatar()
-    avatar.text = String(name.prefix(1))
-    avatar.image = model.selected?.image ?? ""
-    workspace.setAvatar(avatar)
-    workspace.setLabel(name)
-    // The capsule keeps to logo + name; connection state floats in the centre pill instead.
-    updateSync(model.connection)
-    workspace.setAccountEmail(model.accountEmail)
-    workspace.setItems(menuItems(model))
-    padBar.canCreate = model.selected?.resolvedMode == .plaintext
-    layout()
+    if modelChanged {
+      workspaceApplyCount += 1
+      let name = model.selected?.name ?? String(localized: "common.workspace", bundle: .lody)
+      workspace.setAccessibilityName(
+        "\(String.localizedStringWithFormat(String(localized: "inbox.workspaceSwitch.accessibility", bundle: .lody), String(describing: name))), \(model.devices.summary)"
+      )
+      var avatar = LodyMenuAvatar()
+      avatar.text = String(name.prefix(1))
+      avatar.image = model.selected?.image ?? ""
+      workspace.setAvatar(avatar)
+      workspace.setLabel(name)
+      // The capsule keeps to logo + name; connection state floats in the centre pill instead.
+      updateSync(model.connection)
+      workspace.setAccountEmail(model.accountEmail)
+      workspace.setItems(menuItems(model))
+      layout()
+    } else {
+      updateSync(model.connection)
+    }
     let left = [workspaceItem ?? UIBarButtonItem(customView: workspaceSlot)]
     let filter = filterItem ?? UIBarButtonItem(image: UIImage(systemName: "line.3.horizontal.decrease"), menu: nil)
     filter.tintColor = .label
     filter.accessibilityLabel = String(localized: "inbox.settings.section.view", bundle: .lody)
     // Every size class shares the Chats view menu (grouping, scope, row details, archive).
-    filter.menu = pageMenu?() ?? compactMenu?() ?? viewMenu()
+    if filterItem == nil || pageMenu != nil || compactMenu != nil {
+      filter.menu = pageMenu?() ?? compactMenu?() ?? viewMenu()
+    }
     if header.search !== search { header.search = search }
-    // Destinations, Settings and create sit in the iPhone tab bar, or in `InboxPadBar` at regular width.
-    // The view menu is the only custom trailing item. UIKit places the integrated search button itself:
-    // iOS 26 throws NSInvalidArgumentException ("searchBarPlacementBarButtonItem is only supported in
-    // UIToolbar") when that item is put in navigation bar items, on iPad and on a compact iPhone tab
-    // page alike, which aborted every cold launch with a saved sign-in.
+    // Destinations (including Today), Settings and create sit in the iPhone tab bar, or in `InboxPadBar` at regular width.
     let right = [filter]
     (workspaceItem, filterItem) = (left[0], filter)
     let shownLeft = searching || detailTitle != nil ? [] : left
-    host.navigationItem.title = detailTitle
+    if host.navigationItem.title != detailTitle { host.navigationItem.title = detailTitle }
     if header.leftItems ?? [] != shownLeft { header.leftItems = shownLeft.isEmpty ? nil : shownLeft }
     if header.rightItems != right { header.rightItems = right }
     showToolbar()
@@ -137,7 +156,7 @@ final class InboxChrome {
   func setDetailTitle(_ title: String?) {
     guard detailTitle != title else { return }
     detailTitle = title
-    if detailTitle != nil, let host { showSync(nil, in: host) }
+    if detailTitle != nil, lastModel == nil, let host { showSync(nil, in: host) }
     update(lastModel)
   }
 
@@ -148,8 +167,19 @@ final class InboxChrome {
   }
 
   private func clear() {
+    lastModel = nil
     workspace.setAccountEmail("")
     workspace.setItems([])
+    recoveryTask?.cancel()
+    recoveryTask = nil
+    syncState = .live
+    if syncShown != nil {
+      syncShown = nil
+      syncConfigurationUpdateCount += 1
+      syncPill.configuration = UIHostingConfiguration { HomeSyncPill(state: nil) }.margins(.all, 0)
+    }
+    workspaceCollapsed = false
+    workspace.setLabelHidden(false)
     guard let header else { return }
     if let item = workspaceItem, header.leftItems == [item] { header.leftItems = nil }
     if let right = header.rightItems, right.contains(where: { $0 === filterItem }) {
@@ -157,7 +187,6 @@ final class InboxChrome {
     }
     if header.search === search { header.search = nil }
     if let host, host.navigationItem.titleView === syncPill { host.navigationItem.titleView = nil }
-    recoveryTask?.cancel()
     showPadBar(false)
     if let host, !toolbar.isEmpty, host.toolbarItems ?? [] == toolbar {
       host.setToolbarItems(nil, animated: false)
@@ -324,19 +353,25 @@ final class InboxChrome {
   }
 
   private func showSync(_ shown: HomeSyncPill.Shown?, in host: UIViewController) {
-    syncShown = shown
-    syncPill.configuration = UIHostingConfiguration { HomeSyncPill(state: shown) }.margins(.all, 0)
-    syncPill.backgroundColor = .clear
-    syncPill.isUserInteractionEnabled = false
-    syncPill.accessibilityIdentifier = "home-sync-status"
     let collapsed = shown != nil && detailTitle == nil
+    let expectedTitleView: UIView? = collapsed ? syncPill : nil
+    let configChanged = syncShown != shown
+    let layoutChanged = workspaceCollapsed != collapsed || host.navigationItem.titleView !== expectedTitleView
+    guard configChanged || layoutChanged else { return }
+    if configChanged {
+      syncShown = shown
+      syncConfigurationUpdateCount += 1
+      syncPill.configuration = UIHostingConfiguration { HomeSyncPill(state: shown) }.margins(.all, 0)
+    }
+    guard layoutChanged || collapsed else { return }
     let animate = workspaceCollapsed != collapsed && host.viewIfLoaded?.window != nil && !UIAccessibility.isReduceMotionEnabled
     workspaceCollapsed = collapsed
+    syncLayoutPassCount += 1
     let bar = host.navigationController?.navigationBar
     bar?.layoutIfNeeded()
     let changes = {
       self.workspace.setLabelHidden(collapsed)
-      host.navigationItem.titleView = collapsed ? self.syncPill : nil
+      host.navigationItem.titleView = expectedTitleView
       bar?.layoutIfNeeded()
     }
     if animate {

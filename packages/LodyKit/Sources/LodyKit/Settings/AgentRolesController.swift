@@ -250,8 +250,8 @@ class AgentRolesController: UIViewController {
       switch request {
       case .list:
         .list(.init(workspaceId: workspaceId, userId: userId))
-      case .save(let id, let base, let fields, let target):
-        .save(.init(workspaceId: workspaceId, userId: userId, id: id, base: base, fields: fields, target: target))
+      case .save(let id, let base, let fields, let target, let targetChanges):
+        .save(.init(workspaceId: workspaceId, userId: userId, id: id, base: base, fields: fields, target: target, targetChanges: targetChanges))
       case .delete(let base):
         .delete(.init(workspaceId: workspaceId, userId: userId, base: base))
       }

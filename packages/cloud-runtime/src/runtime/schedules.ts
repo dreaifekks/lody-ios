@@ -146,7 +146,7 @@ export function scheduleStreams(
       if (!created.ok) throw writeError(created.result.code);
     }
     try {
-      return await openSettings(registryId, getGrant, signal);
+      return await openSettings(registryId, getGrant, signal, { cached: true });
     } catch (error) {
       if (!create && error instanceof Error && error.message === 'not_found')
         return undefined;

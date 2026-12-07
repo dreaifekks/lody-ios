@@ -11,7 +11,7 @@ ui = UI(sys.argv[1], sys.argv[2])
 ui.axe('tap', '--label', catalog.text('accessibility.closeSheet', title=catalog.text('settings.preferences.title')), '--post-delay', '.4')
 ui.open_case('settings-baseline-live')
 entry = ui.element('preferences')
-assert catalog.text('settings.preferences.subtitle') in entry['AXLabel']
+assert entry['AXLabel'] == catalog.text('settings.preferences.title'), entry
 ui.capture('settings-language-entry')
 ui.axe('tap', '--id', 'preferences', '--post-delay', '.4')
 

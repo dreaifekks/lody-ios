@@ -2,8 +2,9 @@ import LodyDesignSystem
 import UIKit
 
 // Regular width has no tab bar, so the list column carries its counterpart: a glass capsule
-// with Chats, Schedules and Settings (leading) and the create action (trailing). Chats and
-// Schedules swap the column's root page; Settings opens its sheet (long-press opens Debug).
+// with Chats, Today, Schedules and Settings (leading) and the create action (trailing). Chats
+// keeps the list column; Today and Schedules fill the detail column; Settings opens its sheet
+// (long-press opens Debug).
 // Search lives in the navigation bar, as on iPhone. UIKit retires the primary column's
 // toolbar while the split hides or shows it, so this row lives inside the column and slides with it.
 @MainActor
@@ -14,7 +15,6 @@ final class InboxPadBar: UIView {
   var openSettings: (() -> Void)?
   var openDebug: (() -> Void)?
   var create: (() -> Void)?
-  var canCreate = false { didSet { createButton.isEnabled = canCreate } }
   /// The page this bar belongs to: its tab reads as selected and the create action follows it.
   var destination: HomeTab = .chats { didSet { if destination != oldValue { apply() } } }
   private let tabsGlass = UIVisualEffectView(effect: LodyGlass.effect())

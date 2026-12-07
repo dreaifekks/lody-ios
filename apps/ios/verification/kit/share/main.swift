@@ -232,6 +232,8 @@ print("PASS: production share coordinator scope, sorting, status, archive, label
 ShareStore.clear()
 let queueCoordinator = NativeShareCoordinator()
 defer { queueCoordinator.stop() }
+var warmed: [(String, String)] = []
+queueCoordinator.prepareDelivery = { workspace, user in warmed.append((workspace, user)) }
 var modes: [String: WorkspaceContentMode] = ["waiting": .unknown, "encrypted": .e2ee, "plain": .plaintext]
 queueCoordinator.workspaceMode = { modes[$0] ?? .unknown }
 AuthSession.snapshot = .init(account: ShareCheckAccount(user: .init(id: "share-user"), workspaces: ["waiting", "encrypted", "plain"].map { .init(id: $0) }))
@@ -263,6 +265,7 @@ check(ShareStore.pending().map(\.id) == [unknown.id], "Unknown stays durable; en
 check(!FileManager.default.fileExists(atPath: root.appendingPathComponent("inbox/" + encrypted.id).path), "Removing encrypted manifests also clears their captured attachments")
 let delivered = OutboxRecord.decode(try String(contentsOf: root.appendingPathComponent("delivered-session-plain.json"), encoding: .utf8))
 check(delivered?.send["text"] == .string("Share to plain"), "The later ordinary share reaches the native outbox persistence port")
+check(warmed.contains { $0.0 == "plain" && $0.1 == "share-user" }, "Share delivery warms workspace billing before outbox handoff")
 check(LodyToastOverlay.messages.count == 1, "Only the owned encrypted entry reports unsupported delivery")
 print("PASS: unknown and encrypted Share entries cannot switch away from plaintext or block later delivery; unknown stays queued and encrypted is removed")
 

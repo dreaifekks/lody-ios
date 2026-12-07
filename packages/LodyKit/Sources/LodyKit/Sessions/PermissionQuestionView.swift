@@ -39,8 +39,11 @@ final class PermissionQuestionView: UIView {
     error.font = .preferredFont(forTextStyle: .footnote)
     error.textColor = .systemRed
     error.textAlignment = .center
-    submit.configuration = .filled()
-    submit.configuration?.cornerStyle = .capsule
+    var submitConfiguration = UIButton.Configuration.filled()
+    submitConfiguration.baseBackgroundColor = LodyAccent.color
+    submitConfiguration.baseForegroundColor = LodyAccent.foregroundColor
+    submitConfiguration.cornerStyle = .capsule
+    submit.configuration = submitConfiguration
     submit.addAction(UIAction { [weak self] _ in self?.advance() }, for: .touchUpInside)
     let footer = UIStackView(arrangedSubviews: [error, submit])
     footer.axis = .vertical

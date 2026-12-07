@@ -36,8 +36,14 @@ export function registerStatusView(ctx: RuntimeContext) {
       // than after the missing-stream retry delay.
       if (created && workspace?.missing === false) ctx.refreshWorkspace();
       // Show the result before the stream reads it back.
-      if (state.metaReplica === meta)
-        state.catalogs.set('meta', projectRows(meta.flock.scan(), 'meta'));
+      if (state.metaReplica === meta) {
+        if (ctx.projectMeta) ctx.projectMeta(meta.flock);
+        else
+          state.catalogs.set(
+            'meta',
+            projectRows(meta.flock.scan({ includeRaw: false }), 'meta'),
+          );
+      }
       if (workspace && state.workspaceReplica === workspace)
         state.pinSections = {
           sections: pinSectionRows(

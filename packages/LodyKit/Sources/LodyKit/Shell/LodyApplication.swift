@@ -10,6 +10,14 @@ public final class LodyApplication {
   private var activities: ConversationActivities { ConversationActivities.shared }
   private let push = PushLifecycle()
 
+  private struct PendingSessionLink {
+    let id: UUID
+    let workspace: String?
+    let session: String
+    let user: String?
+    let fallbackURL: URL?
+  }
+
   public func launch(_ application: UIApplication, options: [UIApplication.LaunchOptionsKey: Any]?) {
     _ = accent.application(application, didFinishLaunchingWithOptions: options)
     _ = push.application(application, didFinishLaunchingWithOptions: options)
@@ -26,7 +34,8 @@ public final class LodyApplication {
   private let runtime = DataRuntime(localStore: .shared)
   private var observers: [NSObjectProtocol] = []
   private var onboarding: LodyPageController?
-  private var link: (route: String, user: String?)?
+  private var link: PendingSessionLink?
+  private var linkTimeoutTask: Task<Void, Never>?
   private let shares = NativeShareCoordinator()
 
   public func start(in window: UIWindow) {
@@ -37,15 +46,25 @@ public final class LodyApplication {
     ContentPreview.clearAll()
     if LodyUIVerify.offline { URLProtocol.registerClass(OfflineProbe.self) }
     lodyApplyWindowAccent()
+    runtime.hostWindow = window
     DataRuntime.current = runtime
     AuthSession.shared.presenter = { LodyShell.shared.presenter }
     AuthSession.shared.stopRuntime = { [weak self] in
+      self?.clearPendingLinkTimeout()
+      if self?.link?.user != nil { self?.link = nil }
       SessionPreviewCache.shared.clearAll()
       self?.runtime.stop()
     }
     AuthSession.shared.restartRuntime = { CatalogSession.shared.refresh() }
+    AuthSession.shared.clearRuntimeStorage = {
+      await DataRuntime.clearPersistentStorage()
+    }
     OutboxSession.shared.presenter = { LodyShell.shared.presenter }
     OutboxSession.shared.attach(runtime)
+    shares.prepareDelivery = { [weak self] workspaceId, userId in
+      guard let self, self.runtime.workspace == workspaceId else { return }
+      self.runtime.billing.warm(workspace: workspaceId, user: userId)
+    }
     CatalogSession.shared.attach(runtime)
     for name in [Notification.Name.lodyAuthDidChange, .lodyCatalogDidChange, .lodyLANHubDidMove, UIApplication.didBecomeActiveNotification] {
       observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
@@ -69,17 +88,26 @@ public final class LodyApplication {
     }
   }
 
+  public func continueUserActivity(_ activity: NSUserActivity) {
+    guard activity.activityType == NSUserActivityTypeBrowsingWeb,
+          let url = activity.webpageURL else { return }
+    guard case .session(let workspace, let session) = AppLink.parse(url.absoluteString) else {
+      UIApplication.shared.open(url)
+      return
+    }
+    acceptSessionLink(workspace: workspace, session: session, fallbackURL: url)
+  }
+
   public func open(_ url: URL) {
     if GIDSignIn.sharedInstance.handle(url) { return }
     guard let destination = AppLink.parse(url.absoluteString) else { return }
     switch destination {
     case .share: shares.wake()
-    case .session:
-      // Keep the original encoded route; the routing policy validates it again against the account.
-      let tail = String(url.absoluteString.dropFirst(7)).prefix { $0 != "?" && $0 != "#" }
-      link = (tail.hasPrefix("/") ? String(tail) : "/" + tail, AuthSession.shared.snapshot.account?.user.id)
-      if NativeHomeFixture.active { routeNotification() }
-      else { reconcile() }
+    case .session(let workspace, let session):
+      let fallback = url.scheme?.lowercased() == "https" ? url : nil
+      acceptSessionLink(workspace: workspace, session: session, fallbackURL: fallback)
+    case .today(let workspace, let userId, let date):
+      TodayCoordinator.shared.openDeepLink(workspaceId: workspace, ownerUserId: userId, date: date)
     case .page(let id, let params):
       if id == "debug" { NativeDebug.open(params); return }
       var fields: [String: Any] = params
@@ -92,6 +120,19 @@ public final class LodyApplication {
     }
   }
 
+  private func acceptSessionLink(workspace: String?, session: String, fallbackURL: URL?) {
+    clearPendingLinkTimeout()
+    link = PendingSessionLink(
+      id: UUID(),
+      workspace: workspace,
+      session: session,
+      user: AuthSession.shared.snapshot.account?.user.id,
+      fallbackURL: fallbackURL
+    )
+    if NativeHomeFixture.active { routeNotification() }
+    else { reconcile() }
+  }
+
   private func reconcile() {
     guard !LodyUIVerify.enabled else { return }
     let auth = AuthSession.shared.snapshot
@@ -99,6 +140,7 @@ public final class LodyApplication {
     PushNotifications.shared.withdrawSettledPermissions(catalogJSON: CatalogSession.published.json)
     activities.refresh()
     if auth.account == nil {
+      clearPendingLinkTimeout()
       SessionPreviewCache.shared.clearAll()
       shares.stop()
       guard onboarding == nil else { return }
@@ -115,31 +157,111 @@ public final class LodyApplication {
 
   private func routeNotification() {
     let pending = PushNotifications.shared.readPending()
-    guard let route = link?.route ?? pending?["route"] else { return }
-    let recipient = link == nil ? pending?["userId"] : link?.user
+    let activeLink = link
+    guard activeLink != nil || pending?["route"] != nil else { return }
     let state = SessionSource.live.state
     let auth = AuthSession.shared.snapshot
-    let context = NativeHomeFixture.active ? NativeHomeFixture.routingContext() : NotificationNavigation.Context(ready: auth.localReady && !auth.busy,
-      userId: auth.account?.user.id ?? "", workspaces: auth.account?.workspaces.map { ($0.id, $0.slug) } ?? [],
-      selectedId: state.workspaceId, loading: state.loading, connected: state.connected,
-      sessionIds: Set(state.catalog.sessions.map(\.id)))
-    switch NotificationNavigation.resolve(route: route, recipient: recipient, context: context) {
-    case .wait: return
+    let e2eeIds = Set((auth.account?.workspaces ?? []).filter { $0.resolvedMode == .e2ee }.map(\.id))
+    let context: NotificationNavigation.Context
+    if NativeHomeFixture.active {
+      context = NativeHomeFixture.routingContext()
+    } else {
+      context = NotificationNavigation.Context(
+        ready: auth.localReady && !auth.busy,
+        userId: auth.account?.user.id ?? "",
+        workspaces: auth.account?.workspaces.map { ($0.id, $0.slug) } ?? [],
+        selectedId: state.workspaceId,
+        loading: state.loading,
+        connected: state.connected,
+        sessionIds: Set(state.catalog.sessions.map(\.id)),
+        e2eeWorkspaceIds: e2eeIds
+      )
+    }
+
+    let destination: NotificationNavigation.Destination
+    if let activeLink {
+      destination = NotificationNavigation.resolve(
+        workspace: activeLink.workspace,
+        session: activeLink.session,
+        recipient: activeLink.user,
+        context: context
+      )
+    } else if let route = pending?["route"] {
+      destination = NotificationNavigation.resolve(route: route, recipient: pending?["userId"], context: context)
+    } else {
+      return
+    }
+
+    switch destination {
+    case .wait:
+      if let activeLink { schedulePendingLinkTimeout(for: activeLink) }
+      return
     case .workspace(let id):
+      if let activeLink { schedulePendingLinkTimeout(for: activeLink) }
       if NativeHomeFixture.active {
         try! NativeHomeFixture.apply("selectWorkspace", ["workspaceId": id])
         routeNotification()
       } else { CatalogSession.shared.selectWorkspace(id) }
       return
     case .session(let id):
+      clearPendingLinkTimeout()
       DiagnosticsStore.shared.record("notification", "navigation_opened", fields: [:])
       LodyShell.shared.openSessionFromExternal(id)
     case .discard(let failure):
+      clearPendingLinkTimeout()
       DiagnosticsStore.shared.record("notification", "navigation_rejected", fields: ["reason": failure.rawValue])
-      let keys: [NotificationNavigation.Failure: String] = [.wrongAccount: "wrongAccount", .unknownRoute: "unknown", .noWorkspace: "noWorkspace", .sessionMissing: "gone"]
-      LodyToastOverlay.shared.show(message: String(localized: String.LocalizationValue("notifications.route." + keys[failure]!), bundle: .lody), kind: .error)
+      showRouteFailureToast(failure, fallbackURL: activeLink?.fallbackURL)
     }
-    if link != nil { link = nil }
+    if activeLink != nil { link = nil }
     else if let id = pending?["id"] { PushNotifications.shared.acknowledge(id) }
+  }
+
+  private func schedulePendingLinkTimeout(for pending: PendingSessionLink) {
+    guard linkTimeoutTask == nil else { return }
+    let linkId = pending.id
+    let fallbackURL = pending.fallbackURL
+    linkTimeoutTask = Task { [weak self] in
+      try? await Task.sleep(nanoseconds: 15_000_000_000)
+      guard !Task.isCancelled, let self, self.link?.id == linkId else { return }
+      self.link = nil
+      self.linkTimeoutTask = nil
+      DiagnosticsStore.shared.record("notification", "navigation_rejected", fields: ["reason": "timeout"])
+      self.showRouteFailureToast(.sessionMissing, fallbackURL: fallbackURL)
+    }
+  }
+
+  private func clearPendingLinkTimeout() {
+    linkTimeoutTask?.cancel()
+    linkTimeoutTask = nil
+  }
+
+  private func showRouteFailureToast(_ failure: NotificationNavigation.Failure, fallbackURL: URL?) {
+    let message: String
+    let kind: LodyToastKind
+    if failure == .encryptedWorkspace {
+      message = String(localized: "workspace.e2ee.unsupported", bundle: .lody)
+      kind = .warning
+    } else {
+      let keys: [NotificationNavigation.Failure: String] = [
+        .wrongAccount: "wrongAccount",
+        .unknownRoute: "unknown",
+        .noWorkspace: "noWorkspace",
+        .sessionMissing: "gone",
+      ]
+      let key = keys[failure] ?? "unknown"
+      message = String(localized: String.LocalizationValue("notifications.route." + key), bundle: .lody)
+      kind = .error
+    }
+    if let fallbackURL {
+      LodyToastOverlay.shared.show(
+        message: message,
+        kind: kind,
+        actionTitle: String(localized: "session.preview.openInSafari", bundle: .lody)
+      ) {
+        UIApplication.shared.open(fallbackURL)
+      }
+    } else {
+      LodyToastOverlay.shared.show(message: message, kind: kind)
+    }
   }
 }

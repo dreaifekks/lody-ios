@@ -37,22 +37,32 @@ enum CreateModelOptions {
   }
 
   static func modelTitle(_ capability: Capability, _ value: ModelChoice) -> String {
-    if let id = CreateLogic.selectedModelId(capability, value), id.lowercased() != "default" {
-      return capability.models.first { $0.id == id }?.name ?? id
+    if let id = CreateLogic.chosenModelId(capability, value) {
+      if let matched = capability.models.first(where: { $0.id == id }) { return matched.name }
+      if id.lowercased() != "default" { return id }
     }
-    guard let id = CreateLogic.resolvedModelId(capability) else { return text("model.unavailable") }
+    if let id = CreateLogic.selectedModelOptionId(capability, value),
+       let matched = capability.models.first(where: { $0.id == id }) {
+      return matched.name
+    }
+    guard let id = CreateLogic.resolvedModelId(capability, value) else { return text("model.unavailable") }
     return capability.models.first { $0.id == id }?.name ?? id
   }
 
   static func effortTitle(_ capability: Capability, _ value: ModelChoice) -> String {
-    if let effort = CreateLogic.selectedEffort(capability, value), effort.lowercased() != "default" { return effort }
-    guard let effort = CreateLogic.resolvedEffort(capability, value) else { return text("model.effortUnavailable") }
-    return effort
+    if let effort = CreateLogic.chosenEffort(capability, value), effort.lowercased() != "default" { return effort }
+    if let effort = CreateLogic.resolvedEffort(capability, value) { return effort }
+    let model = CreateLogic.resolvedModelId(capability, value)
+    if let option = CreateLogic.configOptions(capability, modelId: model).first(where: CreateLogic.isThoughtLevel) {
+      var candidate = CreateLogic.chosenEffort(capability, value)
+      if candidate == nil, case .string(let current)? = option.currentValue { candidate = current }
+      if let candidate, let matched = option.options.first(where: { $0.id == candidate }) { return matched.name }
+    }
+    return text("model.effortUnavailable")
   }
 
   static func summary(_ capability: Capability, _ value: ModelChoice) -> String {
-    let selectedModel = CreateLogic.selectedModelId(capability, value)
-    let modelId = CreateLogic.resolvedModelId(capability, modelId: selectedModel)
+    let modelId = CreateLogic.resolvedModelId(capability, value)
     let model = modelId.map { id in capability.models.first { $0.id == id }?.name ?? id } ?? text("model.unavailable")
     let mode = capability.modes.first { $0.id == value.modeId }
     let extras = CreateLogic.extraConfigOptions(capability, modelId: modelId).compactMap { option -> String? in

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { buildDataRuntime } from '../../../../packages/cloud-runtime/scripts/build.mjs';
 import test from 'node:test';
 import { build } from 'esbuild';
@@ -131,9 +132,26 @@ test('persistent runtime applies live increments to the existing replica and adv
       {
         name: 'synthetic-stream',
         setup(build) {
-          // Match the production runtime's inline-WASM resolution for loro-mirror.
+          // Match the production runtime's inline-WASM resolution for loro-mirror / loro-repo.
           build.onResolve({ filter: /^loro-crdt$/ }, () =>
             build.resolve('loro-crdt/base64', {
+              resolveDir: new URL('../../../../', import.meta.url).pathname,
+              kind: 'import-statement',
+            }),
+          );
+          build.onResolve({ filter: /\.\/workspace-repo(\.ts)?$/ }, () => ({
+            path: 'workspace-repo',
+            namespace: 'workspace-repo-stub',
+          }));
+          build.onLoad(
+            { filter: /.*/, namespace: 'workspace-repo-stub' },
+            () => ({
+              contents:
+                'export class WorkspaceRepoStorageError extends Error {}; export const workspaceRepoErrorCode = () => "unknown"; export const isWorkspaceRepoAvailable = () => false; export const isStreamNotFoundError = () => false; export const isWorkspaceRepoStorageError = () => false; export const openWorkspaceRepo = async () => { throw new Error("stub"); };',
+            }),
+          );
+          build.onResolve({ filter: /^@loro-dev\/flock-wasm$/ }, () =>
+            build.resolve('@loro-dev/flock-wasm/base64', {
               resolveDir: new URL('../../../../', import.meta.url).pathname,
               kind: 'import-statement',
             }),
@@ -189,8 +207,8 @@ test('persistent runtime applies live increments to the existing replica and adv
             namespace: 'test',
           }));
           build.onLoad({ filter: /.*/, namespace: 'test' }, () => ({
-            contents:
-              'export const StreamsClient = globalThis.__runtimeTestClient;',
+            contents: `export * from ${JSON.stringify(fileURLToPath(import.meta.resolve('@loro-dev/streams-client')))}; export const StreamsClient = globalThis.__runtimeTestClient;`,
+            resolveDir: '/',
           }));
         },
       },
@@ -416,7 +434,7 @@ test('persistent runtime applies live increments to the existing replica and adv
     outcomes[method] = reply.payload ?? reply.error;
   }
   assert.deepEqual(outcomes, {
-    createSession: { state: 'rejected' },
+    createSession: { state: 'rejected', reason: 'connection_switched' },
     deleteSession: { code: 'metadata_not_ready', retryable: false },
     pinSession: { code: 'metadata_not_ready', retryable: false },
     checkTurnQuota: { state: 'allowed' },
@@ -487,7 +505,8 @@ async function providerHandlerFixture(t) {
         export {createChannel} from './packages/cloud-runtime/src/runtime/channel.ts';
         export {registerSettings} from './packages/cloud-runtime/src/runtime/handlers/settings.ts';
         export {registerLifecycle} from './packages/cloud-runtime/src/runtime/handlers/lifecycle.ts';
-        export {stopAcceptedInputs, stopSessions} from './packages/cloud-runtime/src/runtime/session.ts';
+        export {stopSessions} from './packages/cloud-runtime/src/runtime/session.ts';
+        export {suspendAllMobileRoostReplicas} from './packages/cloud-runtime/src/runtime/upstream-roost-history.ts';
       `,
       resolveDir: new URL('../../../../', import.meta.url).pathname,
       loader: 'ts',
@@ -502,6 +521,23 @@ async function providerHandlerFixture(t) {
         setup(build) {
           build.onResolve({ filter: /^loro-crdt$/ }, () =>
             build.resolve('loro-crdt/base64', {
+              resolveDir: new URL('../../../../', import.meta.url).pathname,
+              kind: 'import-statement',
+            }),
+          );
+          build.onResolve({ filter: /\.\/workspace-repo(\.ts)?$/ }, () => ({
+            path: 'workspace-repo',
+            namespace: 'workspace-repo-stub',
+          }));
+          build.onLoad(
+            { filter: /.*/, namespace: 'workspace-repo-stub' },
+            () => ({
+              contents:
+                'export class WorkspaceRepoStorageError extends Error {}; export const workspaceRepoErrorCode = () => "unknown"; export const isWorkspaceRepoAvailable = () => false; export const isStreamNotFoundError = () => false; export const isWorkspaceRepoStorageError = () => false; export const openWorkspaceRepo = async () => { throw new Error("stub"); };',
+            }),
+          );
+          build.onResolve({ filter: /^@loro-dev\/flock-wasm$/ }, () =>
+            build.resolve('@loro-dev/flock-wasm/base64', {
               resolveDir: new URL('../../../../', import.meta.url).pathname,
               kind: 'import-statement',
             }),
@@ -525,8 +561,8 @@ async function providerHandlerFixture(t) {
     createChannel,
     registerSettings,
     registerLifecycle,
-    stopAcceptedInputs,
     stopSessions,
+    suspendAllMobileRoostReplicas,
   } = await import(
     `data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`
   );
@@ -626,7 +662,7 @@ async function providerHandlerFixture(t) {
   };
   t.after(async () => {
     stopSessions();
-    await stopAcceptedInputs();
+    await suspendAllMobileRoostReplicas();
     delete globalThis.__providerBoundaryFactory;
   });
   registerSettings(ctx);
@@ -1057,6 +1093,23 @@ test('catalog sync combines and cancels signals on a WebKit without AbortSignal.
               kind: 'import-statement',
             }),
           );
+          build.onResolve({ filter: /\.\/workspace-repo(\.ts)?$/ }, () => ({
+            path: 'workspace-repo',
+            namespace: 'workspace-repo-stub',
+          }));
+          build.onLoad(
+            { filter: /.*/, namespace: 'workspace-repo-stub' },
+            () => ({
+              contents:
+                'export class WorkspaceRepoStorageError extends Error {}; export const workspaceRepoErrorCode = () => "unknown"; export const isWorkspaceRepoAvailable = () => false; export const isStreamNotFoundError = () => false; export const isWorkspaceRepoStorageError = () => false; export const openWorkspaceRepo = async () => { throw new Error("stub"); };',
+            }),
+          );
+          build.onResolve({ filter: /^@loro-dev\/flock-wasm$/ }, () =>
+            build.resolve('@loro-dev/flock-wasm/base64', {
+              resolveDir: root,
+              kind: 'import-statement',
+            }),
+          );
           build.onResolve({ filter: /^@loro-dev\/streams-client$/ }, () => ({
             path: 'client',
             namespace: 'abort-any',
@@ -1068,8 +1121,9 @@ test('catalog sync combines and cancels signals on a WebKit without AbortSignal.
           build.onLoad({ filter: /.*/, namespace: 'abort-any' }, (args) => ({
             contents:
               args.path === 'client'
-                ? 'export const StreamsClient = globalThis.__anyClient;'
+                ? `export * from ${JSON.stringify(fileURLToPath(import.meta.resolve('@loro-dev/streams-client')))}; export const StreamsClient = globalThis.__anyClient;`
                 : 'export const EphemeralStoreAdaptor = s => s; export class EphemeralStreamCrdt { async join() { return { ok: true, value: { unsubscribe() {} } }; } async close() {} }',
+            resolveDir: '/',
           }));
         },
       },
@@ -1276,4 +1330,626 @@ test('share uploads release their hold on the caller signal once every task sett
   );
   assert.equal(attached.size, 0);
   assert.equal(editor.signal.aborted, false);
+});
+
+test('catalogBootstrapSlots prioritizes online machines without exceeding the concurrency limit', async () => {
+  const { catalogBootstrapSlots } =
+    await import('../../../../packages/cloud-runtime/src/runtime/catalog-sync.ts');
+  const slots = catalogBootstrapSlots(2);
+  const started = [];
+  let active = 0;
+  let peak = 0;
+  const gates = new Map();
+  const deferred = () => {
+    let resolve;
+    const promise = new Promise((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  };
+  const run = async (name, priority) => {
+    const gate = deferred();
+    gates.set(name, gate);
+    const release = await slots(new AbortController().signal, () => priority);
+    try {
+      started.push(name);
+      active += 1;
+      peak = Math.max(peak, active);
+      await gate.promise;
+      active -= 1;
+    } finally {
+      release();
+    }
+  };
+
+  // Fill both slots with offline machines, then queue two offline and one online machine.
+  const tasks = [
+    run('off-1', false),
+    run('off-2', false),
+    run('off-3', false),
+    run('off-4', false),
+    run('on-1', true),
+  ];
+  const drain = () => new Promise((r) => setImmediate(r));
+  await drain();
+  assert.deepEqual(started, ['off-1', 'off-2']);
+
+  // Releasing one slot must wake the online machine before queued offline ones.
+  gates.get('off-1').resolve();
+  await drain();
+  assert.deepEqual(started, ['off-1', 'off-2', 'on-1']);
+
+  gates.get('off-2').resolve();
+  gates.get('on-1').resolve();
+  gates.get('off-3').resolve();
+  gates.get('off-4').resolve();
+  await Promise.all(tasks);
+  assert.equal(peak, 2);
+});
+
+test('runtime filters Today :meta watch to today-* keys and skips redundant 404 retry publishes', async (t) => {
+  const previousBroadcastChannel = globalThis.BroadcastChannel;
+  const previousFetch = globalThis.fetch;
+  globalThis.BroadcastChannel = undefined;
+  globalThis.fetch = async () => {
+    throw new Error('network_disabled');
+  };
+  t.after(() => {
+    delete globalThis.__runtimePerfClient;
+    delete globalThis.webkit;
+    delete globalThis.dataRuntime;
+    globalThis.BroadcastChannel = previousBroadcastChannel;
+    globalThis.fetch = previousFetch;
+  });
+
+  const meta = new Flock('perf-meta');
+  meta.set(['e', 'machine-m1'], true, 1);
+  meta.set(['m', 'machine-m1'], { name: 'Mac' }, 1);
+  meta.set(['e', 'session-s1'], true, 1);
+  meta.set(['m', 'session-s1'], { title: 'Initial', machineId: 'm1' }, 1);
+  meta.set(['e', 'today-u1-2026-11-29'], true, 1);
+  meta.set(['m', 'today-u1-2026-11-29', 'userId'], 'u1', 1);
+  const v1 = meta.version();
+  const metaSnapshot = meta.exportFile();
+  const emptyMachineSnapshot = new Flock('perf-machine').exportFile();
+  const emptyWorkspaceSnapshot = new Flock('perf-workspace').exportFile();
+
+  meta.set(['m', 'session-s1', 'title'], 'Updated Session', 2);
+  const v2 = meta.version();
+  const sessionUpdate = new TextEncoder().encode(
+    JSON.stringify(meta.exportJson(v1)),
+  );
+  meta.set(['e', 'today-u1-2026-12-01'], true, 3);
+  meta.set(['m', 'today-u1-2026-12-01', 'userId'], 'u1', 3);
+  const todayUpdate = new TextEncoder().encode(
+    JSON.stringify(meta.exportJson(v2)),
+  );
+
+  const frameOf = (bytes) => {
+    const out = new Uint8Array(bytes.length + 4);
+    new DataView(out.buffer).setUint32(0, bytes.length, false);
+    out.set(bytes, 4);
+    return out;
+  };
+
+  let respondMeta;
+  const envelopes = [];
+  const replies = new Map();
+  let todayDatesChangedCount = 0;
+  let catalogCount = 0;
+  let syncedCount = 0;
+  const waiters = [];
+  const notifyWaiters = () => {
+    for (let i = waiters.length - 1; i >= 0; i -= 1) {
+      if (waiters[i].pred()) {
+        const { resolve } = waiters[i];
+        waiters.splice(i, 1);
+        resolve();
+      }
+    }
+  };
+  const waitFor = (pred) =>
+    pred()
+      ? Promise.resolve()
+      : new Promise((resolve) => waiters.push({ pred, resolve }));
+
+  globalThis.__runtimePerfClient = class {
+    constructor({ url }) {
+      this.stream = decodeURIComponent(url.split('/ds/lody/')[1]);
+    }
+    async bootstrap() {
+      const body = {
+        'w-perf:meta': metaSnapshot,
+        'w-perf:mf:m1': emptyMachineSnapshot,
+        'w-perf:wf:workspace': emptyWorkspaceSnapshot,
+      }[this.stream];
+      if (!body) return { ok: false, result: { code: 'not_found' } };
+      return {
+        ok: true,
+        result: {
+          snapshotOffset: '1',
+          nextOffset: '1',
+          upToDate: true,
+          snapshot: { body },
+          updates: [],
+        },
+      };
+    }
+    readOnce({ signal }) {
+      if (this.stream !== 'w-perf:meta') {
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener(
+            'abort',
+            () => reject(new Error('aborted')),
+            {
+              once: true,
+            },
+          );
+        });
+      }
+      return new Promise((resolve) => {
+        respondMeta = resolve;
+      });
+    }
+  };
+
+  globalThis.webkit = {
+    messageHandlers: {
+      dataRuntime: {
+        postMessage(event) {
+          if (event.type !== 'envelope') return;
+          const message = JSON.parse(event.envelope);
+          envelopes.push(message);
+          if (message.kind === 'event' && message.method === 'catalog')
+            catalogCount += 1;
+          if (message.kind === 'event' && message.method === 'synced')
+            syncedCount += 1;
+          if (
+            message.kind === 'event' &&
+            message.method === 'todayDatesChanged'
+          )
+            todayDatesChangedCount += 1;
+          replies.get(message.id)?.(message);
+          if (message.kind === 'request' && message.method === 'grant') {
+            queueMicrotask(() =>
+              globalThis.dataRuntime.receive(
+                JSON.stringify({
+                  v: 1,
+                  gen: message.gen,
+                  kind: 'result',
+                  id: message.id,
+                  method: 'grant',
+                  payload: {
+                    token: 'synthetic',
+                    gatewayBaseUrl: 'https://example.invalid',
+                    expiresIn: 3600,
+                  },
+                }),
+              ),
+            );
+          }
+          notifyWaiters();
+        },
+      },
+    },
+  };
+
+  const root = new URL('../../../../', import.meta.url).pathname;
+  const bundle = await build({
+    absWorkingDir: root,
+    entryPoints: ['packages/cloud-runtime/src/runtime/index.ts'],
+    bundle: true,
+    format: 'esm',
+    platform: 'browser',
+    write: false,
+    plugins: [
+      {
+        name: 'perf-stubs',
+        setup(b) {
+          b.onResolve({ filter: /^loro-crdt$/ }, () =>
+            b.resolve('loro-crdt/base64', {
+              resolveDir: root,
+              kind: 'import-statement',
+            }),
+          );
+          b.onResolve({ filter: /\.\/workspace-repo(\.ts)?$/ }, () => ({
+            path: 'workspace-repo',
+            namespace: 'workspace-repo-stub',
+          }));
+          b.onLoad({ filter: /.*/, namespace: 'workspace-repo-stub' }, () => ({
+            contents:
+              'export class WorkspaceRepoStorageError extends Error {}; export const workspaceRepoErrorCode = () => "unknown"; export const isWorkspaceRepoAvailable = () => false; export const isStreamNotFoundError = () => false; export const isWorkspaceRepoStorageError = () => false; export const openWorkspaceRepo = async () => { throw new Error("stub"); };',
+          }));
+          b.onResolve({ filter: /^@loro-dev\/flock-wasm(\/base64)?$/ }, () => ({
+            path: import.meta.resolve('@loro-dev/flock-wasm/base64'),
+            external: true,
+          }));
+          b.onResolve({ filter: /^@loro-dev\/streams-client$/ }, () => ({
+            path: 'client',
+            namespace: 'perf-test',
+          }));
+          b.onResolve({ filter: /^@loro-dev\/streams-crdt\/loro$/ }, () => ({
+            path: 'presence',
+            namespace: 'perf-test',
+          }));
+          b.onLoad({ filter: /.*/, namespace: 'perf-test' }, (args) => ({
+            contents:
+              args.path === 'client'
+                ? `export * from ${JSON.stringify(fileURLToPath(import.meta.resolve('@loro-dev/streams-client')))}; export const StreamsClient = globalThis.__runtimePerfClient;`
+                : 'export const EphemeralStoreAdaptor = s => s; export class EphemeralStreamCrdt { async join() { return { ok: true, value: { unsubscribe() {} } }; } async close() {} }',
+            resolveDir: '/',
+          }));
+        },
+      },
+    ],
+  });
+
+  let next = 0;
+  const call = (method, payload = {}) => {
+    const id = `perf-${++next}`;
+    const reply = new Promise((resolve) => replies.set(id, resolve));
+    globalThis.dataRuntime.receive(
+      JSON.stringify({ v: 1, gen: 1, kind: 'request', id, method, payload }),
+    );
+    return reply;
+  };
+  await import(
+    `data:text/javascript;base64,${Buffer.from(`${bundle.outputFiles[0].text}\n// perf-runtime-test`).toString('base64')}`
+  );
+  await call('hello', { protocol: 1, gen: 1 });
+  await call('start', { workspaceId: 'w-perf', userId: 'u1', active: false });
+  await waitFor(() => catalogCount >= 1 && syncedCount >= 1);
+
+  const initialSynced = syncedCount;
+  const listed = await call('todayListDates', {
+    workspaceId: 'w-perf',
+    userId: 'u1',
+  });
+  assert.deepEqual(listed.payload.dates, ['2026-11-29']);
+
+  // Instrument Flock.prototype.scan after listDates to verify session-* updates never trigger Today scans.
+  let todayScans = 0;
+  const origScan = Flock.prototype.scan;
+  Flock.prototype.scan = function (options) {
+    const startKey = options?.start?.key?.[1];
+    if (typeof startKey === 'string' && startKey.startsWith('today-')) {
+      todayScans += 1;
+    }
+    return origScan.call(this, options);
+  };
+  t.after(() => {
+    Flock.prototype.scan = origScan;
+  });
+
+  // Push a session-* update on :meta and wait for catalog publish.
+  respondMeta({
+    ok: true,
+    result: {
+      nextOffset: '2',
+      upToDate: true,
+      closed: false,
+      payload: { body: frameOf(sessionUpdate) },
+    },
+  });
+  await waitFor(() =>
+    envelopes.some(
+      (m) =>
+        m.kind === 'event' &&
+        m.method === 'catalog' &&
+        JSON.parse(m.payload.catalog).sessions[0]?.title === 'Updated Session',
+    ),
+  );
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(todayScans, 0);
+  assert.equal(todayDatesChangedCount, 0);
+  assert.ok(syncedCount >= initialSynced + 1);
+
+  // Verify statusView.nowMs is preserved in single-pass serialized catalog JSON.
+  const latestCatalog = JSON.parse(
+    envelopes.filter((m) => m.kind === 'event' && m.method === 'catalog').at(-1)
+      .payload.catalog,
+  );
+  assert.equal(typeof latestCatalog.statusView?.nowMs, 'number');
+  assert.equal(latestCatalog.statusView?.sectionsLoaded, true);
+
+  // Now push a today-* update on :meta: Today watcher wakes and emits todayDatesChanged.
+  respondMeta({
+    ok: true,
+    result: {
+      nextOffset: '3',
+      upToDate: true,
+      closed: false,
+      payload: { body: frameOf(todayUpdate) },
+    },
+  });
+  await waitFor(() => todayDatesChangedCount === 1);
+  assert.ok(todayScans >= 1);
+  assert.deepEqual(
+    envelopes
+      .filter((m) => m.kind === 'event' && m.method === 'todayDatesChanged')
+      .at(-1).payload.dates,
+    ['2026-12-01', '2026-11-29'],
+  );
+});
+
+test('runtime coalesces :mf:* and :wf:workspace bursts and skips redundant 404 retry publishes', async (t) => {
+  const previousBroadcastChannel = globalThis.BroadcastChannel;
+  const previousFetch = globalThis.fetch;
+  globalThis.BroadcastChannel = undefined;
+  globalThis.fetch = async () => {
+    throw new Error('network_disabled');
+  };
+  const retryWaiters = [];
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const pendingRetryTimers = new Set();
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (ms === 30_000) {
+      let active = true;
+      const handle = {
+        __isMock30s: true,
+        cancel() {
+          active = false;
+        },
+        fire() {
+          if (!active) return;
+          active = false;
+          pendingRetryTimers.delete(handle);
+          fn(...args);
+        },
+      };
+      pendingRetryTimers.add(handle);
+      retryWaiters.push(handle);
+      return handle;
+    }
+    return origSetTimeout(fn, ms, ...args);
+  };
+  globalThis.clearTimeout = (handle) => {
+    if (handle && typeof handle === 'object' && handle.__isMock30s) {
+      handle.cancel();
+      pendingRetryTimers.delete(handle);
+      return;
+    }
+    return origClearTimeout(handle);
+  };
+  t.after(() => {
+    for (const h of pendingRetryTimers) h.cancel();
+    pendingRetryTimers.clear();
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+    delete globalThis.__runtimeCoalesceRepo;
+    delete globalThis.webkit;
+    delete globalThis.dataRuntime;
+    globalThis.BroadcastChannel = previousBroadcastChannel;
+    globalThis.fetch = previousFetch;
+  });
+
+  const metaFlock = new Flock('coalesce-meta');
+  metaFlock.set(['e', 'machine-m1'], true, 1);
+  metaFlock.set(['m', 'machine-m1'], { name: 'Mac' }, 1);
+  metaFlock.set(['e', 'machine-missing'], true, 1);
+  metaFlock.set(['m', 'machine-missing'], { name: 'Missing' }, 1);
+  const mfFlock = new Flock('coalesce-mf');
+  const wsFlock = new Flock('coalesce-ws');
+
+  let missingMfJoins = 0;
+  let missingWsJoins = 0;
+  let allowMissingWs = false;
+
+  const makeJoined = (flock) => ({
+    flock,
+    subscription: {
+      status: 'joined',
+      onStatusChange: () => () => {},
+      waitFor: async () => ({ status: 'complete' }),
+      unsubscribe: () => {},
+    },
+  });
+
+  const waiters = [];
+  const notifyWaiters = () => {
+    for (let i = waiters.length - 1; i >= 0; i -= 1) {
+      if (waiters[i].pred()) {
+        const { resolve } = waiters[i];
+        waiters.splice(i, 1);
+        resolve();
+      }
+    }
+  };
+  const waitFor = (pred) =>
+    pred()
+      ? Promise.resolve()
+      : new Promise((resolve) => waiters.push({ pred, resolve }));
+
+  globalThis.__runtimeCoalesceRepo = {
+    gatewayBaseUrl: 'https://example.invalid',
+    storageBackend: 'memory',
+    destroyed: () => false,
+    destroy: async () => {},
+    reconnect: async () => {},
+    clearRoomFailure: () => {},
+    getRoomFailure: () => undefined,
+    joinMeta: async () => makeJoined(metaFlock),
+    joinFlock: async (stream) => {
+      if (stream === 'w-coal:mf:missing') {
+        missingMfJoins += 1;
+        notifyWaiters();
+        const err = new Error('not_found');
+        err.code = 'not_found';
+        throw err;
+      }
+      if (stream === 'w-coal:wf:workspace' && !allowMissingWs) {
+        missingWsJoins += 1;
+        notifyWaiters();
+        const err = new Error('not_found');
+        err.code = 'not_found';
+        throw err;
+      }
+      if (stream === 'w-coal:wf:workspace') return makeJoined(wsFlock);
+      return makeJoined(mfFlock);
+    },
+  };
+
+  const envelopes = [];
+  const replies = new Map();
+
+  globalThis.webkit = {
+    messageHandlers: {
+      dataRuntime: {
+        postMessage(event) {
+          if (event.type !== 'envelope') return;
+          const message = JSON.parse(event.envelope);
+          envelopes.push(message);
+          replies.get(message.id)?.(message);
+          if (message.kind === 'request' && message.method === 'grant') {
+            queueMicrotask(() =>
+              globalThis.dataRuntime.receive(
+                JSON.stringify({
+                  v: 1,
+                  gen: message.gen,
+                  kind: 'result',
+                  id: message.id,
+                  method: 'grant',
+                  payload: {
+                    token: 'synthetic',
+                    gatewayBaseUrl: 'https://example.invalid',
+                    expiresIn: 3600,
+                  },
+                }),
+              ),
+            );
+          }
+          notifyWaiters();
+        },
+      },
+    },
+  };
+
+  const root = new URL('../../../../', import.meta.url).pathname;
+  const bundle = await build({
+    absWorkingDir: root,
+    entryPoints: ['packages/cloud-runtime/src/runtime/index.ts'],
+    bundle: true,
+    format: 'esm',
+    platform: 'browser',
+    write: false,
+    plugins: [
+      {
+        name: 'coalesce-stubs',
+        setup(b) {
+          b.onResolve({ filter: /^loro-crdt$/ }, () =>
+            b.resolve('loro-crdt/base64', {
+              resolveDir: root,
+              kind: 'import-statement',
+            }),
+          );
+          b.onResolve({ filter: /\.\/workspace-repo(\.ts)?$/ }, () => ({
+            path: 'workspace-repo',
+            namespace: 'workspace-repo-stub',
+          }));
+          b.onLoad({ filter: /.*/, namespace: 'workspace-repo-stub' }, () => ({
+            contents: `
+              export class WorkspaceRepoStorageError extends Error {};
+              export const workspaceRepoErrorCode = () => "unknown";
+              export const isWorkspaceRepoAvailable = () => true;
+              export const isStreamNotFoundError = (err) => err?.code === "not_found";
+              export const isWorkspaceRepoStorageError = () => false;
+              export const openWorkspaceRepo = async () => globalThis.__runtimeCoalesceRepo;
+            `,
+          }));
+          b.onResolve({ filter: /^@loro-dev\/flock-wasm(\/base64)?$/ }, () => ({
+            path: 'flock',
+            namespace: 'coal-flock',
+          }));
+          b.onLoad({ filter: /.*/, namespace: 'coal-flock' }, () => ({
+            contents: `export * from ${JSON.stringify(fileURLToPath(import.meta.resolve('@loro-dev/flock-wasm/base64')))};`,
+            resolveDir: '/',
+          }));
+          b.onResolve({ filter: /^@loro-dev\/streams-crdt\/loro$/ }, () => ({
+            path: 'presence',
+            namespace: 'coal-presence',
+          }));
+          b.onLoad({ filter: /.*/, namespace: 'coal-presence' }, () => ({
+            contents:
+              'export const EphemeralStoreAdaptor = s => s; export class EphemeralStreamCrdt { async join() { return { ok: true, value: { unsubscribe() {} } }; } async close() {} }',
+          }));
+        },
+      },
+    ],
+  });
+
+  let next = 0;
+  const call = (method, payload = {}) => {
+    const id = `coal-${++next}`;
+    const reply = new Promise((resolve) => replies.set(id, resolve));
+    globalThis.dataRuntime.receive(
+      JSON.stringify({ v: 1, gen: 1, kind: 'request', id, method, payload }),
+    );
+    return reply;
+  };
+  await import(
+    `data:text/javascript;base64,${Buffer.from(`${bundle.outputFiles[0].text}\n// coalesce-runtime-test`).toString('base64')}`
+  );
+  await call('hello', { protocol: 1, gen: 1 });
+  await call('start', { workspaceId: 'w-coal', userId: 'u1', active: false });
+
+  // Wait for initial 404s on both missing machine and missing workspace.
+  await waitFor(
+    () =>
+      missingMfJoins >= 1 &&
+      missingWsJoins >= 1 &&
+      envelopes.some((m) => m.kind === 'event' && m.method === 'synced'),
+  );
+  await new Promise((r) => origSetTimeout(r, 80));
+
+  const syncedBeforeRetry = envelopes.filter(
+    (m) => m.kind === 'event' && m.method === 'synced',
+  ).length;
+  const catalogsBeforeRetry = envelopes.filter(
+    (m) => m.kind === 'event' && m.method === 'catalog',
+  ).length;
+
+  // Trigger repeated 404 retries for both :mf:missing and :wf:workspace.
+  for (const h of [...retryWaiters]) h.fire();
+  await waitFor(() => missingMfJoins >= 2 && missingWsJoins >= 2);
+  await new Promise((r) => origSetTimeout(r, 80));
+
+  assert.equal(
+    envelopes.filter((m) => m.kind === 'event' && m.method === 'synced').length,
+    syncedBeforeRetry,
+    'repeated 404 retries must not emit redundant synced/publish events',
+  );
+  assert.equal(
+    envelopes.filter((m) => m.kind === 'event' && m.method === 'catalog')
+      .length,
+    catalogsBeforeRetry,
+  );
+
+  // Now burst 5 updates into :mf:m1 and measure scan count (100ms debounce).
+  let mfScanCount = 0;
+  const origMfScan = mfFlock.scan.bind(mfFlock);
+  mfFlock.scan = (opts) => {
+    mfScanCount += 1;
+    notifyWaiters();
+    return origMfScan(opts);
+  };
+
+  for (let i = 0; i < 5; i += 1) {
+    mfFlock.set(['localProject', `p-${i}`], {
+      name: `Proj ${i}`,
+      rootPath: `/tmp/p-${i}`,
+    });
+    mfFlock.commit();
+  }
+  // Within 10ms (after microtask, before 100ms debounce), scan must not have run yet.
+  await new Promise((r) => origSetTimeout(r, 10));
+  assert.equal(mfScanCount, 0);
+
+  await waitFor(() => mfScanCount >= 1);
+  await new Promise((r) => origSetTimeout(r, 100));
+  assert.equal(
+    mfScanCount,
+    1,
+    '5 :mf:* burst updates must coalesce into 1 scan',
+  );
 });

@@ -1,4 +1,3 @@
-import { migrateLegacyAntigravityModeId } from '../protocol/capability.ts';
 import {
   proposalOf,
   type ProposalPresentation,
@@ -11,11 +10,17 @@ import {
   type SessionUsage,
   projectSessionUsage,
 } from '../protocol/session-usage.ts';
+import {
+  readAgentMessageAuthor,
+  type AgentMessageAuthorSummary,
+} from '../protocol/message-author.ts';
 import { presentMessageText } from '../protocol/message-references.ts';
+import { splitMessageQuotes } from '../protocol/message-quotes.ts';
 import {
   readTurnMetadata,
   type TurnMetadata,
 } from '../protocol/turnMetadata.ts';
+import { resolveSessionComposerState } from '../protocol/session-composer.ts';
 import { executionProjection, type SteerReceipt } from './execution';
 import { userTurnItems } from './edit-session.ts';
 import type {
@@ -48,10 +53,29 @@ function isContainer(
   return LORO_CONTAINERS.has((value as { kind(): string }).kind());
 }
 import {
+  disposeHistoryIndex,
+  getHistoryIndex,
+  hasEntryExecutionBlocker,
+  isLoroList,
+  isLoroMap,
+  readContainerValue,
+  readField,
+  readScalar,
+  readShallowInputConfig,
+  readString,
+  type LoroHistoryIndex,
+} from './loro-history.ts';
+import {
   parseQuestionMeta,
   samePermissionOutcome,
 } from '../protocol/permissionQuestions.ts';
-import type { QuestionMeta, TurnAuthor } from '../models/session.ts';
+import type {
+  LiveSessionStatus,
+  QuestionMeta,
+  QueuedAttachmentSummary,
+  QueuedMessageSummary,
+  QueuedRunConfigSummary,
+} from '../models/session.ts';
 import { billableTurnCount } from './billing';
 import type { RoostHistorySyncState } from './upstream-roost.js';
 import { previewSummary } from './preview';
@@ -234,10 +258,13 @@ export type EntrySummary = TurnMetadata & {
   rev: number;
   role: string;
   status: string;
+  delivered?: boolean;
   finished: boolean;
-  author?: TurnAuthor;
   userTurnId?: string;
+  /** A turn sent to resume an interrupted one. */
+  deliveryKind?: 'continue';
   userId?: string;
+  author?: AgentMessageAuthorSummary;
   executionId?: string;
   executionFinished?: boolean;
   steerCount?: number;
@@ -255,6 +282,7 @@ export type Envelope = {
   v: 1;
   status: string;
   reason?: string;
+  liveStatus?: LiveSessionStatus;
   revision: number;
   sendReady?: boolean;
   controlReady?: boolean;
@@ -263,8 +291,6 @@ export type Envelope = {
   historyHasMore?: boolean;
   historyLoading?: boolean;
   historySync?: RoostHistorySyncState;
-  /** Locally persisted owner inputs whose delivery is still being reconciled. */
-  pendingRoostInputs?: readonly Record<string, unknown>[];
   awaitingUserSince?: number;
   preview?: { label: string; active: boolean };
   composer?: {
@@ -274,103 +300,114 @@ export type Envelope = {
     configOptionValues?: Record<string, string | boolean>;
     /** The Role the latest turn ran as; null after an explicit None (web). */
     agentRoleId?: string | null;
+    /** The conversation's persisted MCP server selection (including [] when none). */
+    mcpServerIds?: string[];
   };
   /** Active unfinished assistant turn ID from full history (including hidden maintenance turns). */
   activeTurnId?: string;
+  composerTurnKey?: string;
+  queuedMessages?: QueuedMessageSummary[];
   entries: EntrySummary[];
 };
 
 let revision = 0;
-type CachedEntry = {
-  /** The entry as `lightEntry` reads it, before steer links are applied. */
-  base: any;
-  value?: EntrySummary & { userTurnId?: string };
-  /** What `value` was summarized with besides the entry itself. */
-  index: number;
-  link: string;
-  pending: string;
+type CachedLoroEntry = {
+  generation: number;
+  version: number;
+  pendingKey: string;
+  value: EntrySummary & { userTurnId?: string };
+};
+type CachedLoroItem = {
+  generation: number;
+  version: number;
+  detailVersion: number;
+  entryId: string;
+  role: string;
+  identity: string;
+  parentItemId?: string;
+  value: ItemSummary;
 };
 type Projection = {
   revs: Map<string, { rev: number; fingerprint: string }>;
   /** Invalidate tool details from change events without reading provider payloads. */
   detailVersions: Map<string, number>;
-  /** History entries by container: a moved or re-inserted entry is a new one. */
-  entries: Map<ContainerID, CachedEntry>;
-  /** Entries a change reached since the last projection. */
-  dirty: Set<ContainerID>;
-  /** Every cached entry must be read again. */
-  stale: boolean;
+  entries: Map<
+    string,
+    { fingerprint: string; value: EntrySummary & { userTurnId?: string } }
+  >;
+  loroEntries: Map<string, CachedLoroEntry>;
+  loroItems: Map<string, CachedLoroItem>;
   unsubscribe: () => void;
 };
 const HISTORY = 'history';
 const projections = new WeakMap<LoroDoc, Projection>();
 function projectionFor(doc: LoroDoc) {
-  const existing = projections.get(doc);
-  if (existing) return existing;
-  const history = doc.getList(HISTORY);
-  const projection: Projection = {
-    revs: new Map(),
-    detailVersions: new Map(),
-    entries: new Map(),
-    dirty: new Set(),
-    stale: true,
-    unsubscribe: () => {},
-  };
-  // Loro delivers a batch synchronously at the end of its commit or import, so
-  // the paths index the history as it is now. Anything unexpected re-reads all.
-  projection.unsubscribe = doc.subscribe((batch) => {
-    if (batch.by === 'checkout') {
-      projection.stale = true;
-      projection.detailVersions.clear();
-      return;
-    }
-    const changed = new Set<string>();
-    for (const event of batch.events) {
-      const [root, index] = event.path;
-      // Inserting or deleting entries changes only which containers are read.
-      if (root !== HISTORY || event.path.length < 2) continue;
-      const entry = typeof index === 'number' ? history.get(index) : undefined;
-      const detailsChanged =
-        event.path.some((part) =>
-          ['content', 'rawInput', 'rawOutput'].includes(String(part)),
-        ) ||
-        (event.diff.type === 'map' &&
-          Object.keys(event.diff.updated).some((key) =>
-            ['content', 'rawInput', 'rawOutput', 'run', 'items'].includes(key),
-          ));
-      if (detailsChanged && isMap(entry)) {
-        const id = plain(entry.get('id'));
-        if (typeof id === 'string') changed.add(id);
+  let projection = projections.get(doc);
+  if (!projection) {
+    const history = doc.getList(HISTORY);
+    projection = {
+      revs: new Map(),
+      detailVersions: new Map(),
+      entries: new Map(),
+      loroEntries: new Map(),
+      loroItems: new Map(),
+      unsubscribe: () => {},
+    };
+    projection.unsubscribe = doc.subscribe((batch) => {
+      if (batch.by === 'checkout') {
+        projection!.detailVersions.clear();
+        return;
       }
-      if (isContainer(entry)) projection.dirty.add(entry.id);
-      else projection.stale = true;
-    }
-    for (const id of changed)
-      projection.detailVersions.set(
-        id,
-        (projection.detailVersions.get(id) ?? 0) + 1,
-      );
-  });
-  projections.set(doc, projection);
+      const changed = new Set<string>();
+      for (const event of batch.events) {
+        const [root, index] = event.path;
+        if (root !== HISTORY || event.path.length < 2) continue;
+        const entry =
+          typeof index === 'number' ? history.get(index) : undefined;
+        const detailsChanged =
+          event.path.some((part) =>
+            ['content', 'rawInput', 'rawOutput'].includes(String(part)),
+          ) ||
+          (event.diff.type === 'map' &&
+            Object.keys(event.diff.updated).some((key) =>
+              ['content', 'rawInput', 'rawOutput', 'run', 'items'].includes(
+                key,
+              ),
+            ));
+        if (detailsChanged && isMap(entry)) {
+          const id = plain(entry.get('id'));
+          if (typeof id === 'string') changed.add(id);
+        }
+      }
+      for (const id of changed) {
+        projection!.detailVersions.set(
+          id,
+          (projection!.detailVersions.get(id) ?? 0) + 1,
+        );
+      }
+    });
+    projections.set(doc, projection);
+  }
   return projection;
+}
+export function disposeProjection(doc: LoroDoc) {
+  projections.get(doc)?.unsubscribe();
+  projections.delete(doc);
+  disposeHistoryIndex(doc);
 }
 /** Stops following a replica that is being discarded. */
 export function releaseProjection(doc: LoroDoc) {
-  projections.get(doc)?.unsubscribe();
-  projections.delete(doc);
+  disposeProjection(doc);
 }
 
 const plain = (value: unknown): any =>
   isContainer(value) ? (value as { toJSON(): unknown }).toJSON() : value;
-// By kind rather than `instanceof`: a test may hold another Loro instance.
 const kindOf = (value: unknown) =>
   isContainer(value) ? value.kind() : undefined;
 const isMap = (value: unknown): value is LoroMap => kindOf(value) === 'Map';
 const isList = (value: unknown): value is LoroList | LoroMovableList =>
   kindOf(value) === 'List' || kindOf(value) === 'MovableList';
-// Provider payloads can hold whole files and images, and no summary reads them.
 const PAYLOAD_KEYS = new Set(['_meta', 'rawInput', 'rawOutput']);
-/** A content block keeps only what summaries read: diffs whole, others by type. */
 function lightBlock(block: unknown) {
   if (isMap(block)) {
     const type = plain(block.get('type'));
@@ -409,17 +446,27 @@ function lightRun(run: unknown) {
     ? { ...value, items: lightItems(value.items) }
     : value;
 }
-/** An item without provider payloads or the bodies of its content blocks. */
 function lightItem(item: unknown): any {
   if (isMap(item)) {
+    const isPlanSwitch = plain(item.get('kind')) === 'switch_mode';
     const value: Record<string, unknown> = {};
     for (const key of item.keys()) {
       if (PAYLOAD_KEYS.has(key)) {
-        if (key !== '_meta' && item.get(key) != null) value[key] = true;
+        const field = item.get(key);
+        if (key === 'rawInput' && isPlanSwitch) {
+          const plan = isMap(field)
+            ? plain(field.get('plan'))
+            : (field as any)?.plan;
+          if (typeof plan === 'string') value.rawInput = { plan };
+          else if (field != null) value.rawInput = true;
+        } else if (key !== '_meta' && field != null) {
+          value[key] = true;
+        }
         continue;
       }
       const field = item.get(key);
-      if (key === 'content') value.content = lightContent(field);
+      if (key === 'content')
+        value.content = isPlanSwitch ? plain(field) : lightContent(field);
       else if (key === 'run') value.run = lightRun(field);
       else value[key] = plain(field);
     }
@@ -438,61 +485,6 @@ function lightItem(item: unknown): any {
   }
   return value;
 }
-/** One history entry as every projection reads it, at a fraction of `toJSON`. */
-function lightEntry(entry: unknown): any {
-  if (isMap(entry)) {
-    const value: Record<string, unknown> = {};
-    for (const key of entry.keys())
-      value[key] =
-        key === 'items' ? lightItems(entry.get(key)) : plain(entry.get(key));
-    return value;
-  }
-  const value = entry as any;
-  return value && typeof value === 'object' && 'items' in value
-    ? { ...value, items: lightItems(value.items) }
-    : value;
-}
-/**
- * Lody's `readMessageAuthor`, kept to what a bubble shows: a record of another
- * version or shape is no author at all, never a guessed one.
- */
-function readAuthor(value: any): TurnAuthor | undefined {
-  // Lody's labels: trimmed, 1 to 256 characters.
-  const label = (text: unknown) => {
-    const trimmed = typeof text === 'string' ? text.trim() : '';
-    return trimmed && trimmed.length <= 256 ? trimmed : undefined;
-  };
-  if (value?.v !== 1) return undefined;
-  if (value.kind === 'system') return { kind: 'system' };
-  if (value.kind === 'human')
-    return label(value.userId) ? { kind: 'human' } : undefined;
-  const name = label(value.name);
-  if (value.kind !== 'agent' || !name) return undefined;
-  const author: TurnAuthor = { kind: 'agent', name };
-  if (value.role !== undefined) {
-    const roleName = label(value.role?.name);
-    const instanceLabel = label(value.role?.instanceLabel);
-    if (
-      !roleName ||
-      typeof value.role?.emoji !== 'string' ||
-      (value.role?.instanceLabel !== undefined && !instanceLabel)
-    )
-      return undefined;
-    author.role = {
-      name: roleName,
-      emoji: value.role.emoji,
-      ...(instanceLabel ? { instanceLabel } : {}),
-    };
-  }
-  if (value.model !== undefined) {
-    const id = label(value.model?.id);
-    const modelName = label(value.model?.name);
-    if (!id || (value.model?.name !== undefined && !modelName))
-      return undefined;
-    author.model = modelName ?? id;
-  }
-  return author;
-}
 function bump(projection: Projection, key: string, fingerprint: string) {
   const previous = projection.revs.get(key);
   if (previous && previous.fingerprint === fingerprint) return previous.rev;
@@ -508,6 +500,58 @@ export function itemRev(doc: LoroDoc, entryId: string, itemId: string) {
 export function identityAt(list: LoroList, index: number) {
   const id = list.getIdAt(index);
   return id ? `${id.peer}:${id.counter}` : `idx:${index}`;
+}
+
+function uniqueItemId(
+  seen: Set<string>,
+  candidate: string,
+  fallbackIdentity: string,
+  index: number,
+): string {
+  const base = candidate.length > 0 ? candidate : fallbackIdentity;
+  if (!seen.has(base)) {
+    seen.add(base);
+    return base;
+  }
+  const withIdentity = `${base}#${fallbackIdentity}`;
+  if (!seen.has(withIdentity)) {
+    seen.add(withIdentity);
+    return withIdentity;
+  }
+  let seq = index;
+  let next = `${base}#${seq}`;
+  while (seen.has(next)) {
+    seq += 1;
+    next = `${base}#${seq}`;
+  }
+  seen.add(next);
+  return next;
+}
+
+function deduplicateItemIds(
+  items: ItemSummary[],
+  identities: readonly string[],
+): ItemSummary[] {
+  const seen = new Set<string>();
+  let changed = false;
+  const result = items.map((item, index) => {
+    const nextId = uniqueItemId(
+      seen,
+      item.itemId,
+      identities[index] ?? `idx:${index}`,
+      index,
+    );
+    if (nextId === item.itemId) return item;
+    changed = true;
+    return { ...item, itemId: nextId };
+  });
+  return changed ? result : items;
+}
+
+function finiteNumberOrUndefined(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? value
+    : undefined;
 }
 
 /**
@@ -558,7 +602,9 @@ function summarizeItem(
 ) {
   const type = String(raw?.type ?? 'unknown');
   const localId =
-    type === 'tool_call' && typeof raw.toolCallId === 'string'
+    type === 'tool_call' &&
+    typeof raw.toolCallId === 'string' &&
+    raw.toolCallId.length > 0
       ? raw.toolCallId
       : identity;
   const itemId = parentItemId
@@ -928,7 +974,14 @@ function summarizeItem(
         ? {
             requestId: String(raw.permissionRequest.requestId ?? ''),
             pending: outcome == null,
-            options: raw.permissionRequest.options,
+            options: Array.isArray(raw.permissionRequest.options)
+              ? raw.permissionRequest.options.filter(
+                  (option: unknown) =>
+                    Boolean(option) &&
+                    typeof option === 'object' &&
+                    !Array.isArray(option),
+                )
+              : undefined,
             kind: isQuestion
               ? ('ask_user_question' as const)
               : ('permission' as const),
@@ -1005,7 +1058,7 @@ function summarizeItem(
       skipTranscript:
         raw.skipTranscript == null ? undefined : Boolean(raw.skipTranscript),
       group: taskGroup(raw),
-      run: summarizeRun(projection, raw.run, entryId, itemId),
+      run: summarizeRun(projection, raw.run, entryId, itemId, raw.taskId),
     };
     // Every step counts toward the rev, so an open run sheet reads it again.
     summary.rev = bump(projection, key, JSON.stringify(summary));
@@ -1028,13 +1081,26 @@ function summarizeRun(
   run: any,
   entryId: string,
   parentItemId: string,
+  fallbackTaskId?: unknown,
 ): SubagentRunSummary | undefined {
   if (!run || typeof run !== 'object' || !Array.isArray(run.items)) return;
   const snapshot = run.snapshot ?? {};
   const progress = run.progress ?? {};
   const items: unknown[] = Array.isArray(run.items) ? run.items : [];
+  const runIdentities: string[] = [];
+  const runItems: ItemSummary[] = [];
+  for (let index = 0; index < items.length; index += 1) {
+    const item: any = items[index];
+    if (!['text', 'thought', 'tool_call', 'plan'].includes(item?.type))
+      continue;
+    const childIdentity = `run:${index}`;
+    runIdentities.push(childIdentity);
+    runItems.push(
+      summarizeItem(projection, item, entryId, childIdentity, parentItemId),
+    );
+  }
   return {
-    sessionId: String(run.sessionId ?? parentItemId),
+    sessionId: String(run.sessionId ?? fallbackTaskId ?? parentItemId),
     state: String(snapshot.state ?? 'unknown'),
     modelId:
       typeof snapshot.modelId === 'string' ? snapshot.modelId : undefined,
@@ -1043,13 +1109,7 @@ function summarizeRun(
     totalTokens: finite(progress.totalTokens),
     toolCallCount: finite(progress.toolCallCount),
     contextUsagePercent: finite(progress.contextUsagePercent),
-    items: items.flatMap((item: any, index) => {
-      if (!['text', 'thought', 'tool_call', 'plan'].includes(item?.type))
-        return [];
-      return [
-        summarizeItem(projection, item, entryId, `run:${index}`, parentItemId),
-      ];
-    }) as ItemSummary[],
+    items: deduplicateItemIds(runItems, runIdentities),
   };
 }
 
@@ -1127,17 +1187,24 @@ function summarizeEntry(
   const list: any[] = entry?.role === 'user' ? userTurnItems(entry) : rawItems;
   const useLoroIdentity =
     rawItems.length > 0 && items && typeof items.getIdAt === 'function';
-  const summarizedItems: ItemSummary[] = list.map((item: any, i: number) =>
-    summarizeItem(
-      projection,
-      entry.role === 'user' && item?.type === 'text'
-        ? { ...item, ...presentMessageText(item.text ?? '', item.spans) }
-        : item,
-      id,
-      useLoroIdentity && i < rawItems.length
-        ? identityAt(items, i)
-        : fallbackItemId(i),
-    ),
+  const itemIdentities: string[] = [];
+  const summarizedItems: ItemSummary[] = deduplicateItemIds(
+    list.map((item: any, i: number) => {
+      const identity =
+        useLoroIdentity && i < rawItems.length
+          ? identityAt(items, i)
+          : fallbackItemId(i);
+      itemIdentities.push(identity);
+      return summarizeItem(
+        projection,
+        entry.role === 'user' && item?.type === 'text'
+          ? { ...item, ...presentMessageText(item.text ?? '', item.spans) }
+          : item,
+        id,
+        identity,
+      );
+    }),
+    itemIdentities,
   );
   const fileDiffs = (Array.isArray(entry?.fileDiff) ? entry.fileDiff : [])
     .filter((diff: any) => diff && typeof diff.filePath === 'string')
@@ -1157,7 +1224,11 @@ function summarizeEntry(
         : undefined,
   };
   const metadata = readTurnMetadata(entry);
-  const author = readAuthor(entry?.author);
+  const author = readAgentMessageAuthor(entry?.author);
+  const deliveryKind =
+    entry?.inputConfig?._lodyDeliveryKind === 'continue'
+      ? ('continue' as const)
+      : undefined;
   const value = {
     ...metadata,
     id,
@@ -1165,24 +1236,25 @@ function summarizeEntry(
       projection,
       `entry/${id}`,
       summarizedItems.map((i) => `${i.itemId}:${i.rev}`).join(',') +
-        `|${entry?.status}|${entry?.finished}|${entry?.inputConfig?._lodyDeliveryKind === 'continue'}|${JSON.stringify(fileDiffs)}|${JSON.stringify(modelInfo)}|${JSON.stringify(metadata)}|${JSON.stringify(author)}`,
+        `|${entry?.status}|${entry?.finished === true}|${deliveryKind ?? ''}|${JSON.stringify(fileDiffs)}|${JSON.stringify(modelInfo)}|${JSON.stringify(metadata)}|${JSON.stringify(author)}`,
     ),
     role: String(entry?.role ?? 'assistant'),
-    status: entry?.status ?? (entry?.read ? 'seen' : 'pending'),
+    status: String(entry?.status ?? (entry?.read ? 'seen' : 'pending')),
     finished: entry?.finished === true,
-    ...(author ? { author } : {}),
-    timestamp: entry?.timestamp,
-    startedAt: entry?.startedAt,
-    endedAt: entry?.endedAt,
-    permissionWaitMs: entry?.permissionWaitMs,
+    timestamp:
+      typeof entry?.timestamp === 'string' ? entry.timestamp : undefined,
+    startedAt: finiteNumberOrUndefined(entry?.startedAt),
+    endedAt: finiteNumberOrUndefined(entry?.endedAt),
+    permissionWaitMs: finiteNumberOrUndefined(entry?.permissionWaitMs),
     modelInfo: modelInfo.name || modelInfo.modelId ? modelInfo : undefined,
-    userTurnId: entry?.userTurnId,
-    deliveryKind:
-      entry?.inputConfig?._lodyDeliveryKind === 'continue'
-        ? ('continue' as const)
+    userTurnId:
+      typeof entry?.userTurnId === 'string' && entry.userTurnId.length > 0
+        ? entry.userTurnId
         : undefined,
+    ...(deliveryKind ? { deliveryKind } : {}),
     // Who sent a user turn, for its avatar and name.
     userId: typeof entry?.userId === 'string' ? entry.userId : undefined,
+    ...(author ? { author } : {}),
     items: summarizedItems,
     ...(fileDiffs.length ? { fileDiffs } : {}),
   };
@@ -1204,26 +1276,577 @@ export function conversationConfigs(history: any[], queue: any[]): any[] {
   ];
 }
 
-function pendingFingerprint(
-  pendingOutcomes: ReadonlyMap<string, unknown> | undefined,
+function entryPendingKey(
   entryId: string,
-) {
+  pendingOutcomes?: ReadonlyMap<string, unknown>,
+): string {
   if (!pendingOutcomes?.size) return '';
-  let fingerprint = '';
-  for (const [key, outcome] of pendingOutcomes)
-    if (key.startsWith(`${entryId}/`))
-      fingerprint += `${key}=${JSON.stringify(outcome)};`;
-  return fingerprint;
+  const prefix = `${entryId}/`;
+  const parts: string[] = [];
+  for (const [key, value] of pendingOutcomes) {
+    if (!key.startsWith(prefix)) continue;
+    parts.push(`${key}=${JSON.stringify(value)}`);
+  }
+  return parts.join('\u0000');
 }
 
-/** Use the ordinary transcript projection for locally pending upstream inputs. */
-export function projectPendingInputs(
-  doc: LoroDoc,
-  entries: readonly unknown[],
-) {
-  return entries.map((entry, index) =>
-    summarizeEntry(projectionFor(doc), undefined, entry, index),
+function applyPendingOverrideToItem(
+  raw: any,
+  entryId: string,
+  effectiveItemId: string,
+  pendingOutcomes?: ReadonlyMap<string, unknown>,
+): { value: any; overridden: boolean } {
+  if (!pendingOutcomes?.size) return { value: raw, overridden: false };
+  if (
+    raw?.type === 'system_notice' &&
+    pendingOutcomes.has(`${entryId}/${effectiveItemId}/notice`)
+  ) {
+    const { outcome: _outcome, ...meta } = raw.meta ?? {};
+    return { value: { ...raw, meta }, overridden: true };
+  }
+  const request = raw?.permissionRequest;
+  const key = `${entryId}/${effectiveItemId}/${request?.requestId}`;
+  if (
+    !pendingOutcomes.has(key) ||
+    !samePermissionOutcome(request?.outcome, pendingOutcomes.get(key))
+  ) {
+    return { value: raw, overridden: false };
+  }
+  return {
+    value: { ...raw, permissionRequest: { ...request, outcome: null } },
+    overridden: true,
+  };
+}
+
+function itemHasPendingOverride(
+  item: LoroMap,
+  type: string,
+  entryId: string,
+  effectiveItemId: string,
+  pendingOutcomes?: ReadonlyMap<string, unknown>,
+): boolean {
+  if (!pendingOutcomes?.size) return false;
+  if (type === 'system_notice') {
+    return pendingOutcomes.has(`${entryId}/${effectiveItemId}/notice`);
+  }
+  const request = item.get('permissionRequest');
+  if (request == null) return false;
+  const requestId = readString(readField(request, 'requestId'));
+  const key = `${entryId}/${effectiveItemId}/${requestId}`;
+  return pendingOutcomes.has(key);
+}
+
+function summarizeLoroSubagentTask(
+  projection: Projection,
+  index: LoroHistoryIndex,
+  item: LoroMap,
+  entryId: string,
+  role: string,
+  identity: string,
+  parentItemId?: string,
+): ItemSummary {
+  const itemId = parentItemId
+    ? JSON.stringify([parentItemId, identity])
+    : identity;
+  const key = `${entryId}/${itemId}`;
+  const rawTaskId = readScalar(item.get('taskId'));
+  const rawStatus = readScalar(item.get('status'));
+  const rawActor = readScalar(item.get('actor'));
+  const rawDescription = readScalar(item.get('description'));
+  const rawLastToolName = readScalar(item.get('lastToolName'));
+  const rawSummary = readScalar(item.get('summary'));
+  const rawError = readScalar(item.get('error'));
+  const rawIsBackgrounded = item.get('isBackgrounded');
+  const rawSkipTranscript = item.get('skipTranscript');
+  const rawTaskKind = readScalar(item.get('taskKind'));
+  const rawSubagentType = readScalar(item.get('subagentType'));
+  const rawTaskType = readScalar(item.get('taskType'));
+  const run = item.get('run');
+  const runItems = readField(run, 'items');
+  const runSnapshot = readField(run, 'snapshot');
+  const runProgress = readField(run, 'progress');
+  const readRunMeta = () => {
+    const runSessionId = readScalar(readField(run, 'sessionId'));
+    const runSnapshotState = readScalar(readField(runSnapshot, 'state'));
+    const runModelId = readScalar(readField(runSnapshot, 'modelId'));
+    const runOutputIncomplete = readField(runSnapshot, 'outputIncomplete');
+    const runCancel = readField(readField(runSnapshot, 'support'), 'cancel');
+    const runTotalTokens = readScalar(readField(runProgress, 'totalTokens'));
+    const runToolCallCount = readScalar(
+      readField(runProgress, 'toolCallCount'),
+    );
+    const runContextUsagePercent = readScalar(
+      readField(runProgress, 'contextUsagePercent'),
+    );
+    return {
+      sessionId: String(runSessionId ?? rawTaskId ?? itemId),
+      state: String(runSnapshotState ?? 'unknown'),
+      modelId: typeof runModelId === 'string' ? runModelId : undefined,
+      outputIncomplete: runOutputIncomplete === true || undefined,
+      cancel: runCancel === true || undefined,
+      totalTokens: finite(runTotalTokens),
+      toolCallCount: finite(runToolCallCount),
+      contextUsagePercent: finite(runContextUsagePercent),
+    };
+  };
+
+  let projectedRun: SubagentRunSummary | undefined;
+  if (isLoroList(runItems)) {
+    const childSummaries: ItemSummary[] = [];
+    const childIdentities: string[] = [];
+    for (let childIndex = 0; childIndex < runItems.length; childIndex += 1) {
+      const child = runItems.get(childIndex);
+      const childType = readString(readField(child, 'type'));
+      if (
+        !childType ||
+        !['text', 'thought', 'tool_call', 'plan'].includes(childType)
+      ) {
+        continue;
+      }
+      const childIdentity = `run:${childIndex}`;
+      childIdentities.push(childIdentity);
+      childSummaries.push(
+        summarizeLoroItem(
+          projection,
+          index,
+          child,
+          entryId,
+          role,
+          childIdentity,
+          undefined,
+          itemId,
+        ),
+      );
+    }
+    projectedRun = {
+      ...readRunMeta(),
+      items: deduplicateItemIds(childSummaries, childIdentities),
+    };
+  } else if (Array.isArray(runItems)) {
+    const childSummaries: ItemSummary[] = [];
+    const childIdentities: string[] = [];
+    for (let childIndex = 0; childIndex < runItems.length; childIndex += 1) {
+      const child = runItems[childIndex];
+      if (!['text', 'thought', 'tool_call', 'plan'].includes(child?.type)) {
+        continue;
+      }
+      const childIdentity = `run:${childIndex}`;
+      childIdentities.push(childIdentity);
+      childSummaries.push(
+        summarizeItem(projection, child, entryId, childIdentity, itemId),
+      );
+    }
+    projectedRun = {
+      ...readRunMeta(),
+      items: deduplicateItemIds(childSummaries, childIdentities),
+    };
+  }
+
+  const summary = {
+    itemId,
+    rev: 0,
+    type: 'subagent_task' as const,
+    taskId: String(rawTaskId ?? itemId),
+    status: String(rawStatus ?? 'pending'),
+    actor: rawActor == null ? undefined : String(rawActor),
+    description: rawDescription == null ? undefined : String(rawDescription),
+    lastToolName: rawLastToolName == null ? undefined : String(rawLastToolName),
+    summary: rawSummary == null ? undefined : String(rawSummary),
+    error: rawError == null ? undefined : String(rawError),
+    isBackgrounded:
+      rawIsBackgrounded == null ? undefined : Boolean(rawIsBackgrounded),
+    skipTranscript:
+      rawSkipTranscript == null ? undefined : Boolean(rawSkipTranscript),
+    group: taskGroup({
+      taskKind: rawTaskKind,
+      subagentType: rawSubagentType,
+      run,
+      taskType: rawTaskType,
+      actor: rawActor,
+    }),
+    run: projectedRun,
+  };
+  summary.rev = bump(projection, key, JSON.stringify(summary));
+  if (!projectedRun) return summary as ItemSummary;
+  return {
+    ...summary,
+    run: {
+      ...projectedRun,
+      items: projectedRun.items.slice(-1),
+      itemCount: projectedRun.items.length,
+    },
+  } as ItemSummary;
+}
+
+function summarizeLoroItem(
+  projection: Projection,
+  index: LoroHistoryIndex,
+  rawItem: unknown,
+  entryId: string,
+  role: string,
+  identity: string,
+  pendingOutcomes?: ReadonlyMap<string, unknown>,
+  parentItemId?: string,
+): ItemSummary {
+  if (isLoroMap(rawItem)) {
+    const type = readString(rawItem.get('type')) ?? 'unknown';
+    const rawToolCallId =
+      type === 'tool_call' ? readString(rawItem.get('toolCallId')) : undefined;
+    const toolCallId =
+      rawToolCallId && rawToolCallId.length > 0 ? rawToolCallId : undefined;
+    const effectiveItemId = toolCallId ?? identity;
+    const mayHavePending =
+      !parentItemId &&
+      itemHasPendingOverride(
+        rawItem,
+        type,
+        entryId,
+        effectiveItemId,
+        pendingOutcomes,
+      );
+    const generation = index.generation;
+    const version = index.containerVersionOf(rawItem.id);
+    const detailVersion = projection.detailVersions.get(entryId) ?? 0;
+    if (!mayHavePending) {
+      const cached = projection.loroItems.get(rawItem.id);
+      if (
+        cached &&
+        cached.generation === generation &&
+        cached.version === version &&
+        cached.detailVersion === detailVersion &&
+        cached.entryId === entryId &&
+        cached.role === role &&
+        cached.identity === identity &&
+        cached.parentItemId === parentItemId
+      ) {
+        return cached.value;
+      }
+    }
+
+    let value: ItemSummary;
+    if (type === 'subagent_task' && !mayHavePending) {
+      value = summarizeLoroSubagentTask(
+        projection,
+        index,
+        rawItem,
+        entryId,
+        role,
+        identity,
+        parentItemId,
+      );
+    } else {
+      const materialized: any = lightItem(rawItem);
+      const adjusted = parentItemId
+        ? { value: materialized, overridden: false }
+        : applyPendingOverrideToItem(
+            materialized,
+            entryId,
+            effectiveItemId,
+            pendingOutcomes,
+          );
+      const input =
+        role === 'user' && adjusted.value?.type === 'text'
+          ? {
+              ...adjusted.value,
+              ...presentMessageText(
+                adjusted.value.text ?? '',
+                adjusted.value.spans,
+              ),
+            }
+          : adjusted.value;
+      value = summarizeItem(projection, input, entryId, identity, parentItemId);
+      if (adjusted.overridden) return value;
+    }
+
+    if (!mayHavePending) {
+      projection.loroItems.set(rawItem.id, {
+        generation,
+        version,
+        detailVersion,
+        entryId,
+        role,
+        identity,
+        parentItemId,
+        value,
+      });
+    }
+    return value;
+  }
+
+  let effectiveItemId = identity;
+  const plain = rawItem as any;
+  if (
+    plain?.type === 'tool_call' &&
+    typeof plain.toolCallId === 'string' &&
+    plain.toolCallId.length > 0
+  ) {
+    effectiveItemId = plain.toolCallId;
+  }
+  const adjusted = parentItemId
+    ? { value: plain, overridden: false }
+    : applyPendingOverrideToItem(
+        plain,
+        entryId,
+        effectiveItemId,
+        pendingOutcomes,
+      );
+  const input =
+    role === 'user' && adjusted.value?.type === 'text'
+      ? {
+          ...adjusted.value,
+          ...presentMessageText(
+            adjusted.value.text ?? '',
+            adjusted.value.spans,
+          ),
+        }
+      : adjusted.value;
+  return summarizeItem(projection, input, entryId, identity, parentItemId);
+}
+
+function summarizeLoroEntry(
+  projection: Projection,
+  index: LoroHistoryIndex,
+  history: LoroList,
+  entryIndex: number,
+  pendingOutcomes?: ReadonlyMap<string, unknown>,
+  steerLink?: { targetId: string; mode: string },
+): EntrySummary & { userTurnId?: string } {
+  const container = history.get(entryIndex);
+  if (!isLoroMap(container)) {
+    const plainEntry =
+      steerLink && container && typeof container === 'object'
+        ? {
+            ...(container as Record<string, unknown>),
+            inputConfig: {
+              ...((container as any).inputConfig ?? {}),
+              _lodyDeliveryKind: 'steer',
+              _lodySteerTarget: steerLink.targetId,
+              _lodySteerMode: steerLink.mode,
+            },
+          }
+        : container;
+    return summarizeEntry(
+      projection,
+      history,
+      plainEntry,
+      entryIndex,
+      pendingOutcomes,
+    );
+  }
+
+  const rawId = readScalar(container.get('id'));
+  const id = String(rawId ?? identityAt(history, entryIndex));
+  const generation = index.generation;
+  const version = index.containerVersionOf(container.id);
+  const steerKey = steerLink
+    ? `|s:${steerLink.targetId}:${steerLink.mode}`
+    : '';
+  const pendingKey = entryPendingKey(id, pendingOutcomes) + steerKey;
+  const cached = projection.loroEntries.get(container.id);
+  if (
+    cached &&
+    cached.generation === generation &&
+    cached.version === version &&
+    cached.pendingKey === pendingKey &&
+    cached.value.id === id
+  ) {
+    return cached.value;
+  }
+
+  const rawRole = readScalar(container.get('role'));
+  const role = String(rawRole ?? 'assistant');
+  const rawStatus = readScalar(container.get('status'));
+  const readFlag = container.get('read');
+  let status: string;
+  if (rawStatus !== undefined && rawStatus !== null) {
+    status = String(rawStatus);
+  } else if (readFlag) {
+    status = 'seen';
+  } else {
+    status = 'pending';
+  }
+  const finished = container.get('finished') === true;
+  const rawTimestamp = readScalar(container.get('timestamp'));
+  const timestamp = typeof rawTimestamp === 'string' ? rawTimestamp : undefined;
+  const startedAt = finiteNumberOrUndefined(
+    readScalar(container.get('startedAt')),
   );
+  const endedAt = finiteNumberOrUndefined(readScalar(container.get('endedAt')));
+  const permissionWaitMs = finiteNumberOrUndefined(
+    readScalar(container.get('permissionWaitMs')),
+  );
+  const rawUserTurnId = readString(container.get('userTurnId'));
+  const userTurnId =
+    rawUserTurnId && rawUserTurnId.length > 0 ? rawUserTurnId : undefined;
+  const userId = readString(container.get('userId'));
+
+  const itemsContainer = container.get('items');
+  const rawSummarizedItems: ItemSummary[] = [];
+  const itemIdentities: string[] = [];
+  if (isLoroList(itemsContainer)) {
+    for (let i = 0; i < itemsContainer.length; i += 1) {
+      const identity = identityAt(itemsContainer, i);
+      itemIdentities.push(identity);
+      rawSummarizedItems.push(
+        summarizeLoroItem(
+          projection,
+          index,
+          itemsContainer.get(i),
+          id,
+          role,
+          identity,
+          pendingOutcomes,
+        ),
+      );
+    }
+  } else if (Array.isArray(itemsContainer)) {
+    for (let i = 0; i < itemsContainer.length; i += 1) {
+      const identity = `idx:${entryIndex}:${i}`;
+      itemIdentities.push(identity);
+      rawSummarizedItems.push(
+        summarizeLoroItem(
+          projection,
+          index,
+          itemsContainer[i],
+          id,
+          role,
+          identity,
+          pendingOutcomes,
+        ),
+      );
+    }
+  }
+  const summarizedItems = deduplicateItemIds(
+    rawSummarizedItems,
+    itemIdentities,
+  );
+
+  const rawFileDiff = container.get('fileDiff');
+  let rawFileDiffArray: any[] = [];
+  if (isLoroList(rawFileDiff)) {
+    if (rawFileDiff.length > 0) {
+      rawFileDiffArray = rawFileDiff.toJSON() as any[];
+    }
+  } else if (Array.isArray(rawFileDiff)) {
+    rawFileDiffArray = rawFileDiff;
+  }
+  const fileDiffs = rawFileDiffArray
+    .filter((diff: any) => diff && typeof diff.filePath === 'string')
+    .map((diff: any) => ({
+      path: String(diff.filePath),
+      add: Number(diff.add) || 0,
+      del: Number(diff.del) || 0,
+    }));
+
+  const rawModel = readContainerValue(container.get('modelInfo')) as
+    Record<string, any> | undefined;
+  const modelInfo = {
+    modelId:
+      typeof rawModel?.modelId === 'string'
+        ? rawModel.modelId.trim()
+        : undefined,
+    name: typeof rawModel?.name === 'string' ? rawModel.name.trim() : undefined,
+    thoughtLevel:
+      typeof rawModel?._meta?.lodyThoughtLevel === 'string'
+        ? rawModel._meta.lodyThoughtLevel.trim()
+        : undefined,
+  };
+
+  const tokenUsage = readContainerValue(container.get('tokenUsage'));
+  const rawShallowInput = readShallowInputConfig(container);
+  const shallowInput = steerLink
+    ? {
+        ...rawShallowInput,
+        _lodyDeliveryKind: 'steer',
+        _lodySteerTarget: steerLink.targetId,
+        _lodySteerMode: steerLink.mode,
+      }
+    : rawShallowInput;
+  const metadata = readTurnMetadata({
+    tokenUsage,
+    inputConfig: shallowInput,
+  });
+  let finalItems = summarizedItems;
+  if (role === 'user') {
+    const rawBlocks = readField(container.get('inputConfig'), 'inputBlocks');
+    const blocks =
+      rawBlocks === undefined ? undefined : readContainerValue(rawBlocks);
+    if (Array.isArray(blocks) && blocks.length > 0) {
+      const existingRawItems = isLoroList(itemsContainer)
+        ? (itemsContainer.toJSON() as any[])
+        : Array.isArray(itemsContainer)
+          ? itemsContainer
+          : [];
+      const mergedItems = userTurnItems({
+        items: existingRawItems,
+        inputConfig: { inputBlocks: blocks },
+      });
+      if (mergedItems.length > existingRawItems.length) {
+        const extraSummaries = [...rawSummarizedItems];
+        const extraIdentities = [...itemIdentities];
+        for (let i = existingRawItems.length; i < mergedItems.length; i += 1) {
+          const item = mergedItems[i];
+          const identity = `idx:${entryIndex}:${i}`;
+          extraIdentities.push(identity);
+          extraSummaries.push(
+            summarizeItem(
+              projection,
+              item?.type === 'text'
+                ? {
+                    ...item,
+                    ...presentMessageText(item.text ?? '', item.spans),
+                  }
+                : item,
+              id,
+              identity,
+            ),
+          );
+        }
+        finalItems = deduplicateItemIds(extraSummaries, extraIdentities);
+      }
+    }
+  }
+  const rawAuthor = container.get('author');
+  const author =
+    rawAuthor === undefined
+      ? undefined
+      : readAgentMessageAuthor(readContainerValue(rawAuthor));
+  const deliveryKind =
+    shallowInput?._lodyDeliveryKind === 'continue'
+      ? ('continue' as const)
+      : undefined;
+
+  const value: EntrySummary & { userTurnId?: string } = {
+    ...metadata,
+    id,
+    rev: bump(
+      projection,
+      `entry/${id}`,
+      finalItems.map((i) => `${i.itemId}:${i.rev}`).join(',') +
+        `|${rawStatus}|${finished}|${deliveryKind ?? ''}|${JSON.stringify(fileDiffs)}|${JSON.stringify(modelInfo)}|${JSON.stringify(metadata)}|${JSON.stringify(author)}`,
+    ),
+    role,
+    status,
+    finished,
+    timestamp,
+    startedAt,
+    endedAt,
+    permissionWaitMs,
+    modelInfo: modelInfo.name || modelInfo.modelId ? modelInfo : undefined,
+    userTurnId,
+    ...(deliveryKind ? { deliveryKind } : {}),
+    userId,
+    ...(author ? { author } : {}),
+    items: finalItems,
+    ...(fileDiffs.length ? { fileDiffs } : {}),
+  };
+  projection.loroEntries.set(container.id, {
+    generation,
+    version,
+    pendingKey,
+    value,
+  });
+  return value;
 }
 
 /**
@@ -1243,6 +1866,11 @@ export function projectSession(
    * billing, execution and the composer; only the transcript is windowed.
    */
   historyStart = 0,
+  /**
+   * Transient client-side RPC fast-path / steer delivery overlay (web
+   * `rpcDeliveredTurnsAtom`). Never mutates durable CRDT `status`.
+   */
+  rpcDeliveredTurns?: ReadonlySet<string>,
 ): Envelope {
   return project(
     doc,
@@ -1254,6 +1882,7 @@ export function projectSession(
     historyOverride,
     historyMetadata,
     historyStart,
+    rpcDeliveredTurns,
   );
 }
 
@@ -1270,6 +1899,7 @@ export function projectSessionFull(
   historyOverride?: readonly unknown[],
   historyMetadata?: readonly Record<string, unknown>[],
   historyStart = 0,
+  rpcDeliveredTurns?: ReadonlySet<string>,
 ): Envelope {
   return project(
     doc,
@@ -1281,6 +1911,7 @@ export function projectSessionFull(
     historyOverride,
     historyMetadata,
     historyStart,
+    rpcDeliveredTurns,
   );
 }
 
@@ -1294,14 +1925,15 @@ function project(
   historyOverride?: readonly unknown[],
   historyMetadata?: readonly Record<string, unknown>[],
   historyStart = 0,
+  rpcDeliveredTurns?: ReadonlySet<string>,
 ): Envelope {
   const projection = projectionFor(doc);
   const history = historyOverride
     ? undefined
     : (doc.getList(HISTORY) as LoroList);
   const links = doc.getMap('lodySteerLinks').toJSON() as Record<string, any>;
-  const configFor = (id: string, input: any) => {
-    const link = links[id];
+  const configFor = (id: string | undefined, input: any) => {
+    const link = typeof id === 'string' ? links[id] : undefined;
     if (
       !link ||
       typeof link.targetId !== 'string' ||
@@ -1315,134 +1947,104 @@ function project(
       _lodySteerMode: link.mode,
     };
   };
-  let raw: any[];
-  let start = 0;
+
+  let rawForMetadata: any[];
   let summarized: (EntrySummary & { userTurnId?: string })[];
-  if (historyOverride) {
-    raw = (historyOverride as any[]).map((entry) => ({
+  let landedUserIds: Set<string>;
+  let usage: SessionUsage;
+  let billableHistoryCount: number | undefined;
+  let hasSegmentBlocker: ((entry: any) => boolean) | undefined;
+
+  if (historyOverride || full) {
+    const source = (historyOverride ?? (history!.toJSON() as any[])) as any[];
+    rawForMetadata = source.map((entry) => ({
       ...entry,
-      inputConfig: configFor(entry.id, entry.inputConfig),
+      inputConfig: configFor(entry?.id, entry?.inputConfig),
     }));
-    start = Math.min(Math.max(0, historyStart), raw.length);
-    summarized = raw
+    const start = Math.min(Math.max(0, historyStart), rawForMetadata.length);
+    summarized = rawForMetadata
       .slice(start)
       .map((entry, offset) =>
         summarizeEntry(
           projection,
-          undefined,
+          historyOverride ? undefined : history,
           entry,
           start + offset,
           pendingOutcomes,
         ),
       );
-  } else {
-    const list = history!;
-    const reuse = !full && !projection.stale;
-    const present = new Set<ContainerID>();
-    raw = [];
-    const allSummarized: (EntrySummary & { userTurnId?: string })[] = [];
-    for (let index = 0; index < list.length; index++) {
-      const container = list.get(index);
-      const key = isContainer(container) ? container.id : undefined;
-      let cached =
-        key && reuse && !projection.dirty.has(key)
-          ? projection.entries.get(key)
-          : undefined;
-      if (!cached) {
-        cached = {
-          base: full ? plain(container) : lightEntry(container),
-          index: -1,
-          link: '',
-          pending: '',
-        };
-        if (key) projection.entries.set(key, cached);
+    landedUserIds = new Set(
+      summarized.filter((e) => e.role === 'user').map((e) => e.id),
+    );
+    for (const entry of rawForMetadata.slice(0, start)) {
+      if (entry?.role === 'user' && typeof entry.id === 'string') {
+        landedUserIds.add(entry.id);
       }
-      if (key) present.add(key);
-      const base = cached.base;
-      const entry = {
-        ...base,
-        inputConfig: configFor(base?.id, base?.inputConfig),
-      };
-      raw.push(entry);
-      // A summary also depends on the entry's place, steer link and unsent answers.
-      const link = JSON.stringify(links[base?.id]) ?? '';
-      const pending = pendingFingerprint(
-        pendingOutcomes,
-        String(base?.id ?? identityAt(list, index)),
-      );
-      if (
-        !cached.value ||
-        cached.index !== index ||
-        cached.link !== link ||
-        cached.pending !== pending
-      ) {
-        cached.value = summarizeEntry(
-          projection,
-          list,
-          entry,
-          index,
-          pendingOutcomes,
-        );
-        cached.index = index;
-        cached.link = link;
-        cached.pending = pending;
-      }
-      allSummarized.push(cached.value);
     }
-    for (const key of projection.entries.keys())
-      if (!present.has(key)) projection.entries.delete(key);
-    projection.dirty.clear();
-    projection.stale = false;
-    start = Math.min(Math.max(0, historyStart), raw.length);
-    summarized = allSummarized.slice(start);
+    usage = projectSessionUsage(rawForMetadata);
+  } else {
+    const index = getHistoryIndex(doc);
+    const metaRows = index.getRows();
+    rawForMetadata = metaRows.map((row) => {
+      const linked = configFor(row.id, row.inputConfig);
+      if (linked === row.inputConfig) return row;
+      return { ...row, inputConfig: linked };
+    });
+    const start = Math.min(Math.max(0, historyStart), metaRows.length);
+    summarized = [];
+    for (let position = start; position < history!.length; position += 1) {
+      const rowId = metaRows[position]?.id;
+      const rawLink = typeof rowId === 'string' ? links[rowId] : undefined;
+      const steerLink =
+        rawLink &&
+        typeof rawLink.targetId === 'string' &&
+        ['interrupt', 'native'].includes(rawLink.mode)
+          ? { targetId: rawLink.targetId, mode: rawLink.mode }
+          : undefined;
+      summarized.push(
+        summarizeLoroEntry(
+          projection,
+          index,
+          history!,
+          position,
+          pendingOutcomes,
+          steerLink,
+        ),
+      );
+    }
+    landedUserIds = new Set(index.landedUserIds);
+    for (const entry of summarized) {
+      if (entry.role === 'user') landedUserIds.add(entry.id);
+    }
+    usage = index.readSessionUsage();
+    billableHistoryCount = index.userTurnCount;
+    hasSegmentBlocker = (entry: any) =>
+      typeof entry?.index === 'number' &&
+      hasEntryExecutionBlocker(history!, entry.index);
   }
-  const queued = (doc.getMovableList('mq').toJSON() as any[]).map((item) => ({
-    ...item,
-    acpSessionConfig: configFor(item.userTurnId, item.acpSessionConfig),
-  }));
-  const input =
-    conversationConfigs(raw, queued)[0] ??
-    historyMetadata?.findLast((entry) => entry.role === 'user')?.inputConfig;
-  const options =
-    input?.configOptionValues && typeof input.configOptionValues === 'object'
-      ? input.configOptionValues
-      : {};
-  // Restore agent-specific permission selectors as well as Fast. Effort and
-  // the standard model option have their own composer fields so changes stay atomic.
-  const composerValues = Object.fromEntries(
-    Object.entries(
-      readTurnMetadata({ inputConfig: input }).inputConfig
-        ?.configOptionValues ?? {},
-    ).filter(
-      ([id]) =>
-        id !== 'effort' &&
-        id !== 'reasoning_effort' &&
-        id !== 'thought_level' &&
-        id !== 'model',
-    ),
-  );
-  const effort = [
-    options.reasoning_effort,
-    options.effort,
-    options.thought_level,
-  ].find((value) => typeof value === 'string');
-  const rawModelOption =
-    typeof options.model === 'string' && options.model.trim()
-      ? options.model.trim()
-      : undefined;
-  const rawTopModel =
-    typeof input?.modelId === 'string' && input.modelId.trim()
-      ? input.modelId.trim()
-      : undefined;
-  const isConfigOptionDriven =
-    input?.cliType === 'registry' || input?.cliType === 'custom';
-  const composerModelId = isConfigOptionDriven
-    ? (rawModelOption ?? rawTopModel)
-    : (rawTopModel ?? rawModelOption);
+
+  // Guarantee unique entry IDs so peer/legacy duplicates never duplicate
+  // causally attached replies or trip strict native transcript decoders.
+  const seenEntryIds = new Set<string>();
+  summarized = summarized.map((entry, index) => {
+    const baseId = entry.id.length > 0 ? entry.id : `idx:${index}`;
+    if (!seenEntryIds.has(baseId)) {
+      seenEntryIds.add(baseId);
+      return baseId === entry.id ? entry : { ...entry, id: baseId };
+    }
+    let seq = index;
+    let nextId = `${baseId}#${seq}`;
+    while (seenEntryIds.has(nextId)) {
+      seq += 1;
+      nextId = `${baseId}#${seq}`;
+    }
+    seenEntryIds.add(nextId);
+    return { ...entry, id: nextId };
+  });
 
   let activeTurnId: string | undefined;
-  for (let index = raw.length - 1; index >= 0; index--) {
-    const entry = raw[index];
+  for (let index = rawForMetadata.length - 1; index >= 0; index -= 1) {
+    const entry = rawForMetadata[index];
     if (!entry || entry.role !== 'assistant') continue;
     if (
       entry.finished !== true &&
@@ -1455,7 +2057,7 @@ function project(
     break;
   }
 
-  const visibleRaw = raw.filter(
+  const visibleRaw = rawForMetadata.filter(
     (entry) => !isHiddenInternalAssistantEntry(entry),
   );
   const visibleSummarized = summarized.filter(
@@ -1467,11 +2069,6 @@ function project(
   const userIds = new Set(
     visibleSummarized.filter((e) => e.role === 'user').map((e) => e.id),
   );
-  // Inputs before the window are still landed: they must not reappear as queued.
-  const landedUserIds = new Set(userIds);
-  for (const entry of raw.slice(0, start))
-    if (entry?.role === 'user' && typeof entry.id === 'string')
-      landedUserIds.add(entry.id);
   const replies = new Map<string, typeof visibleSummarized>();
   for (const entry of visibleSummarized)
     if (entry.role === 'assistant' && userIds.has(entry.userTurnId!)) {
@@ -1487,12 +2084,69 @@ function project(
           ...(entry.role === 'user' ? (replies.get(entry.id) ?? []) : []),
         ],
   );
+  const explicitRepliedUserIds = new Set<string>(replies.keys());
+  for (const entry of visibleRaw) {
+    if (
+      entry?.role === 'assistant' &&
+      typeof entry.userTurnId === 'string' &&
+      entry.userTurnId
+    ) {
+      explicitRepliedUserIds.add(entry.userTurnId);
+    }
+  }
+  const repliedUserIds = new Set<string>(explicitRepliedUserIds);
+  let precedingUserId: string | undefined;
+  for (const entry of ordered) {
+    if (entry.role === 'user') {
+      precedingUserId = entry.id;
+    } else if (entry.role === 'assistant') {
+      const target = entry.userTurnId || precedingUserId;
+      if (target) repliedUserIds.add(target);
+    }
+  }
 
+  const mqList = doc.getMovableList('mq');
+  const rawMq = mqList.toJSON() as any[];
+  const queued = rawMq.map((item, index) => {
+    const container = mqList.get(index) as { id?: unknown } | undefined;
+    let cid = `idx:${index}`;
+    if (
+      container &&
+      typeof container === 'object' &&
+      typeof container.id === 'string' &&
+      container.id
+    ) {
+      cid = container.id;
+    } else if (typeof item?.userTurnId === 'string' && item.userTurnId) {
+      cid = item.userTurnId;
+    }
+    return {
+      ...item,
+      $cid: cid,
+      acpSessionConfig: configFor(item?.userTurnId, item?.acpSessionConfig),
+    };
+  });
+  const composerState = resolveSessionComposerState({
+    history: rawForMetadata,
+    historyMetadata,
+    messageQueue: queued,
+    acpRuntimeConfig: doc.getMap('acpRuntimeConfig').toJSON(),
+  });
+  const activeQueued = queued.filter((item) => {
+    const turnId =
+      typeof item.userTurnId === 'string' && item.userTurnId.trim()
+        ? item.userTurnId.trim()
+        : undefined;
+    return !turnId || !landedUserIds.has(turnId);
+  });
+  const queuedMessages: QueuedMessageSummary[] = activeQueued.map((item) =>
+    summarizeQueuedItem(item),
+  );
   const execution = executionProjection(
     [
       ...visibleRaw,
-      ...queued
-        .filter((item) => !landedUserIds.has(item.userTurnId))
+      ...activeQueued
+        .filter((item) => typeof item.userTurnId === 'string')
         .map((item) => ({
           id: item.userTurnId,
           role: 'user',
@@ -1505,7 +2159,61 @@ function project(
     ],
     status === 'live',
     steerReceipts,
+    hasSegmentBlocker,
   );
+  const emittedEntryIds = new Set(ordered.map((entry) => entry.id));
+  const queuedEntries = activeQueued.flatMap((item) => {
+    const queuedId =
+      typeof item.userTurnId === 'string' ? item.userTurnId.trim() : '';
+    if (!queuedId || emittedEntryIds.has(queuedId)) return [];
+    emittedEntryIds.add(queuedId);
+    const blocks = item.acpSessionConfig?.inputBlocks ?? [
+      { type: 'text', text: item.task },
+    ];
+    const blockIdentities: string[] = [];
+    const queuedItems = deduplicateItemIds(
+      blocks.map((block: any, index: number) => {
+        const identity = `queue:${index}`;
+        blockIdentities.push(identity);
+        return summarizeItem(
+          projection,
+          block?.type === 'text'
+            ? {
+                ...block,
+                ...presentMessageText(block.text ?? '', block.spans),
+              }
+            : block,
+          queuedId,
+          identity,
+        );
+      }),
+      blockIdentities,
+    );
+    const author = readAgentMessageAuthor(item.author);
+    return [
+      {
+        id: queuedId,
+        role: 'user',
+        status:
+          item.acpSessionConfig?._lodySteerMode === 'interrupt'
+            ? 'pending_apply'
+            : 'queued',
+        ...execution.get(queuedId),
+        ...(typeof item.userId === 'string' && item.userId
+          ? { userId: item.userId }
+          : {}),
+        ...(author ? { author } : {}),
+        ...(item.acpSessionConfig?._lodyDeliveryKind === 'continue'
+          ? { deliveryKind: 'continue' as const }
+          : {}),
+        finished: false,
+        rev: bump(projection, `queue/${queuedId}`, JSON.stringify(item)),
+        timestamp:
+          typeof item.timestamp === 'string' ? item.timestamp : undefined,
+        items: queuedItems,
+      },
+    ];
+  });
   revision += 1;
   const session = doc.getMap('session').toJSON();
   return {
@@ -1513,79 +2221,254 @@ function project(
     status,
     reason,
     revision,
-    usage: projectSessionUsage(raw),
-    billableTurnCount: billableTurnCount({ history: raw, mq: queued }),
+    usage,
+    billableTurnCount:
+      billableHistoryCount !== undefined
+        ? billableHistoryCount + queued.length
+        : billableTurnCount({ history: rawForMetadata, mq: queued }),
     awaitingUserSince:
       typeof session?.awaitingUserSince === 'number'
         ? session.awaitingUserSince
         : undefined,
     preview: previewSummary(doc),
     ...(activeTurnId ? { activeTurnId } : {}),
-    ...(input
+    ...(composerState.composer ? { composer: composerState.composer } : {}),
+    ...(composerState.composerTurnKey
+      ? { composerTurnKey: composerState.composerTurnKey }
+      : {}),
+    ...(queuedMessages.length ? { queuedMessages } : {}),
+    entries: [
+      ...ordered.map((entry) => {
+        const exec = execution.get(entry.id);
+        let delivered = false;
+        if (entry.role === 'user') {
+          if (entry.status === 'pending') {
+            delivered =
+              rpcDeliveredTurns?.has(entry.id) === true ||
+              repliedUserIds.has(entry.id);
+          } else if (entry.status === 'pending_apply') {
+            delivered =
+              rpcDeliveredTurns?.has(entry.id) === true ||
+              exec?.delivery === 'accepted' ||
+              explicitRepliedUserIds.has(entry.id);
+          }
+        }
+        if (exec && delivered) return { ...entry, ...exec, delivered: true };
+        if (exec) return { ...entry, ...exec };
+        if (delivered) return { ...entry, delivered: true };
+        return entry;
+      }),
+      ...queuedEntries,
+    ],
+  };
+}
+
+const QUEUED_SENSITIVE_KEY =
+  /(?:api[_-]?key|auth|bearer|credential|password|passwd|secret|token)/i;
+
+function summarizeQueuedRunConfig(
+  rawConfig: unknown,
+): QueuedRunConfigSummary | undefined {
+  if (!rawConfig || typeof rawConfig !== 'object' || Array.isArray(rawConfig))
+    return undefined;
+  const config = rawConfig as Record<string, unknown>;
+  const modelId =
+    typeof config.modelId === 'string' && config.modelId.trim()
+      ? config.modelId.trim()
+      : undefined;
+  const modeId =
+    typeof config.modeId === 'string' && config.modeId.trim()
+      ? config.modeId.trim()
+      : undefined;
+  const rawOptions =
+    config.configOptionValues &&
+    typeof config.configOptionValues === 'object' &&
+    !Array.isArray(config.configOptionValues)
+      ? (config.configOptionValues as Record<string, unknown>)
+      : {};
+  const cleanOptions: Record<string, string | boolean> = {};
+  for (const [key, value] of Object.entries(rawOptions)) {
+    if (
+      key.length > 0 &&
+      key.length <= 128 &&
+      !QUEUED_SENSITIVE_KEY.test(key) &&
+      (typeof value === 'boolean' ||
+        (typeof value === 'string' && value.length > 0 && value.length <= 512))
+    ) {
+      cleanOptions[key] = value;
+    }
+  }
+  const effort = [
+    cleanOptions.reasoning_effort,
+    cleanOptions.effort,
+    cleanOptions.thought_level,
+  ].find(
+    (value): value is string => typeof value === 'string' && value.length > 0,
+  );
+  const configOptionValues = Object.fromEntries(
+    Object.entries(cleanOptions).filter(
+      ([key]) =>
+        key !== 'effort' &&
+        key !== 'reasoning_effort' &&
+        key !== 'thought_level',
+    ),
+  );
+  let agentRoleId: string | null | undefined;
+  if (typeof config.agentRoleId === 'string' && config.agentRoleId.trim()) {
+    agentRoleId = config.agentRoleId.trim();
+  } else if (config.agentRoleId === null) {
+    agentRoleId = null;
+  }
+  const snapshot =
+    config.agentRoleSnapshot &&
+    typeof config.agentRoleSnapshot === 'object' &&
+    !Array.isArray(config.agentRoleSnapshot)
+      ? (config.agentRoleSnapshot as Record<string, unknown>)
+      : undefined;
+  const agentRoleName =
+    typeof snapshot?.name === 'string' && snapshot.name.trim()
+      ? snapshot.name.trim()
+      : undefined;
+  const resolvedModelId =
+    modelId ??
+    (typeof cleanOptions.model === 'string' && cleanOptions.model.trim()
+      ? cleanOptions.model.trim()
+      : undefined);
+  if (
+    !resolvedModelId &&
+    !modeId &&
+    !effort &&
+    Object.keys(configOptionValues).length === 0 &&
+    agentRoleId === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    ...(resolvedModelId ? { modelId: resolvedModelId } : {}),
+    ...(modeId ? { modeId } : {}),
+    ...(effort ? { effort } : {}),
+    ...(Object.keys(configOptionValues).length ? { configOptionValues } : {}),
+    ...(agentRoleId !== undefined ? { agentRoleId } : {}),
+    ...(agentRoleName ? { agentRoleName } : {}),
+  };
+}
+
+function summarizeQueuedItem(item: Record<string, any>): QueuedMessageSummary {
+  const cid = String(item.$cid);
+  const id =
+    typeof item.userTurnId === 'string' && item.userTurnId.trim()
+      ? item.userTurnId.trim()
+      : cid;
+  const config =
+    item.acpSessionConfig && typeof item.acpSessionConfig === 'object'
+      ? (item.acpSessionConfig as Record<string, any>)
+      : undefined;
+  const rawBlocks: any[] = Array.isArray(config?.inputBlocks)
+    ? config.inputBlocks
+    : [];
+  const textBlocks = rawBlocks.filter(
+    (block) =>
+      block &&
+      typeof block === 'object' &&
+      block.type === 'text' &&
+      typeof block.text === 'string',
+  );
+  let rawText = '';
+  let textSpans: unknown;
+  if (textBlocks.length === 1) {
+    rawText = textBlocks[0].text;
+    textSpans = textBlocks[0].spans;
+  } else if (textBlocks.length > 1) {
+    rawText = textBlocks
+      .map((block) => block.text.trim())
+      .filter(Boolean)
+      .join('\n\n');
+  } else if (typeof config?.prompt === 'string' && config.prompt.trim()) {
+    rawText = config.prompt;
+  } else if (!config && typeof item.task === 'string') {
+    rawText = item.task;
+  }
+  const split = splitMessageQuotes(rawText, textSpans);
+  const presented = presentMessageText(rawText, textSpans);
+  const task =
+    typeof item.task === 'string' && item.task.trim()
+      ? item.task.trim()
+      : presented.text.trim();
+  const nonText = rawBlocks.filter(
+    (block) => block && typeof block === 'object' && block.type !== 'text',
+  );
+  const attachments: QueuedAttachmentSummary[] = nonText.map(
+    (block, index): QueuedAttachmentSummary => {
+      const type = block.type;
+      const summary: QueuedAttachmentSummary = {
+        editId: `kept:${index}`,
+        type:
+          type === 'image' ||
+          type === 'file' ||
+          type === 'comment_reference' ||
+          type === 'visual_annotation_reference' ||
+          type === 'local_attachment'
+            ? type
+            : 'file',
+      };
+      if (typeof block.fileName === 'string' && block.fileName)
+        summary.fileName = block.fileName;
+      if (typeof block.imageId === 'string' && block.imageId)
+        summary.imageId = block.imageId;
+      if (typeof block.fileId === 'string' && block.fileId)
+        summary.fileId = block.fileId;
+      if (typeof block.mimeType === 'string' && block.mimeType)
+        summary.mimeType = block.mimeType;
+      if (typeof block.sizeBytes === 'number')
+        summary.sizeBytes = block.sizeBytes;
+      if (typeof block.width === 'number') summary.width = block.width;
+      if (typeof block.height === 'number') summary.height = block.height;
+      if (typeof block.storageSessionId === 'string' && block.storageSessionId)
+        summary.storageSessionId = block.storageSessionId;
+      if (typeof block.path === 'string' && block.path)
+        summary.path = block.path;
+      if (typeof block.lineNumber === 'number')
+        summary.lineNumber = block.lineNumber;
+      return summary;
+    },
+  );
+  const steering = config?._lodySteerMode === 'interrupt';
+  const isEditing = item.isEditing === true;
+  const runConfig = summarizeQueuedRunConfig(config);
+  return {
+    cid,
+    id,
+    task,
+    displayText: presented.text || task,
+    editText: split.text,
+    ...(split.quotes.length
       ? {
-          composer: {
-            ...(composerModelId ? { modelId: composerModelId } : {}),
-            ...(typeof input.modeId === 'string'
-              ? { modeId: migrateLegacyAntigravityModeId(input.modeId) }
-              : {}),
-            ...(typeof effort === 'string' ? { effort } : {}),
-            ...(Object.keys(composerValues).length
-              ? { configOptionValues: composerValues }
-              : {}),
-            ...(typeof input.agentRoleId === 'string' ||
-            input.agentRoleId === null
-              ? { agentRoleId: input.agentRoleId }
-              : {}),
-          },
+          quotes: split.quotes.map((quote) => ({
+            id: quote.id,
+            text: quote.text,
+            ...(quote.comment ? { comment: quote.comment } : {}),
+          })),
         }
       : {}),
-    entries: [
-      ...ordered.map((entry) => ({ ...entry, ...execution.get(entry.id) })),
-      ...queued
-        .filter(
-          (item) =>
-            typeof item.userTurnId === 'string' &&
-            !landedUserIds.has(item.userTurnId),
-        )
-        .map((item) => ({
-          id: item.userTurnId,
-          role: 'user',
-          status:
-            item.acpSessionConfig?._lodySteerMode === 'interrupt'
-              ? 'pending_apply'
-              : 'queued',
-          ...execution.get(item.userTurnId),
-          finished: false,
-          rev: bump(
-            projection,
-            `queue/${item.userTurnId}`,
-            JSON.stringify(item),
-          ),
-          author: readAuthor(item.author),
-          deliveryKind:
-            item.acpSessionConfig?._lodyDeliveryKind === 'continue'
-              ? ('continue' as const)
-              : undefined,
-          timestamp: item.timestamp,
-          items: (
-            item.acpSessionConfig?.inputBlocks ?? [
-              { type: 'text', text: item.task },
-            ]
-          ).map((block: any, index: number) =>
-            summarizeItem(
-              projection,
-              block?.type === 'text'
-                ? {
-                    ...block,
-                    ...presentMessageText(block.text ?? '', block.spans),
-                  }
-                : block,
-              item.userTurnId,
-              `queue:${index}`,
-            ),
-          ),
-        })),
-    ],
+    attachments,
+    ...(typeof item.userId === 'string' && item.userId
+      ? { userId: item.userId }
+      : {}),
+    ...(typeof item.userName === 'string' && item.userName
+      ? { userName: item.userName }
+      : {}),
+    ...(typeof item.timestamp === 'string' && item.timestamp
+      ? { timestamp: item.timestamp }
+      : {}),
+    ...(item.paused === true ? { paused: true } : {}),
+    ...(isEditing ? { isEditing: true } : {}),
+    ...(typeof item.editingStartedAt === 'number' &&
+    Number.isFinite(item.editingStartedAt)
+      ? { editingStartedAt: item.editingStartedAt }
+      : {}),
+    ...(steering ? { steering: true } : {}),
+    canSteer: !steering && !isEditing,
+    ...(runConfig ? { runConfig } : {}),
   };
 }
 

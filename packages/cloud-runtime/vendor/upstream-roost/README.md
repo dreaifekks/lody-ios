@@ -1,24 +1,30 @@
-# Upstream Roost reader snapshot
+# Upstream Roost 0.4.0 replica snapshot
 
-Shared support files are from public Lody commit
-[`5724451caeaca55035b6a44be065dbea407b8795`](https://github.com/LodyAI/Lody/commit/5724451caeaca55035b6a44be065dbea407b8795).
-The owner transport cache remains at public Lody commit
-[`878e55f8c62133482fc906049d1564d312243b0e`](https://github.com/LodyAI/Lody/commit/878e55f8c62133482fc906049d1564d312243b0e).
-The session bridge, Streams replica, and shared cloud-history contract are copied
-verbatim from public Lody source commit `51de5de4f4c1387eeba5b6e45ea04463ebaeeb08`.
+The browser Roost 0.4.0 replica (`packages/components/src/lib/roost-history-replica.ts`,
+`packages/components/src/lib/roost-replica/*`, `json-value-equal.ts`) and shared
+session-data / Streams routing support files are copied from public Lody commit
+[`0450059f8459732116e5f6f8df4342d5bfd6f475`](https://github.com/LodyAI/Lody/commit/0450059f8459732116e5f6f8df4342d5bfd6f475)
+(Milestone 4 Parts 1–3: `#3675`, `#3676`, `#3677`).
+
+Mobile adds three thin direct-write/reconciliation methods on `RoostHistoryReplica`
+(`lookupUserTurnById`, `writeNoticeState`, and `waitForUploadAck`) in
+`roost-replica/direct-writes.ts` and `roost-history-replica.ts` so mobile Outbox
+reconciliation and proposal-notice decisions run directly over `{workspaceId}:sh:{sessionId}`
+without legacy owner history RPC tokens.
+
 `packages/acp-extension-dsh/src/capabilities.ts` is from its upstream submodule
 commit `b1b0735fd8c38d191c87d6fbd14f7a27c0f0421e`, with its
 [license](../../licenses/acp-extension-dsh-LICENSE.txt) in the runtime package.
-The public `acp-extension-core` dependency is pinned to 0.3.0, whose source
-matches the Lody submodule commit `ea90d0b23d4f850c66c0f542f53cbc596ef2c62f`.
+The public `acp-extension-core` dependency is pinned to `0.3.0`.
 
 To refresh, export each file's repository-relative path from its recorded public
-source commit. Update the reader files together and record the pins in Android
-provenance. Keep
-the three browser export selectors (`entry.ts`, `shared-entry.ts`, `session-data.ts`)
-local; they select public APIs without implementing Roost behavior.
+source commit. Keep the three browser export selectors (`entry.ts`, `shared-entry.ts`,
+`session-data.ts`) local; they select public APIs without implementing Roost behavior.
 
-The runtime bundle uses the published `@loro-dev/roost@0.3.2` SDK for framed
-Streams reads. Run `node scripts/build-upstream-roost.mjs` to regenerate the runtime module.
-The iOS asset build verifies the module. Android's runtime snapshot carries
-the verified browser module and its license files.
+The runtime bundle uses `@loro-dev/roost@0.4.0` bundled into `src/runtime/upstream-roost.js`
+while externalizing `effect`, `@loro-dev/streams-client`, and `@loro-dev/streams-crdt`
+(and `@loro-dev/streams-crdt/effect`) so both iOS and Android share one runtime copy of
+Effect and the workspace Streams WebSocket multiplexer. Run
+`node scripts/build-upstream-roost.mjs` to regenerate `src/runtime/upstream-roost.js`.
+The iOS asset build verifies the module. Android's runtime snapshot carries the verified
+browser module and its license files.

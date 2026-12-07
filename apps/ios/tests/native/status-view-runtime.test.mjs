@@ -179,6 +179,23 @@ async function runtimeFixture({
               kind: 'import-statement',
             }),
           );
+          build.onResolve({ filter: /\.\/workspace-repo(\.ts)?$/ }, () => ({
+            path: 'workspace-repo',
+            namespace: 'workspace-repo-stub',
+          }));
+          build.onLoad(
+            { filter: /.*/, namespace: 'workspace-repo-stub' },
+            () => ({
+              contents:
+                'export class WorkspaceRepoStorageError extends Error {}; export const workspaceRepoErrorCode = () => "unknown"; export const isWorkspaceRepoAvailable = () => false; export const isStreamNotFoundError = () => false; export const isWorkspaceRepoStorageError = () => false; export const openWorkspaceRepo = async () => { throw new Error("stub"); };',
+            }),
+          );
+          build.onResolve({ filter: /^@loro-dev\/flock-wasm$/ }, () =>
+            build.resolve('@loro-dev/flock-wasm/base64', {
+              resolveDir: root,
+              kind: 'import-statement',
+            }),
+          );
           build.onResolve(
             { filter: /^@loro-dev\/streams-crdt\/loro$/ },
             () => ({ path: 'presence', namespace: 'status-test' }),
@@ -190,7 +207,7 @@ async function runtimeFixture({
           build.onLoad({ filter: /.*/, namespace: 'status-test' }, (args) => ({
             contents:
               args.path === 'client'
-                ? 'export const StreamsClient = globalThis.__statusClient;'
+                ? `export * from ${JSON.stringify(import.meta.resolve('@loro-dev/streams-client').replace(/^file:\/\//, ''))}; export const StreamsClient = globalThis.__statusClient;`
                 : `export const EphemeralStoreAdaptor = store => store;
                    export class EphemeralStreamCrdt {
                      async join({ onStatusChange }) {
@@ -199,6 +216,7 @@ async function runtimeFixture({
                      }
                      async close() {}
                    }`,
+            resolveDir: '/',
           }));
         },
       },
@@ -453,7 +471,7 @@ test(
 );
 
 test(
-  'a failed append drops its unsent commit: the replica is read again and never shows it',
+  'a failed append never mutates the live replica or triggers an extra bootstrap',
   { timeout: 30_000 },
   async (t) => {
     let failing = true;
@@ -477,26 +495,14 @@ test(
         command: { type: 'settle', sessionId: 'other', includeOpened: false },
       });
       assert.equal(refused.kind, 'error');
-      await until(
-        () => runtime.bootstraps.filter((s) => s === 'w1:meta').length >= 2,
-      );
+      // Writes stage on a temporary Flock before append, so a failed append
+      // leaves the live replica untouched and never forces a re-bootstrap.
+      assert.equal(runtime.bootstraps.filter((s) => s === 'w1:meta').length, 1);
       failing = false;
-      // A later, successful write republishes from the rebuilt replica (retried
-      // over event-loop turns while that replica is still being read).
-      const pin = () =>
-        runtime.call('statusViewCommand', {
-          workspaceId: 'w1',
-          command: { type: 'setPinned', sessionId: 'recent', pinned: true },
-        });
-      let reply = await pin();
-      for (
-        let attempt = 0;
-        reply.kind === 'error' && attempt < 200;
-        attempt++
-      ) {
-        await new Promise((resolve) => setImmediate(resolve));
-        reply = await pin();
-      }
+      const reply = await runtime.call('statusViewCommand', {
+        workspaceId: 'w1',
+        command: { type: 'setPinned', sessionId: 'recent', pinned: true },
+      });
       assert.deepEqual(reply.payload, { writes: 1 });
       const after = await runtime.catalog((c) =>
         c.sessions.some((s) => s.id === 'recent' && s.pinned),

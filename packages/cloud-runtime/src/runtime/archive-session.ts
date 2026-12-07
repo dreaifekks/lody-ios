@@ -1,11 +1,12 @@
-import { Flock, type Value } from '@loro-dev/flock-wasm/base64';
+import type { Flock, Value } from '@loro-dev/flock-wasm/base64';
 import { projectRows } from '../protocol/catalog.ts';
+import { planPullRequestUnlink } from '../protocol/pull-request.ts';
 import {
   sessionDeletionTargets,
   sessionDeletionBlocked,
 } from '../models/sessionDeletion.ts';
 import type { StreamsClient } from '@loro-dev/streams-client';
-import { encodeFrame } from '../frames';
+import { stageFlockAppend } from './flock-stage.ts';
 import { clientFor } from './session';
 
 type Grant = () => Promise<{ token: string; gatewayBaseUrl: string }>;
@@ -79,16 +80,6 @@ function lifecycleSessionIds(flock: Flock, sessionId: string) {
   return result;
 }
 
-async function appendJson(client: StreamsClient, update: unknown) {
-  const result = await client.append({
-    part: {
-      contentType: 'application/octet-stream',
-      body: encodeFrame(new TextEncoder().encode(JSON.stringify(update))),
-    },
-  });
-  if (!result.ok) throw new Error(result.result.code);
-}
-
 export async function deleteSession(
   args: { sessionId: string; sessionIds: string[] },
   meta: { flock: Flock; client: StreamsClient },
@@ -126,15 +117,10 @@ export async function deleteSession(
   }
 
   // Stage separately: a failed append must not hide sessions in the live replica.
-  const staged = new Flock(`lody-ios-delete-${crypto.randomUUID()}`);
-  staged.importFile(meta.flock.exportFile());
-  const version = staged.version();
-  for (const session of targets)
-    staged.set(['e', `session-${session.id}`], false);
-  staged.commit();
-  const update = staged.exportJson(version);
-  await appendJson(meta.client, update);
-  meta.flock.importJson(update);
+  await stageFlockAppend(meta.flock, meta.client, (staged) => {
+    for (const session of targets)
+      staged.set(['e', `session-${session.id}`], false);
+  });
   return targets.map((session) => session.id);
 }
 
@@ -148,11 +134,10 @@ export async function renameSession(
   if (!title || title.length > 200) throw new Error('invalid_session');
   const room = `session-${args.sessionId}`;
   if (!sessionPresent(meta.flock, room)) throw new Error('session_not_found');
-  const version = meta.flock.version();
-  meta.flock.set(['m', room, 'title'], title);
-  meta.flock.set(['m', room, 'titleSource'], 'user');
-  meta.flock.commit();
-  await appendJson(meta.client, meta.flock.exportJson(version));
+  await stageFlockAppend(meta.flock, meta.client, (staged) => {
+    staged.set(['m', room, 'title'], title);
+    staged.set(['m', room, 'titleSource'], 'user');
+  });
 }
 
 /** Web `transferSessionOwner`: rewrites only the owner `userId`, never sharing or visibility. */
@@ -166,10 +151,9 @@ export async function setSessionOwner(
   if (!userId) throw new Error('invalid_session');
   const room = `session-${args.sessionId}`;
   if (!sessionPresent(meta.flock, room)) throw new Error('session_not_found');
-  const version = meta.flock.version();
-  meta.flock.set(['m', room, 'userId'], userId);
-  meta.flock.commit();
-  await appendJson(meta.client, meta.flock.exportJson(version));
+  await stageFlockAppend(meta.flock, meta.client, (staged) => {
+    staged.set(['m', room, 'userId'], userId);
+  });
 }
 
 export async function pinSession(
@@ -180,26 +164,85 @@ export async function pinSession(
     throw new Error('invalid_session');
   const room = `session-${args.sessionId}`;
   if (!sessionPresent(meta.flock, room)) throw new Error('session_not_found');
-  const version = meta.flock.version();
-  meta.flock.set(['m', room, 'isPinned'], args.pinned);
-  meta.flock.commit();
-  await appendJson(meta.client, meta.flock.exportJson(version));
+  await stageFlockAppend(meta.flock, meta.client, (staged) => {
+    staged.set(['m', room, 'isPinned'], args.pinned);
+  });
 }
 
 export async function markSessionRead(
-  args: { sessionId: string; lastReadAt: number },
+  args: {
+    sessionId: string;
+    lastReadAt?: number;
+    seenFailedUserMsgId?: string;
+  },
   meta: { flock: Flock; client: StreamsClient },
-) {
-  if (typeof args.sessionId !== 'string' || !Number.isFinite(args.lastReadAt))
+): Promise<{ lastReadAt?: number; lastSeenFailedUserMsgId?: string } | null> {
+  const hasReadAt =
+    typeof args.lastReadAt === 'number' && Number.isFinite(args.lastReadAt);
+  const seenFailedUserMsgId =
+    typeof args.seenFailedUserMsgId === 'string' &&
+    args.seenFailedUserMsgId.length > 0
+      ? args.seenFailedUserMsgId
+      : undefined;
+  if (
+    typeof args.sessionId !== 'string' ||
+    !args.sessionId ||
+    (!hasReadAt && !seenFailedUserMsgId)
+  )
     throw new Error('invalid_session');
   const room = `session-${args.sessionId}`;
   if (!sessionPresent(meta.flock, room)) throw new Error('session_not_found');
-  const current = meta.flock.get(['m', room, 'lastReadAt']);
-  if (typeof current === 'number' && current >= args.lastReadAt) return;
-  const version = meta.flock.version();
-  meta.flock.set(['m', room, 'lastReadAt'], args.lastReadAt);
-  meta.flock.commit();
-  await appendJson(meta.client, meta.flock.exportJson(version));
+  const patch: { lastReadAt?: number; lastSeenFailedUserMsgId?: string } = {};
+  if (hasReadAt) {
+    const current = meta.flock.get(['m', room, 'lastReadAt']);
+    if (typeof current !== 'number' || current < args.lastReadAt!) {
+      patch.lastReadAt = args.lastReadAt!;
+    }
+  }
+  if (seenFailedUserMsgId) {
+    const currentSeen = meta.flock.get(['m', room, 'lastSeenFailedUserMsgId']);
+    if (currentSeen !== seenFailedUserMsgId) {
+      patch.lastSeenFailedUserMsgId = seenFailedUserMsgId;
+    }
+  }
+  if (
+    patch.lastReadAt === undefined &&
+    patch.lastSeenFailedUserMsgId === undefined
+  )
+    return null;
+  await stageFlockAppend(meta.flock, meta.client, (staged) => {
+    if (patch.lastReadAt !== undefined) {
+      staged.set(['m', room, 'lastReadAt'], patch.lastReadAt);
+    }
+    if (patch.lastSeenFailedUserMsgId !== undefined) {
+      staged.set(
+        ['m', room, 'lastSeenFailedUserMsgId'],
+        patch.lastSeenFailedUserMsgId,
+      );
+    }
+  });
+  return patch;
+}
+
+export async function markSessionUnread(
+  args: { sessionId: string },
+  meta: { flock: Flock; client: StreamsClient },
+) {
+  if (typeof args.sessionId !== 'string' || !args.sessionId)
+    throw new Error('invalid_session');
+  const room = `session-${args.sessionId}`;
+  if (!sessionPresent(meta.flock, room)) throw new Error('session_not_found');
+  const fields = docFields(meta.flock, room);
+  const lastMessageAt =
+    typeof fields.lastMessageAt === 'number' &&
+    Number.isFinite(fields.lastMessageAt)
+      ? fields.lastMessageAt
+      : undefined;
+  const target =
+    lastMessageAt !== undefined ? Math.max(0, lastMessageAt - 1) : 0;
+  await stageFlockAppend(meta.flock, meta.client, (staged) => {
+    staged.set(['m', room, 'lastReadAt'], target);
+  });
 }
 
 export async function archiveSession(
@@ -229,20 +272,22 @@ export async function archiveSession(
         throw new Error('session_archive_targets_changed');
     }
   }
-  const version = meta.flock.version();
   const roots: { id: string; machineId: string }[] = [];
   for (const id of ids) {
     const sessionRoom = `session-${id}`;
     const fields = docFields(meta.flock, sessionRoom);
-    meta.flock.set(['m', sessionRoom, 'isArchived'], args.archived);
-    if (args.archived)
-      meta.flock.set(['m', sessionRoom, 'status'], { type: 'idle' });
     if (childTab(fields)) continue;
     const machineId = String(fields.machineId ?? '');
     roots.push({ id, machineId });
   }
-  meta.flock.commit();
-  await appendJson(meta.client, meta.flock.exportJson(version));
+  await stageFlockAppend(meta.flock, meta.client, (staged) => {
+    for (const id of ids) {
+      const sessionRoom = `session-${id}`;
+      staged.set(['m', sessionRoom, 'isArchived'], args.archived);
+      if (args.archived)
+        staged.set(['m', sessionRoom, 'status'], { type: 'idle' });
+    }
+  });
   // Mirrors desktop: the session flag is the archive; the machine cleanup
   // command is best effort so an offline or unsynced machine cannot block it.
   const queued = new Map<string, string[]>();
@@ -255,23 +300,46 @@ export async function archiveSession(
   for (const [machineId, sessionIds] of queued) {
     const machine = machines.get(machineId);
     if (!machine) continue;
-    const machineVersion = machine.version();
-    for (const id of sessionIds) {
-      const key = ['cmd', 'archiveSession', id];
-      if (args.archived) machine.set(key, { v: 1, requestedAt: Date.now() });
-      else machine.delete(key);
-    }
-    machine.commit();
     try {
       const client = await clientFor(
         `${args.workspaceId}:mf:${machineId}`,
         getGrant,
       );
-      await appendJson(client, machine.exportJson(machineVersion));
+      await stageFlockAppend(machine, client, (staged) => {
+        for (const id of sessionIds) {
+          const key = ['cmd', 'archiveSession', id];
+          if (args.archived) staged.set(key, { v: 1, requestedAt: Date.now() });
+          else staged.delete(key);
+        }
+      });
     } catch {
-      /* archived state is already saved; machine cleanup waits for the next request */
+      // Best-effort machine notification; the archived flag in meta is already committed.
     }
   }
+}
+
+/**
+ * The user's unlink record for one PR (web `unlinkSessionPullRequestFromUi`). It is global
+ * for the conversation, hides the PR from every reader at once, and a later link wins.
+ */
+export async function unlinkPullRequest(
+  args: { sessionId: string; url: string },
+  meta: { flock: Flock; client: StreamsClient },
+  now: () => number = Date.now,
+) {
+  if (!args.sessionId || typeof args.url !== 'string')
+    throw new Error('invalid_session');
+  const room = `session-${args.sessionId}`;
+  if (!sessionPresent(meta.flock, room)) throw new Error('session_not_found');
+  const plan = planPullRequestUnlink(
+    docFields(meta.flock, room),
+    args.url,
+    now(),
+  );
+  if (!plan) throw new Error('pull_request_unlink_unavailable');
+  await stageFlockAppend(meta.flock, meta.client, (staged) => {
+    staged.set(['m', room, plan.field], plan.value);
+  });
 }
 
 /** Tab visibility is independent of archive, worktree and agent lifecycle. */
@@ -283,12 +351,7 @@ export async function setTabClosed(
     throw new Error('invalid_session');
   const room = `session-${args.sessionId}`;
   if (!sessionPresent(meta.flock, room)) throw new Error('session_not_found');
-  const staged = new Flock(`lody-tab-${crypto.randomUUID()}`);
-  staged.importFile(meta.flock.exportFile());
-  const version = staged.version();
-  staged.set(['m', room, 'isTabClosed'], args.closed);
-  staged.commit();
-  const update = staged.exportJson(version);
-  await appendJson(meta.client, update);
-  meta.flock.importJson(update);
+  await stageFlockAppend(meta.flock, meta.client, (staged) => {
+    staged.set(['m', room, 'isTabClosed'], args.closed);
+  });
 }

@@ -27,6 +27,7 @@ final class SessionPreviewController: SessionController {
         reconnect: { _ in fixture.reconnect() },
         cached: { _, _, _ in SessionPreviewFixture.envelope(status: "syncing", revision: 0, reply: "Cached reply") }
       ),
+      environment: fixture.queueEnvironment,
       itemDetail: ItemDetailService(load: { params in
         .init(itemId: params.itemId, rev: 1, blocks: [.object([
           "type": .string("terminal_output"), "output": .string("Native session tool detail"),
@@ -82,6 +83,12 @@ final class SessionPreviewController: SessionController {
   }
 
   override func adjustComposer(_ state: inout [String: Any]) {
+    if scenario == "queue" {
+      state["connection"] = ""
+      state["canStop"] = true
+      state["canMutateQueue"] = true
+      return
+    }
     if scenario.hasPrefix("usage") {
       state["connection"] = ""
       state["usage"] = [
@@ -221,12 +228,16 @@ private final class SessionPreviewFixture {
   private var receive: (@MainActor (SessionRuntimeEvent) -> Void)?
   private var revision = 1
   private var cardOutcomes: [String: String] = [:]
+  private var queuedItems: [[String: Any]] = []
 
   init(offline: Bool, tools: Bool = false, bar: String = "", lanSimulator: String? = nil, now: Double = LodyRelativeTime.now()) {
     self.lanSimulator = lanSimulator
     self.bar = bar
     self.offline = offline
     self.tools = tools
+    if bar == "queue" {
+      queuedItems = Self.initialQueuedItems()
+    }
     catalog = SessionCatalog(
       projects: [SessionProject(id: "preview-lody", name: "Lody", rootPath: "/Users/preview/lody")],
       sessions: [
@@ -245,6 +256,13 @@ private final class SessionPreviewFixture {
         catalog.machineTerminals = ["preview-mac": .init(host: "127.0.0.1", port: 8789)]
       }
       if lanSimulator == "lan-simulator-archived" { catalog.sessions[0].archived = true }
+    }
+    if bar == "live" { catalog.projects[0].repoFullName = "Innei/lody-ios" }
+    if bar == "queue" {
+      catalog.sessions[0].status = "running"
+      catalog.sessions[0].cliType = "builtin"
+      catalog.sessions[0].agentType = "claude"
+      catalog.sessions[0].agentConfigId = "preview-claude"
     }
     if bar == "simulator" { catalog.sessions[0].iosSimulatorPreviewRequestId = "native-fixture" }
     if bar == "archived" { catalog.sessions[0].archived = true }
@@ -272,6 +290,164 @@ private final class SessionPreviewFixture {
     )
   }
 
+  var queueEnvironment: SessionSendEnvironment {
+    var env = SessionSendEnvironment.live
+    guard bar == "queue" else { return env }
+    env.store = { _, _ in nil }
+    env.control = { _ in #"{"state":"applied"}"# }
+    env.composer = SessionComposerService(
+      options: { _, _ in
+        CreationOptions(
+          sessionId: Self.sessionId,
+          agents: [CreationAgent(id: "preview-claude", name: "Claude Code", machineId: "preview-mac", machineName: "Preview Mac", cliType: "builtin", agentType: "claude")],
+          capabilities: [
+            Capability(
+              machineId: "preview-mac",
+              agentConfigId: "preview-claude",
+              cliType: "builtin",
+              agentType: "claude",
+              models: [
+                CapabilityChoice(id: "claude-sonnet-4.5", name: "Claude Sonnet 4.5"),
+                CapabilityChoice(id: "claude-opus-4.5", name: "Claude Opus 4.5"),
+              ],
+              modes: [
+                CapabilityChoice(id: "auto", name: "Auto"),
+                CapabilityChoice(id: "plan", name: "Plan"),
+              ],
+              reasoningEfforts: [
+                "claude-sonnet-4.5": ["low", "medium", "high"],
+                "claude-opus-4.5": ["low", "medium", "high"],
+              ],
+              steer: true
+            ),
+          ]
+        )
+      },
+      tier: { _, _ in nil }
+    )
+    env.manageQueue = { [weak self] raw in
+      guard let self else { return #"{"state":"unknown"}"# }
+      return self.applyQueueMutation(raw)
+    }
+    return env
+  }
+
+  private func applyQueueMutation(_ raw: String) -> String {
+    guard let data = raw.data(using: .utf8),
+          let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let action = body["action"] as? String else {
+      return #"{"state":"rejected"}"#
+    }
+    switch action {
+    case "lock", "unlock":
+      let itemId = body["itemId"] as? String ?? ""
+      guard let index = queuedItems.firstIndex(where: { ($0["cid"] as? String) == itemId || ($0["id"] as? String) == itemId }) else {
+        return #"{"state":"gone"}"#
+      }
+      queuedItems[index]["isEditing"] = action == "lock"
+    case "remove", "send":
+      let itemId = body["itemId"] as? String ?? ""
+      let before = queuedItems.count
+      queuedItems.removeAll { ($0["cid"] as? String) == itemId || ($0["id"] as? String) == itemId }
+      if queuedItems.count == before { return #"{"state":"gone"}"# }
+    case "reorder":
+      let orderedIds = body["orderedIds"] as? [String] ?? []
+      let byId = Dictionary(uniqueKeysWithValues: queuedItems.compactMap { item -> (String, [String: Any])? in
+        guard let cid = item["cid"] as? String else { return nil }
+        return (cid, item)
+      })
+      queuedItems = orderedIds.compactMap { byId[$0] }
+    case "save":
+      let itemId = body["itemId"] as? String ?? ""
+      guard let index = queuedItems.firstIndex(where: { ($0["cid"] as? String) == itemId || ($0["id"] as? String) == itemId }) else {
+        return #"{"state":"gone"}"#
+      }
+      let text = body["text"] as? String ?? ""
+      queuedItems[index]["task"] = text
+      queuedItems[index]["displayText"] = text
+      queuedItems[index]["editText"] = text
+      queuedItems[index]["isEditing"] = false
+      if let retainedIds = body["retainedIds"] as? [String],
+         let existing = queuedItems[index]["attachments"] as? [[String: Any]] {
+        let keptSet = Set(retainedIds)
+        queuedItems[index]["attachments"] = existing.filter { keptSet.contains($0["editId"] as? String ?? "") }
+      }
+    default:
+      return #"{"state":"rejected"}"#
+    }
+    revision += 1
+    emit()
+    return #"{"state":"ok"}"#
+  }
+
+  private static func initialQueuedItems() -> [[String: Any]] {
+    [
+      [
+        "cid": "cid:1@preview:Map",
+        "id": "queue-1",
+        "task": "Update the retry timeout metrics and export the summary table",
+        "displayText": "Update the retry timeout metrics and export the summary table",
+        "editText": "Update the retry timeout metrics and export the summary table",
+        "attachments": [
+          [
+            "editId": "kept:0",
+            "type": "file",
+            "fileName": "metrics-report.csv",
+            "fileId": "file-metrics-1",
+          ],
+        ],
+        "userId": "preview-user",
+        "userName": "Preview User",
+        "timestamp": "2026-11-29T08:30:00Z",
+        "paused": false,
+        "isEditing": false,
+        "steering": false,
+        "canSteer": true,
+        "runConfig": [
+          "modelId": "claude-sonnet-4.5",
+          "effort": "high",
+          "modeId": "plan",
+          "agentRoleName": "Reviewer",
+        ],
+      ],
+      [
+        "cid": "cid:2@preview:Map",
+        "id": "queue-2",
+        "task": "Run the iOS and Android contract verification suite before merging",
+        "displayText": "Run the iOS and Android contract verification suite before merging",
+        "editText": "Run the iOS and Android contract verification suite before merging",
+        "attachments": [],
+        "userId": "preview-teammate",
+        "userName": "Ada Lovelace",
+        "timestamp": "2026-11-29T08:32:00Z",
+        "paused": false,
+        "isEditing": false,
+        "steering": false,
+        "canSteer": true,
+      ],
+      [
+        "cid": "cid:3@preview:Map",
+        "id": "queue-3",
+        "task": "Draft release notes highlighting queued message editing and reordering",
+        "displayText": "Draft release notes highlighting queued message editing and reordering",
+        "editText": "Draft release notes highlighting queued message editing and reordering",
+        "attachments": [],
+        "userId": "preview-user",
+        "userName": "Preview User",
+        "timestamp": "2026-11-29T08:35:00Z",
+        "paused": true,
+        "isEditing": false,
+        "steering": false,
+        "canSteer": true,
+        "runConfig": [
+          "modelId": "claude-opus-4.5",
+          "effort": "medium",
+          "modeId": "auto",
+        ],
+      ],
+    ]
+  }
+
   func watch(_ receive: @escaping @MainActor (SessionRuntimeEvent) -> Void) -> @MainActor () -> Void {
     self.receive = receive
     record("watch")
@@ -295,7 +471,10 @@ private final class SessionPreviewFixture {
       catalog.sessions[index].isTabClosed = closed
       record(closed ? "close-tab" : "restore-tab")
     case .archive(let archived):
-      if bar == "archive-error" { throw NSError(domain: "SessionPreview", code: 1) }
+      if bar == "archive-error" {
+        try await Task.sleep(for: .seconds(1))
+        throw NSError(domain: "SessionPreview", code: 1)
+      }
       catalog.sessions[index].archived = archived
       record(archived ? "archive" : "unarchive")
     case .owner(let userId):
@@ -304,11 +483,14 @@ private final class SessionPreviewFixture {
     case .rename(let title):
       catalog.sessions[index].title = title
       record("rename")
+    case .unlinkPullRequest(let url):
+      catalog.sessions[index].unlinkPullRequest(url)
+      record("unlink-pr")
     case .delete:
       try await Task.sleep(for: .milliseconds(300))
       catalog.sessions.removeAll { $0.id == id }
       record("delete")
-    case .pin, .read:
+    case .pin, .read, .unread:
       return
     }
     NotificationCenter.default.post(name: Self.change, object: nil)
@@ -323,7 +505,9 @@ private final class SessionPreviewFixture {
 
   private func emit(forceLive: Bool = false) {
     let status = offline && !forceLive ? "offline" : "live"
-    var session = Self.envelope(status: status, revision: revision, reply: "Live reply with a needle", tools: tools)
+    var session = Self.envelope(
+      status: status, revision: revision, reply: "Live reply with a needle", tools: tools, reportsHistorySync: offline
+    )
     if bar.hasPrefix("bar-"), let data = session?.data(using: .utf8),
        var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
        var entries = object["entries"] as? [[String: Any]] {
@@ -339,6 +523,16 @@ private final class SessionPreviewFixture {
       object["entries"] = entries
       session = SessionController.json(object)
     }
+    if bar == "queue", let data = session?.data(using: .utf8),
+       var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+       var entries = object["entries"] as? [[String: Any]] {
+      entries[0]["items"] = [["itemId": "text", "type": "text", "text": "Refactor the message queue sync pipeline and verify CRDT ordering."]]
+      entries[1]["finished"] = false
+      entries[1]["items"] = [["itemId": "reply", "type": "text", "text": "Analyzing the Loro MovableList move semantics and verifying edit lease behavior across clients..."]]
+      object["entries"] = entries
+      object["queuedMessages"] = queuedItems
+      session = SessionController.json(object)
+    }
     if bar == "mentions", let data = session?.data(using: .utf8),
        var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
        var entries = object["entries"] as? [[String: Any]] {
@@ -350,6 +544,21 @@ private final class SessionPreviewFixture {
       }
       entries[0]["items"] = [["itemId": "text", "type": "text", "text": text, "references": refs]]
       entries[1]["items"] = [["itemId": "reply", "type": "text", "text": "References keep their readable names in the conversation."]]
+      object["entries"] = entries
+      session = SessionController.json(object)
+    }
+    if bar == "markdown-links", let data = session?.data(using: .utf8),
+       var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+       var entries = object["entries"] as? [[String: Any]] {
+      let markdown = [
+        "`https://example.com/docs`",
+        "`https://github.com/LodyAI/lody-ios/pull/42`",
+        "`http://localhost:3000/api` · `curl https://example.com`",
+        "See https://example.com/a\u{3002}then",
+        "Local http://localhost:3000/a\u{3002}then · [Admin](http://localhost:3000)",
+      ].joined(separator: "\n\n")
+      entries[0]["items"] = [["itemId": "text", "type": "text", "text": "Share the preview links and local dev server."]]
+      entries[1]["items"] = [["itemId": "reply", "type": "text", "text": markdown]]
       object["entries"] = entries
       session = SessionController.json(object)
     }
@@ -491,7 +700,9 @@ private final class SessionPreviewFixture {
     return String(decoding: try! JSONSerialization.data(withJSONObject: object), as: UTF8.self)
   }
 
-  nonisolated static func envelope(status: String, revision: Int, reply: String, tools: Bool = false) -> String? {
+  nonisolated static func envelope(
+    status: String, revision: Int, reply: String, tools: Bool = false, reportsHistorySync: Bool = false
+  ) -> String? {
     var object: [String: Any] = [
       "v": 1, "status": status, "revision": revision,
       "preview": ["label": "localhost:5173", "active": true],
@@ -513,6 +724,7 @@ private final class SessionPreviewFixture {
         ],
       ],
     ]
+    if reportsHistorySync { object["historySync"] = ["source": "streams", "phase": "syncing"] }
     if tools {
       var entries = object["entries"] as! [[String: Any]]
       entries[1]["items"] = [

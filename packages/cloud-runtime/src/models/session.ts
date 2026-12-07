@@ -1,4 +1,5 @@
 import type { OperationPresentation } from '../runtime/operation-presentation.ts';
+import type { AgentMessageAuthorSummary } from '../protocol/message-author.ts';
 import { type SessionUsage } from '../protocol/session-usage.ts';
 import { type TurnMetadata } from '../protocol/turnMetadata.ts';
 export type SystemNoticeMeta = {
@@ -93,32 +94,19 @@ export type ItemSummary =
     }
   | { itemId: string; rev: number; type: string };
 
-/**
- * Who wrote a turn, from Lody's `MessageAuthor`: only what a bubble shows. A
- * user turn another agent forwarded has an `agent` author.
- */
-export type TurnAuthor =
-  | { kind: 'human' | 'system' }
-  | {
-      kind: 'agent';
-      name: string;
-      role?: { name: string; emoji: string; instanceLabel?: string };
-      /** The model's name, else its id. */
-      model?: string;
-    };
-
 export type EntrySummary = TurnMetadata & {
   id: string;
   rev: number;
   role: string;
   status: string;
+  delivered?: boolean;
   finished: boolean;
-  author?: TurnAuthor;
   canSteer?: boolean;
   userTurnId?: string;
   /** A turn sent to resume an interrupted one. */
   deliveryKind?: 'continue';
   userId?: string;
+  author?: AgentMessageAuthorSummary;
   executionId?: string;
   executionFinished?: boolean;
   steerCount?: number;
@@ -133,10 +121,111 @@ export type EntrySummary = TurnMetadata & {
   fileDiffs?: { path: string; add: number; del: number }[];
 };
 
+export type QueuedAttachmentSummary = {
+  editId: string;
+  type:
+    | 'image'
+    | 'file'
+    | 'comment_reference'
+    | 'visual_annotation_reference'
+    | 'local_attachment';
+  fileName?: string;
+  imageId?: string;
+  fileId?: string;
+  mimeType?: string;
+  sizeBytes?: number;
+  width?: number;
+  height?: number;
+  storageSessionId?: string;
+  path?: string;
+  lineNumber?: number;
+};
+
+export type QueuedRunConfigSummary = {
+  modelId?: string;
+  modeId?: string;
+  effort?: string;
+  configOptionValues?: Record<string, string | boolean>;
+  agentRoleId?: string | null;
+  agentRoleName?: string;
+};
+
+export type QueuedMessageSummary = {
+  cid: string;
+  id: string;
+  task: string;
+  displayText: string;
+  editText: string;
+  quotes?: { id: string; text: string; comment?: string }[];
+  attachments: QueuedAttachmentSummary[];
+  userId?: string;
+  userName?: string;
+  timestamp?: string;
+  paused?: boolean;
+  isEditing?: boolean;
+  editingStartedAt?: number;
+  steering?: boolean;
+  canSteer?: boolean;
+  runConfig?: QueuedRunConfigSummary;
+};
+
+export type LiveSessionStatus = {
+  type: 'initializing' | 'running' | 'requestPermission';
+  stage?: 'git-clone' | 'managed-runtime' | 'acp' | 'resuming';
+  detail?: string;
+  phase?: 'finalizing';
+  activity?: 'image_generation';
+};
+
+const LIVE_STATUS_STAGES = new Set<NonNullable<LiveSessionStatus['stage']>>([
+  'git-clone',
+  'managed-runtime',
+  'acp',
+  'resuming',
+]);
+const LIVE_STATUS_DETAIL_MAX_LENGTH = 512;
+
+export function parseLiveSessionStatus(
+  status: unknown,
+): LiveSessionStatus | undefined {
+  if (!status || typeof status !== 'object') return undefined;
+  const record = status as Record<string, unknown>;
+  if (record.type === 'requestPermission') {
+    return { type: 'requestPermission' };
+  }
+  if (record.type === 'running') {
+    const result: LiveSessionStatus = { type: 'running' };
+    if (record.phase === 'finalizing') result.phase = 'finalizing';
+    if (record.activity === 'image_generation')
+      result.activity = 'image_generation';
+    return result;
+  }
+  if (record.type === 'initializing') {
+    const result: LiveSessionStatus = { type: 'initializing' };
+    if (
+      typeof record.stage === 'string' &&
+      LIVE_STATUS_STAGES.has(
+        record.stage as NonNullable<LiveSessionStatus['stage']>,
+      )
+    ) {
+      result.stage = record.stage as NonNullable<LiveSessionStatus['stage']>;
+    }
+    if (typeof record.detail === 'string') {
+      const trimmed = record.detail.trim();
+      if (trimmed) {
+        result.detail = trimmed.slice(0, LIVE_STATUS_DETAIL_MAX_LENGTH);
+      }
+    }
+    return result;
+  }
+  return undefined;
+}
+
 export type Envelope = {
   v: 1;
   status: string;
   reason?: string;
+  liveStatus?: LiveSessionStatus;
   revision: number;
   billableTurnCount?: number;
   usage?: SessionUsage;
@@ -147,7 +236,13 @@ export type Envelope = {
     modeId?: string;
     effort?: string;
     configOptionValues?: Record<string, string | boolean>;
+    agentRoleId?: string | null;
+    mcpServerIds?: string[];
   };
+  /** Active unfinished assistant turn ID from full history (including hidden maintenance turns). */
+  activeTurnId?: string;
+  composerTurnKey?: string;
+  queuedMessages?: QueuedMessageSummary[];
   entries: EntrySummary[];
 };
 

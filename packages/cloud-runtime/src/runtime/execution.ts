@@ -8,6 +8,7 @@ export function executionProjection(
   raw: any[],
   live: boolean,
   receipts: ReadonlyMap<string, SteerReceipt> = new Map(),
+  hasSegmentBlocker?: (entry: any) => boolean,
 ) {
   const result = new Map<
     string,
@@ -126,12 +127,13 @@ export function executionProjection(
         (e) => e.finished === true && !result.get(e.id)?.holdOpen,
       ) &&
       users.get(last.userTurnId)?.status === 'handled' &&
-      !segments.some((e) =>
-        (e.items ?? []).some(
+      !segments.some((e) => {
+        if (hasSegmentBlocker) return hasSegmentBlocker(e);
+        return (e.items ?? []).some(
           (i: any) =>
             i.name === 'chat_failed' || i.permissionRequest?.outcome === null,
-        ),
-      );
+        );
+      });
     for (const entry of segments) {
       for (const id of [entry.id, entry.userTurnId]) {
         result.set(id, {

@@ -9,7 +9,7 @@ import {
 } from '../preview';
 import { sessionDoc } from '../session';
 import { sessionActionMeta } from '../fork-session';
-import { createMobileRoostSessionData } from '../upstream-roost-history';
+import { readMobileRoostSnapshot } from '../upstream-roost-history';
 import { readShareHistory } from '../sharing/history.ts';
 import { createSharingRuntime } from '../sharing/runtime.ts';
 import { machineFor, type RuntimeContext } from './context.ts';
@@ -39,36 +39,14 @@ export function registerSharing(ctx: RuntimeContext) {
         throw new Error('history_backend_unsupported');
       const workspace = state.workspace;
       const user = state.userId;
-      const session = createMobileRoostSessionData({
+      return readMobileRoostSnapshot({
         accountId: user,
-        cloud: {
-          metadata: () => {
-            if (state.workspace !== workspace || state.userId !== user)
-              return undefined;
-            const current = state.metaReplica?.flock;
-            return current
-              ? sessionActionMeta(
-                  current.get(['m', room]),
-                  current.scan({ prefix: ['m', room] }),
-                  current.get(['e', room]),
-                )
-              : undefined;
-          },
-          observe: (wake: () => void) => ctx.observeMeta(wake),
-        },
         workspaceId: workspace,
-        machineId: meta.machineId,
         sessionId: id,
         getGrant,
-        getHistoryProof: (intent) => ctx.broker('historyToken', { intent }),
         signal,
         isCurrent: () => state.workspace === workspace && state.userId === user,
       });
-      try {
-        return (await session.snapshots.capture()).history;
-      } finally {
-        session.dispose();
-      }
     },
     progress: (progress) => channel.emit('shareProgress', progress),
     broker: ctx.broker,

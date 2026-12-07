@@ -25,7 +25,14 @@ final class LanChatPreviewController: UIViewController {
     ])
     let entries: [[String: Any]] = [
       ["id": "delegated", "role": "user", "status": "completed", "finished": true,
-       "author": ["kind": "agent", "name": "Planner", "role": ["name": "iosDev", "instanceLabel": "Mini"], "model": "GPT"],
+       "author": [
+         "kind": "agent",
+         "sessionId": "origin-session",
+         "turnId": "origin-turn",
+         "name": "Planner",
+         "role": ["id": "role-ios", "revision": 1, "name": "iosDev", "emoji": "📱", "instanceLabel": "Mini"],
+         "model": ["id": "gpt-5.4", "name": "GPT", "source": "runtime"],
+       ],
        "items": [["itemId": "text", "type": "text", "text": "Check the native chat layout."]]],
       ["id": "human", "role": "user", "status": "completed", "finished": true,
        "items": [["itemId": "text", "type": "text", "text": "A message without an author stays unchanged."]]],

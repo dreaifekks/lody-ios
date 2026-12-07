@@ -755,4 +755,38 @@ test('new-session references wait out active stream catch-up, fall back to live 
     0,
     'Fresh slice after network idle must not yield or mark unhealthy on a fast live frame',
   );
+
+  // 5. Targeted lookup for an unprojected or missing session avoids full meta Flock scans.
+  const origScan = meta.scan.bind(meta);
+  meta.scan = (opts) => {
+    assert.ok(
+      opts && opts.prefix,
+      'Single-session mention lookup must not run an unfiltered full meta scan',
+    );
+    return origScan(opts);
+  };
+  try {
+    const issues = await getMentions({
+      workspaceId: 'w1',
+      sessionId: 'new',
+      userId: 'u1',
+      category: 'issue',
+    });
+    assert.deepEqual(issues, {
+      items: [],
+      truncated: false,
+      incomplete: false,
+    });
+    await assert.rejects(
+      getMentions({
+        workspaceId: 'w1',
+        sessionId: 'does-not-exist',
+        userId: 'u1',
+        category: 'issue',
+      }),
+      /session_unavailable/,
+    );
+  } finally {
+    meta.scan = origScan;
+  }
 });

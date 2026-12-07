@@ -96,6 +96,7 @@ enum LodyNativePages {
     "connection": { _ in ConnectionController() },
     "settings-baseline": { params in SettingsBaselineController(scenario: params["scenario"] as? String ?? "live") },
     "workspace-editor": { params in WorkspaceEditorController(params: params) },
+    "workspace-members-preview": { _ in WorkspaceMembersPreview.make() },
     "session": { params in SessionController(params: params) },
     "session-permission": { params in
       let sessionId = params["sessionId"] as! String
@@ -159,6 +160,9 @@ enum LodyNativePages {
     "file-diff-preview": { _ in FileDiffPreviewController() },
     "workspace-changes-preview": { _ in WorkspaceChangesPreviewController() },
     "file-content-preview": { _ in FileContentPreviewController() },
+    "today-preview": { params in TodayPreviewController.make(scenario: params["scenario"] as? String ?? "live") },
+    "today-move-preview": { _ in TodayPreviewController.make(scenario: "move") },
+    "today-e2ee-preview": { _ in TodayPreviewController.make(scenario: "e2ee") },
   ]
 
   private static func picker(_ params: [String: Any]) -> UIViewController {
@@ -182,7 +186,7 @@ enum LodyNativePages {
 
   static func make(_ id: String, params: String?) -> UIViewController? {
     if AuthSession.shared.snapshot.account?.lan != nil,
-       ["ai-usage", "project-visibility", "github-settings", "prompt-shortcuts", "workspace-editor", "published-shares", "session-share"].contains(id) { return nil }
+       ["ai-usage", "project-visibility", "github-settings", "prompt-shortcuts", "workspace-editor", "workspace-members", "published-shares", "session-share"].contains(id) { return nil }
     let object = params.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) } as? [String: Any]
     return factories[id]?(object ?? [:])
   }

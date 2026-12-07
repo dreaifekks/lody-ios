@@ -42,19 +42,15 @@ struct CreateSessionSelection: Equatable {
   var unavailableMessage: String? {
     unavailableKey.map { String(localized: String.LocalizationValue($0), bundle: .lody) }
   }
-  /// The read failed, or listed no assistant: the page note ("Tap to retry") reads the options again.
-  var retriesOptions: Bool { unavailableKey == "create.devices.failed" || unavailableKey == "create.devices.noAgents" }
   private var unavailableKey: String? {
-    if failed { return "create.devices.failed" }
-    if options?.availability == "unknown" { return "devices.unknown" }
+    guard !loading, !failed, let options, options.availability != "unknown" else { return nil }
     if !machineId.isEmpty && machine == nil {
       return !chat && !github ? "create.devices.projectOffline" : "create.devices.selectedOffline"
     }
-    if options?.availability == "offline" {
+    if options.availability == "offline" {
       return !chat && !github ? "create.devices.projectOffline" : "create.devices.offline"
     }
     if !agents.isEmpty && agent == nil { return "create.devices.chooseAgent" }
-    if options != nil && agent == nil { return "create.devices.noAgents" }
     return nil
   }
   var agents: [CreationAgent] { (options?.agents ?? []).filter { $0.machineId == machine?.id } }
@@ -77,6 +73,8 @@ struct CreateSessionDraft: Codable, Equatable {
   var agentRoleRevision: Int?
   /// Local project in a new git worktree; nil keeps drafts saved before the field decodable.
   var useWorktree: Bool?
+  /// Explicit per-turn MCP server selection; nil falls back to runtime default resolution.
+  var mcpServerIds: [String]?
 }
 
 struct CreateSessionForm {
@@ -89,6 +87,10 @@ struct CreateSessionForm {
   var prefs: CreatePrefs?
   /// The workspace's Agent Roles readable by this user; nil until listed (no Role row then).
   var roles: [RuntimeContract.AgentRoleItem]?
+  /// The workspace's MCP server catalog and per-project defaults; nil until loaded.
+  var mcpCatalog: RuntimeContract.McpCatalogResult?
+  /// User's manual MCP selection override, scoped to the current target project key.
+  var mcpOverride: (projectKey: String?, ids: [String])?
   /// Members per multi-repository project, by project id (`group:<uuid>`), for the picker.
   var groupMembers: [String: Int] = [:]
   var locked = false
@@ -176,7 +178,9 @@ struct CreateSessionForm {
     if let picked, !projects.contains(where: { $0.id == picked.id }) { projects.append(picked) }
     let id = picked?.id ?? ""
     guard id != current.projectId else { return }
+    let previousMcpKey = mcpProjectKey
     current.projectId = id
+    if mcpProjectKey != previousMcpKey { mcpOverride = nil }
     current.branch = ""
     current.branches = nil
     current.branchesStale = false
@@ -304,17 +308,41 @@ struct CreateSessionForm {
 
   var canSend: Bool {
     !userId.isEmpty && !current.loading &&
-      (deferUnresolved || (!current.failed && current.agent != nil && (!current.github || !current.branch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)))
+      (deferUnresolved || (!current.failed && current.options?.availability != "unknown" && current.agent != nil && (!current.github || !current.branch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)))
   }
 
   var notice: String {
     if signedOut { return "" }
     if !deferUnresolved, current.unavailableMessage != nil { return "" }
-    if current.loading { return String(localized: "create.composer.loading", bundle: .lody) }
+    if current.loading || current.failed || current.options?.availability == "unknown" {
+      if deferUnresolved {
+        return current.agent == nil ? String(localized: "native.share.deferred", bundle: .lody) : ""
+      }
+      return String(localized: "create.composer.loading", bundle: .lody)
+    }
     if current.agent == nil {
       return String(localized: String.LocalizationValue(deferUnresolved ? "native.share.deferred" : "create.composer.needAgent"), bundle: .lody)
     }
     return ""
+  }
+
+  var mcpProjectKey: String? {
+    SessionMcpLogic.projectKey(projectId: current.chat ? nil : current.projectId)
+  }
+
+  var selectedMcpIds: [String] {
+    let scopedOverride = mcpOverride?.projectKey == mcpProjectKey ? mcpOverride?.ids : nil
+    return SessionMcpLogic.resolveSelected(
+      catalog: mcpCatalog,
+      override: scopedOverride,
+      persisted: nil,
+      existingSession: false,
+      projectId: current.chat ? nil : current.projectId
+    )
+  }
+
+  mutating func setSelectedMcpIds(_ ids: [String]) {
+    mcpOverride = (mcpProjectKey, ids)
   }
 
   func draft(sessionId: String) -> CreateSessionDraft? {
@@ -334,7 +362,8 @@ struct CreateSessionForm {
         page.capability, modelId: CreateLogic.selectedModelId(page.capability, page.choice)),
       agentRoleId: activeRole?.role.id,
       agentRoleRevision: activeRole?.role.revision,
-      useWorktree: page.local && page.worktree ? true : nil
+      useWorktree: page.local && page.worktree ? true : nil,
+      mcpServerIds: mcpCatalog != nil ? selectedMcpIds : nil
     )
   }
 }

@@ -99,8 +99,16 @@ final class LoginDitherView: UIView, MTKViewDelegate {
     updatePlayback()
   }
 
+  /// Keep UI verification deterministic and avoid starving software-rendered
+  /// CI Simulators with a 60 fps Metal ray-march loop while AXe queries the tree.
+  private static let freezeForVerify = ProcessInfo.processInfo.arguments.contains("--ui-verify")
+
+  private var staticFrame: Bool {
+    UIAccessibility.isReduceMotionEnabled || Self.freezeForVerify
+  }
+
   private var animates: Bool {
-    window != nil && !UIAccessibility.isReduceMotionEnabled && UIApplication.shared.applicationState != .background
+    window != nil && !staticFrame && UIApplication.shared.applicationState != .background
   }
 
   private func updatePlayback() {
@@ -134,7 +142,7 @@ final class LoginDitherView: UIView, MTKViewDelegate {
     pointer.x += (pointer.targetX - pointer.x) * 0.05
     pointer.y += (pointer.targetY - pointer.y) * 0.05
     let reveal: Float
-    if UIAccessibility.isReduceMotionEnabled {
+    if staticFrame {
       reveal = 1
     } else {
       revealStarted = revealStarted ?? now

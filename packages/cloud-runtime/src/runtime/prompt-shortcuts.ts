@@ -91,7 +91,7 @@ export function shortcutAccess(
         stream,
         workspaceGrant,
         signal,
-        { cached: !fresh },
+        { cached: true },
       );
       const catalog = new PromptShortcutCatalog(flock);
       const entries = catalog
@@ -126,7 +126,7 @@ export function shortcutAccess(
       contentType: 'application/octet-stream',
     });
     if (!created.ok) throw new Error('shortcut_write_unknown');
-    return openSettings(stream, workspaceGrant, signal, { cached: false });
+    return openSettings(stream, workspaceGrant, signal, { cached: true });
   };
 
   const byName = (a: PromptShortcutIndexEntry, b: PromptShortcutIndexEntry) =>

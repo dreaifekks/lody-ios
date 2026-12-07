@@ -6,8 +6,13 @@ struct SessionComposerService {
   /// A nil project reads the workspace-wide options (plain chats have no catalog project).
   var options: @MainActor (_ workspaceId: String, _ projectId: String?) async throws -> CreationOptions
   var tier: @MainActor (_ workspaceId: String, _ userId: String) async -> String?
+  var cachedRoles: @MainActor (_ workspaceId: String) async -> [RuntimeContract.AgentRoleItem]? = { _ in nil }
   /// Agent Roles readable by this user (runtime `agentRoles` list).
   var roles: @MainActor (_ workspaceId: String) async throws -> [RuntimeContract.AgentRoleItem] = { _ in [] }
+  /// Workspace MCP server catalog and project defaults (runtime `mcpCatalog`).
+  var mcpCatalog: @MainActor (_ workspaceId: String) async throws -> RuntimeContract.McpCatalogResult = { _ in
+    .init(servers: [], projectDefaults: [:], synced: false)
+  }
   /// Asks the computer to probe an agent config the options list without a capability (the
   /// new-chat page's `creationOptions` with `agentConfigId`); the result arrives as changed options.
   var probe: @MainActor (_ workspaceId: String, _ projectId: String?, _ agentConfigId: String) async -> Void = { _, _, _ in }
@@ -29,11 +34,16 @@ struct SessionComposerService {
       guard let runtime = DataRuntime.current, runtime.workspace == workspaceId, runtime.userId == userId else { return nil }
       return await runtime.billing.entitlement(workspace: workspaceId, user: userId)?["effectivePlanTier"] as? String
     },
+    cachedRoles: { workspaceId in
+      guard !LodyUIVerify.enabled, let runtime = DataRuntime.current,
+            runtime.workspace == workspaceId, !runtime.userId.isEmpty else { return nil }
+      return await CreateSessionService.live.cachedRoles(runtime.userId, workspaceId)
+    },
     roles: { workspaceId in
-      guard !LodyUIVerify.enabled, let runtime = DataRuntime.current, runtime.workspace == workspaceId else { return [] }
-      return try await runtime.workspaceCall(RuntimeContract.Calls.AgentRoles.self) { workspace, userId in
-        .list(.init(workspaceId: workspace, userId: userId))
-      }.roles
+      try await CreateSessionService.live.roles(workspaceId)
+    },
+    mcpCatalog: { workspaceId in
+      try await CreateSessionService.live.mcpCatalog(workspaceId)
     },
     probe: { workspaceId, projectId, agentConfigId in
       guard let runtime = DataRuntime.current else { return }
@@ -65,9 +75,12 @@ final class SessionComposerModel {
   private(set) var agentAsset: String?
   private let service: SessionComposerService
   private var choice: ModelChoice
-  private var hydrated: Bool
+  private var hasInitialChoice: Bool
+  private var userEdited = false
   private var restored = ""
+  private var restoredPending: ModelChoice?
   private var snapshotChoice: ModelChoice?
+  private var latestTurnKey: String?
   private var capabilityKey: String?
   private(set) var capabilityTask: Task<Void, Never>?
   /// The last options read failed, or the runtime listed this conversation's computer before
@@ -92,16 +105,38 @@ final class SessionComposerModel {
   /// Readable Roles; nil until listed, and then no Role is claimed either way.
   private var roles: [RuntimeContract.AgentRoleItem]?
   private var rolesKey = ""
-  private var rolesTask: Task<Void, Never>?
+  private var rolesLoaded = false
+  private(set) var rolesTask: Task<Void, Never>?
   /// The Role picked in this composer; `.some(nil)` is an explicit None. Dropped once a newer
   /// turn lands (web fences its selection override by turn keys).
   private var pickedRole: String??
   /// The Role the latest turn ran as (runtime composer projection); `.some(nil)` after a None.
   private var durableRole: String??
+  /// Workspace MCP server catalog and project defaults; nil until loaded.
+  private(set) var mcpCatalog: RuntimeContract.McpCatalogResult?
+  private var mcpKey = ""
+  private var mcpLoaded = false
+  private(set) var mcpTask: Task<Void, Never>?
+  /// Persisted MCP server selection from the session composer projection; nil before any turn.
+  private var durableMcpIds: [String]?
+  /// User's explicit MCP selection edit in this composer; cleared when a newer turn lands.
+  private var pickedMcpIds: [String]?
+  private var isDraftTab = false
+  private var sessionProjectId: String?
+
+  private struct QueueEditRunConfigStash {
+    var choice: ModelChoice
+    var userEdited: Bool
+    var pickedRole: String??
+    var originalChoice: ModelChoice
+    var originalRole: String??
+  }
+  private var queueEditStash: QueueEditRunConfigStash?
+  var isQueueEditing: Bool { queueEditStash != nil }
 
   init(choice: ModelChoice?, service: SessionComposerService = .live) {
     self.choice = choice ?? ModelChoice()
-    hydrated = choice != nil
+    hasInitialChoice = choice != nil
     self.service = service
   }
 
@@ -109,36 +144,85 @@ final class SessionComposerModel {
     capabilityTask?.cancel()
     probeTask?.cancel()
     rolesTask?.cancel()
+    mcpTask?.cancel()
     tierTimer?.invalidate()
   }
 
-  var active: ModelChoice { hydrated ? choice : snapshotChoice ?? choice }
+  var active: ModelChoice {
+    if userEdited { return choice }
+    if let restoredPending { return restoredPending }
+    if let snapshotChoice { return snapshotChoice }
+    return choice
+  }
   var steerable: Bool { capability?.steer == true }
 
-  func hydrate(pending: OutboxRecord?, ready: Bool, snapshot: ModelChoice?, role: String??) {
+  func hydrate(
+    pending: OutboxRecord?,
+    ready: Bool,
+    snapshot: ModelChoice?,
+    role: String??,
+    mcpServerIds: [String]? = nil,
+    turnKey: String? = nil
+  ) {
     snapshotChoice = snapshot
+    // While editing a queued row in the composer, preserve the edit's own run-config scope.
+    if queueEditStash != nil {
+      if turnKey != latestTurnKey { latestTurnKey = turnKey }
+      if role != durableRole { durableRole = role }
+      if mcpServerIds != durableMcpIds { durableMcpIds = mcpServerIds }
+      return
+    }
+    if turnKey != latestTurnKey {
+      if latestTurnKey != nil || (userEdited && turnKey != nil) {
+        userEdited = false
+        hasInitialChoice = false
+        pickedRole = nil
+        pickedMcpIds = nil
+      }
+      latestTurnKey = turnKey
+    }
     if role != durableRole {
       durableRole = role
-      pickedRole = nil
+      if !userEdited { pickedRole = nil }
+    }
+    if mcpServerIds != durableMcpIds {
+      durableMcpIds = mcpServerIds
+      pickedMcpIds = nil
     }
     guard ready else { return }
-    if let pending {
-      guard restored != pending.sendId else { return }
-      restored = pending.sendId
-      hydrated = true
-      choice = pending.send["choice"].flatMap(Self.choice) ?? ModelChoice()
-      switch pending.send["agentRoleId"] {
-      case .string(let id)?: pickedRole = .some(id)
-      case .null?: pickedRole = .some(nil)
-      default: break
+    if let pending, !["accepted", "queued"].contains(pending.phase) {
+      if restored != pending.sendId {
+        restored = pending.sendId
+        userEdited = false
+        hasInitialChoice = false
+        if let rawChoice = pending.send["choice"], rawChoice.object?.isEmpty == false {
+          restoredPending = Self.choice(rawChoice)
+        } else {
+          restoredPending = nil
+        }
+        switch pending.send["agentRoleId"] {
+        case .string(let id)?: pickedRole = .some(id)
+        case .null?: pickedRole = .some(nil)
+        default: break
+        }
+        if case .array(let items)? = pending.send["mcpServerIds"] {
+          pickedMcpIds = items.compactMap(\.string)
+        }
       }
-    } else if !hydrated, let snapshot {
-      hydrated = true
-      choice = snapshot
+    } else {
+      if let pending, restored != pending.sendId {
+        restored = pending.sendId
+        userEdited = false
+        hasInitialChoice = false
+        pickedMcpIds = nil
+      }
+      restoredPending = nil
     }
   }
 
-  func load(workspaceId: String, projectId: String?, session: SessionItem) {
+  func load(workspaceId: String, projectId: String?, session: SessionItem, isDraftTab: Bool = false) {
+    self.isDraftTab = isDraftTab
+    self.sessionProjectId = session.projectId
     let key = [workspaceId, projectId ?? "", session.machineId, session.agentConfigId ?? "", session.cliType, session.agentType].joined(separator: "\n")
     guard key != capabilityKey else { return }
     agentAsset = LodyAgentIcon.asset(cliType: session.cliType, agentType: session.agentType)
@@ -152,6 +236,7 @@ final class SessionComposerModel {
     probed = false
     configuredName = session.agentConfigId.flatMap { service.configName(session.machineId, $0) }
     loadRoles(workspaceId)
+    loadMcp(workspaceId)
     // A plain chat's `<machine>:unassigned` project is not in the catalog: still load the
     // workspace's options, or the composer loses its model, reasoning and permission controls.
     guard !workspaceId.isEmpty, !session.cliType.isEmpty, !session.agentType.isEmpty else {
@@ -163,10 +248,30 @@ final class SessionComposerModel {
 
   /// The runtime reports changed creation options (a computer caught up, came online or the
   /// runtime became ready): read them again while the last read left this conversation's
-  /// capability or agent unlisted.
-  func optionsChanged() {
+  /// capability, agent or Role list incomplete. When `refreshRoles` is true (a machine stream
+  /// or presence changed), re-read Roles even after an earlier read so target availability
+  /// updates once the computer's stream catches up (matching `CreateSessionHostController`).
+  func optionsChanged(refreshRoles: Bool = false) {
+    if !rolesKey.isEmpty, refreshRoles || !rolesLoaded {
+      readRoles(rolesKey)
+    }
+    if !mcpLoaded, !mcpKey.isEmpty {
+      readMcp(mcpKey)
+    }
     guard let read = optionsRead, let key = capabilityKey else { return }
     readOptions(read, key: key, retry: true)
+  }
+
+  /// The workspace's Role rows changed: refresh the composer's Role list while keeping the last one on error.
+  func rolesChanged() {
+    guard !rolesKey.isEmpty else { return }
+    readRoles(rolesKey)
+  }
+
+  /// The workspace's MCP rows changed: refresh the composer's MCP catalog while keeping the last one on error.
+  func mcpCatalogChanged() {
+    guard !mcpKey.isEmpty else { return }
+    readMcp(mcpKey)
   }
 
   private func readOptions(_ read: OptionsRead, key: String, retry: Bool) {
@@ -212,14 +317,90 @@ final class SessionComposerModel {
     guard workspaceId != rolesKey else { return }
     rolesKey = workspaceId
     roles = nil
+    rolesLoaded = false
     rolesTask?.cancel()
     guard !workspaceId.isEmpty else { return }
+    readRoles(workspaceId)
+  }
+
+  private func readRoles(_ workspaceId: String) {
+    rolesTask?.cancel()
     let service = service
     rolesTask = Task { [weak self] in
+      if let self, self.roles == nil, let cached = await service.cachedRoles(workspaceId) {
+        guard !Task.isCancelled, self.rolesKey == workspaceId else { return }
+        if self.roles == nil {
+          self.roles = cached
+          self.changed?()
+        }
+      }
       guard let roles = try? await service.roles(workspaceId), let self, !Task.isCancelled, self.rolesKey == workspaceId else { return }
+      self.rolesLoaded = true
       self.roles = roles
       self.changed?()
     }
+  }
+
+  private func loadMcp(_ workspaceId: String) {
+    guard workspaceId != mcpKey else { return }
+    mcpKey = workspaceId
+    mcpCatalog = nil
+    mcpLoaded = false
+    mcpTask?.cancel()
+    guard !workspaceId.isEmpty else { return }
+    readMcp(workspaceId)
+  }
+
+  private func readMcp(_ workspaceId: String) {
+    mcpTask?.cancel()
+    let service = service
+    mcpTask = Task { [weak self] in
+      guard let catalog = try? await service.mcpCatalog(workspaceId), let self, !Task.isCancelled, self.mcpKey == workspaceId else { return }
+      self.mcpLoaded = true
+      self.mcpCatalog = catalog
+      self.changed?()
+    }
+  }
+
+  // MARK: MCP (web composer "+" menu)
+
+  var selectedMcpIds: [String] {
+    SessionMcpLogic.resolveSelected(
+      catalog: mcpCatalog,
+      override: pickedMcpIds,
+      persisted: durableMcpIds,
+      existingSession: !isDraftTab,
+      projectId: sessionProjectId
+    )
+  }
+
+  func setSelectedMcpIds(_ ids: [String]) {
+    pickedMcpIds = ids
+    changed?()
+  }
+
+  func mcpState(disabled: Bool) -> ChatComposerMcpState? {
+    guard let mcpCatalog, !mcpCatalog.servers.isEmpty else { return nil }
+    return ChatComposerMcpState(
+      servers: mcpCatalog.servers,
+      selectedIds: selectedMcpIds,
+      existingSession: !isDraftTab,
+      disabled: disabled
+    )
+  }
+
+  /// Explicit MCP server IDs to attach to the next turn, or nil to let the runtime resolve defaults/persisted selection.
+  var sendMcpServerIds: [String]? {
+    if pickedMcpIds != nil {
+      return selectedMcpIds
+    }
+    if isDraftTab {
+      return mcpCatalog != nil ? selectedMcpIds : nil
+    }
+    if durableMcpIds != nil {
+      return selectedMcpIds
+    }
+    return nil
   }
 
   // MARK: Roles (web session composer)
@@ -247,7 +428,7 @@ final class SessionComposerModel {
     }
     guard let item = roleItems.first(where: { $0.role.id == id }), item.unavailable == nil else { return }
     choice = SessionRoles.choice(applying: item, to: active, capability: capability)
-    hydrated = true
+    userEdited = true
     pickedRole = .some(id)
     changed?()
   }
@@ -284,20 +465,20 @@ final class SessionComposerModel {
       id: "agent", glyph: Self.agentGlyph(agentKind.cliType, agentKind.agentType),
       title: displayAgentName ?? text("create.row.selectAgent"), placeholder: displayAgentName == nil))
     guard let capability else { return rows }
-    let selectedModel = CreateLogic.selectedModelId(capability, value)
+    let selectedModelId = CreateLogic.selectedModelOptionId(capability, value)
+    let chosenEffort = CreateLogic.chosenEffort(capability, value)
     if !capability.models.isEmpty {
-      let current = capability.models.first { $0.id == selectedModel }
+      let current = capability.models.first { $0.id == selectedModelId }
       rows.append(CreatePicker(
         id: "model", glyph: .symbol("cpu"), title: CreateModelOptions.modelTitle(capability, value), placeholder: current == nil,
-        options: capability.models.map { CreateOption(id: $0.id, title: $0.name, selected: $0.id == selectedModel) },
+        options: capability.models.map { CreateOption(id: $0.id, title: $0.name, selected: $0.id == selectedModelId) },
         searchPlaceholder: text("create.context.searchModels")))
     }
-    let efforts = CreateLogic.effortsFor(capability, modelId: selectedModel)
-    let selectedEffort = CreateLogic.selectedEffort(capability, value)
+    let efforts = CreateLogic.effortsFor(capability, modelId: CreateLogic.chosenModelId(capability, value))
     if !efforts.isEmpty {
       rows.append(CreatePicker(
-        id: "effort", glyph: .symbol("brain"), title: CreateModelOptions.effortTitle(capability, value), placeholder: selectedEffort == nil,
-        options: efforts.map { CreateOption(id: $0, title: $0, selected: $0 == selectedEffort) }))
+        id: "effort", glyph: .symbol("brain"), title: CreateModelOptions.effortTitle(capability, value), placeholder: chosenEffort == nil,
+        options: efforts.map { CreateOption(id: $0, title: $0, selected: $0 == chosenEffort) }))
     }
     if let permission = CreateLogic.permissionMode(capability, value), !permission.options.isEmpty {
       let current = permission.options.first { $0.id == permission.value }
@@ -319,12 +500,12 @@ final class SessionComposerModel {
     switch row {
     case "role": selectRole(option == CreateSessionContext.roleNoneOption ? nil : option)
     case "model": change(["modelId": option, "effort": ""])
-    case "effort": change(["modelId": CreateLogic.selectedModelId(capability, active) ?? "", "effort": option])
+    case "effort": change(["modelId": CreateLogic.chosenModelId(capability, active) ?? "", "effort": option])
     case "permission": change(["permissionId": option])
     case "fast": change(["fast": option == CreateSessionContext.toggleOn])
     case "plan":
-      hydrated = true
       choice = CreateLogic.withPlanMode(capability, active, enabled: option == CreateSessionContext.toggleOn)
+      userEdited = true
       changed?()
     default: break
     }
@@ -373,18 +554,18 @@ final class SessionComposerModel {
 
   var optionsJSON: String {
     let value = active
-    let selectedModel = CreateLogic.selectedModelId(capability, value)
-    let selectedEffort = CreateLogic.selectedEffort(capability, value)
     let permission = CreateLogic.permissionMode(capability, value)
+    let chosenModel = CreateLogic.chosenModelId(capability, value)
+    let chosenEffort = CreateLogic.chosenEffort(capability, value)
     var options: [String: Any] = [
       "permissionId": permission?.value ?? "",
       "permissions": (permission?.options ?? []).map { ["id": $0.id, "title": $0.name, "description": $0.description ?? ""] },
-      "modelId": selectedModel ?? "",
-      "effort": selectedEffort ?? "",
-      "displayModelId": CreateLogic.resolvedModelId(capability, modelId: selectedModel) ?? "",
+      "modelId": chosenModel ?? "",
+      "effort": chosenEffort ?? "",
+      "displayModelId": CreateLogic.resolvedModelId(capability, value) ?? "",
       "displayEffort": CreateLogic.resolvedEffort(capability, value) ?? "",
       "models": (capability?.models ?? []).map { ["id": $0.id, "title": $0.name] },
-      "efforts": CreateLogic.effortsFor(capability, modelId: selectedModel).map { ["id": $0, "title": $0] },
+      "efforts": CreateLogic.effortsFor(capability, modelId: chosenModel).map { ["id": $0, "title": $0] },
     ]
     options["fast"] = CreateLogic.fastMode(capability, value)?.enabled
     options["agentAsset"] = agentAsset
@@ -397,19 +578,24 @@ final class SessionComposerModel {
   }
 
   func change(_ body: [String: Any]) {
-    hydrated = true
     choice = CreateLogic.applyingComposerChange(capability, active, body: body)
+    userEdited = true
     changed?()
   }
 
   var sendChoice: [String: OutboxValue] {
+    guard userEdited || hasInitialChoice else { return [:] }
+    return explicitSendChoice
+  }
+
+  var explicitSendChoice: [String: OutboxValue] {
     let value = active
-    let selectedModel = CreateLogic.selectedModelId(capability, value)
-    let effortConfigId = CreateLogic.effortOptionId(capability, modelId: selectedModel)
-    let selectedEffort = CreateLogic.selectedEffort(capability, value, effortOptionId: effortConfigId)
+    let chosenModel = CreateLogic.chosenModelId(capability, value)
+    let effortConfigId = CreateLogic.effortOptionId(capability, modelId: chosenModel)
+    let chosenEffort = CreateLogic.selectedEffort(capability, value, effortOptionId: effortConfigId)
     var result: [String: OutboxValue] = [:]
     let explicit = capability != nil
-    for (key, field) in [("modelId", selectedModel), ("effort", selectedEffort)] {
+    for (key, field) in [("modelId", chosenModel), ("effort", chosenEffort)] {
       if let field { result[key] = .string(field) } else if explicit { result[key] = .null }
     }
     if let mode = value.modeId { result["modeId"] = .string(mode) }
@@ -438,5 +624,141 @@ final class SessionComposerModel {
   static func choice(_ value: OutboxValue) -> ModelChoice? {
     guard let data = try? JSONEncoder().encode(value) else { return nil }
     return try? JSONDecoder().decode(ModelChoice.self, from: data)
+  }
+
+  // MARK: Queue edit run-config scope
+
+  func beginQueueEdit(runConfig: QueuedMessageRunConfig?) {
+    let baseChoice = Self.modelChoice(from: runConfig, fallback: active)
+    let baseRole: String??
+    if let runConfig, runConfig.hasAgentRoleId {
+      baseRole = .some(runConfig.agentRoleId)
+    } else {
+      baseRole = pickedRole ?? durableRole
+    }
+    if queueEditStash == nil {
+      queueEditStash = QueueEditRunConfigStash(
+        choice: choice,
+        userEdited: userEdited,
+        pickedRole: pickedRole,
+        originalChoice: baseChoice,
+        originalRole: baseRole
+      )
+    } else {
+      queueEditStash?.originalChoice = baseChoice
+      queueEditStash?.originalRole = baseRole
+    }
+    choice = baseChoice
+    userEdited = true
+    pickedRole = baseRole
+    changed?()
+  }
+
+  func endQueueEdit() {
+    guard let stash = queueEditStash else { return }
+    queueEditStash = nil
+    choice = stash.choice
+    userEdited = stash.userEdited
+    pickedRole = stash.pickedRole
+    changed?()
+  }
+
+  var queueEditConfigChanged: Bool {
+    guard let stash = queueEditStash else { return false }
+    if choice != stash.originalChoice { return true }
+    let origRole = stash.originalRole.flatMap { $0 }
+    let curRole = pickedRole.flatMap { $0 }
+    return origRole != curRole
+  }
+
+  func queueEditRunConfigPayload() -> [String: Any] {
+    var payload: [String: Any] = [:]
+    let value = active
+    let chosenModel = CreateLogic.chosenModelId(capability, value)
+    let chosenEffort = CreateLogic.chosenEffort(capability, value)
+    if let chosenModel { payload["modelId"] = chosenModel }
+    else if capability != nil { payload["modelId"] = NSNull() }
+    if let chosenEffort { payload["reasoningEffort"] = chosenEffort }
+    else if capability != nil { payload["reasoningEffort"] = NSNull() }
+    if let effortId = CreateLogic.effortOptionId(capability, modelId: chosenModel) {
+      payload["reasoningEffortConfigId"] = effortId
+    }
+    if let mode = value.modeId { payload["modeId"] = mode }
+    if let values = value.configOptionValues {
+      payload["configOptionValues"] = values.mapValues { config -> Any in
+        switch config {
+        case .string(let text): return text
+        case .bool(let flag): return flag
+        }
+      }
+    }
+    if let pickedRole {
+      if let id = pickedRole {
+        payload["agentRoleId"] = id
+      } else {
+        payload["agentRoleId"] = NSNull()
+      }
+    }
+    return payload
+  }
+
+  func describeQueuedRunConfig(_ runConfig: QueuedMessageRunConfig?) -> DescribedQueuedRunConfig {
+    let frozenChoice = Self.modelChoice(from: runConfig, fallback: active)
+    let modelId = CreateLogic.resolvedModelId(capability, frozenChoice) ?? runConfig?.modelId
+    let modelLabel: String?
+    if let modelId, let matched = capability?.models.first(where: { $0.id == modelId }) {
+      modelLabel = matched.name
+    } else {
+      modelLabel = modelId
+    }
+    let reasoningLabel = CreateLogic.resolvedEffort(capability, frozenChoice) ?? runConfig?.effort
+    let modeLabel: String?
+    if let modeId = runConfig?.modeId {
+      if let permission = CreateLogic.permissionMode(capability, frozenChoice),
+         let option = permission.options.first(where: { $0.id == modeId }) {
+        modeLabel = option.name
+      } else {
+        modeLabel = modeId
+      }
+    } else {
+      modeLabel = nil
+    }
+    let roleName: String?
+    if let explicitName = runConfig?.agentRoleName, !explicitName.isEmpty {
+      roleName = explicitName
+    } else if let roleId = runConfig?.agentRoleId,
+              let item = roleItems.first(where: { $0.role.id == roleId }) {
+      roleName = item.role.name
+    } else {
+      roleName = nil
+    }
+    let planOn = CreateLogic.planMode(capability, frozenChoice)?.enabled == true
+    let fastOn = CreateLogic.fastMode(capability, frozenChoice)?.enabled == true
+    return DescribedQueuedRunConfig(
+      agentLabel: displayAgentName,
+      roleName: roleName,
+      modelLabel: modelLabel,
+      reasoningLabel: reasoningLabel,
+      modeLabel: modeLabel,
+      planOn: planOn,
+      fastOn: fastOn
+    )
+  }
+
+  private static func modelChoice(from runConfig: QueuedMessageRunConfig?, fallback: ModelChoice) -> ModelChoice {
+    guard let runConfig else { return fallback }
+    var values: [String: ConfigValue] = fallback.configOptionValues ?? [:]
+    for (key, text) in runConfig.configOptionValues {
+      values[key] = .string(text)
+    }
+    for (key, flag) in runConfig.configOptionBools {
+      values[key] = .bool(flag)
+    }
+    return ModelChoice(
+      modelId: runConfig.modelId ?? fallback.modelId,
+      effort: runConfig.effort ?? fallback.effort,
+      modeId: runConfig.modeId ?? fallback.modeId,
+      configOptionValues: values.isEmpty ? nil : values
+    )
   }
 }

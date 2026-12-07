@@ -27,6 +27,7 @@ import UIKit.UIGestureRecognizerSubclass
   }
   var displayCornerRadius: CGFloat { device?.bodyCornerRadius ?? 12 }
   var android: Bool { source?.android == true }
+  var hasActiveConnection: Bool { transport != nil || fixtureTimer != nil }
 
   static func shared(_ json: String) -> SimulatorStreamView? {
     guard let source = try? JSONDecoder().decode(Source.self, from: Data(json.utf8)),
@@ -87,12 +88,28 @@ import UIKit.UIGestureRecognizerSubclass
     let center = NotificationCenter.default
     observers = [
       center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
-        MainActor.assumeIsolated { self?.disconnect() }
+        MainActor.assumeIsolated { self?.handleDidEnterBackground() }
       },
       center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
-        MainActor.assumeIsolated { self?.connect() }
+        MainActor.assumeIsolated { self?.handleWillEnterForeground() }
       },
     ]
+  }
+
+  func handleDidEnterBackground() {
+    disconnect()
+  }
+
+  func handleWillEnterForeground() {
+    guard window != nil else { return }
+    connect()
+  }
+
+  override func didMoveToWindow() {
+    super.didMoveToWindow()
+    if window != nil, UIApplication.shared.applicationState != .background {
+      connect()
+    }
   }
 
   @available(*, unavailable)

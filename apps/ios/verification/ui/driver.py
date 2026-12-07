@@ -29,8 +29,20 @@ def axe_session_dead(error):
     """AXe's XCTest session can die mid-run; creating or restoring it is retryable."""
     if isinstance(error, subprocess.TimeoutExpired):
         return True
-    message = str(error).casefold()
-    return 'remote automation session' in message or 'accessibility automation' in message
+    output = getattr(error, 'output', None) or ''
+    if isinstance(output, bytes):
+        output = output.decode('utf-8', errors='replace')
+    message = f'{output}\n{error}'.casefold()
+    if 'no accessibility element matched' in message:
+        return False
+    return (
+        'remote automation session' in message
+        or 'accessibility automation' in message
+        or 'timed out' in message
+        or 'testmanagerd' in message
+        or 'failed to describe' in message
+        or 'xpc' in message
+    )
 
 
 def restart_accessibility(udid):
@@ -80,9 +92,11 @@ class UI:
         self.udid, self.output = udid, Path(output)
         self.output.mkdir(parents=True, exist_ok=True)
         self._axe_ready = False
+        self._last_raw_state = None
 
     def open_case(self, preview):
         """Enter an offline Debug action without depending on the menu's scroll position."""
+        self._last_raw_state = None
         query = urlencode({'verifyCase': preview, 'request': time.monotonic_ns()})
         subprocess.run(['xcrun', 'simctl', 'openurl', self.udid, f'lody:///debug?{query}'],
                        check=True, timeout=30, capture_output=True)
@@ -90,8 +104,11 @@ class UI:
     def invalidate_axe(self):
         """Forget the XCTest session after terminate/relaunch so the next describe retries."""
         self._axe_ready = False
+        self._last_raw_state = None
 
     def axe(self, *args, timeout=20, recover=True):
+        if args and args[0] != 'describe-ui':
+            self._last_raw_state = None
         if args and args[0] == 'type':
             args = ('batch', '--type-submission', 'composite', '--step', shlex.join(args))
         # AXe's automatic style sends a simulator tapAt, which a focused Lexical input's keyboard session can swallow; fingers are down/up.
@@ -120,7 +137,7 @@ class UI:
                 if not recover or not axe_session_dead(error) or time.monotonic() >= deadline:
                     raise
                 self._axe_ready = False
-                if isinstance(error, subprocess.TimeoutExpired):
+                if isinstance(error, (subprocess.TimeoutExpired, subprocess.CalledProcessError)):
                     restart_accessibility(self.udid)
                 time.sleep(2)
 
@@ -135,6 +152,14 @@ class UI:
             self.axe('touch', *point, '--down')
         finally:
             self.axe('touch', *point, '--up')
+
+    def tap_frame(self, frame, post_delay='.2', tap_style=None):
+        x = frame['x'] + frame['width'] / 2
+        y = frame['y'] + frame['height'] / 2
+        args = ['tap', '-x', str(x), '-y', str(y), '--post-delay', post_delay]
+        if tap_style is not None:
+            args += ['--tap-style', tap_style]
+        self.axe(*args)
 
     def restore_software_keyboard(self):
         """Undo AXe composite typing's simulated hardware-keyboard attachment.
@@ -274,17 +299,21 @@ class UI:
                 provider.stdout.close()
                 provider.stderr.close()
 
+    @staticmethod
+    def _walk(node):
+        if isinstance(node, dict):
+            yield node
+            for child in node.get('children', []):
+                yield from UI._walk(child)
+        elif isinstance(node, list):
+            for child in node:
+                yield from UI._walk(child)
+
     def state(self):
-        def walk(node):
-            if isinstance(node, dict):
-                yield node
-                for child in node.get('children', []):
-                    yield from walk(child)
-            elif isinstance(node, list):
-                for child in node:
-                    yield from walk(child)
         def describe():
-            return list(walk(json.loads(self.axe('describe-ui', timeout=30 if not self._axe_ready else 20))))
+            raw = self.axe('describe-ui', timeout=30)
+            self._last_raw_state = raw
+            return list(self._walk(json.loads(raw)))
         if self._axe_ready:
             try:
                 return describe()
@@ -342,6 +371,9 @@ class UI:
                 if attempt:
                     raise
 
-    def capture(self, name):
+    def capture(self, name, reuse_state=False):
         self.screenshot(name)
-        (self.output / f'{name}.json').write_text(self.axe('describe-ui'))
+        raw = self._last_raw_state if reuse_state and self._last_raw_state is not None else self.axe('describe-ui', timeout=30)
+        self._last_raw_state = raw
+        (self.output / f'{name}.json').write_text(raw)
+        return list(self._walk(json.loads(raw)))

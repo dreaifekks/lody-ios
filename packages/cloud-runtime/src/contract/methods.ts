@@ -51,6 +51,8 @@ import {
   ScheduleDetailParams,
   SchedulesParams,
   SchedulesResult,
+  SessionLiveStatusParams,
+  SessionLiveStatusResult,
 } from './schedules.ts';
 import {
   OpenSessionParams,
@@ -64,6 +66,8 @@ import {
   AgentProvidersResult,
   AgentRoleSnapshot,
   AgentRolesParams,
+  McpCatalogParams,
+  McpCatalogResult,
   RemoteSettingsParams,
   RemoteSettingsResult,
 } from './settings.ts';
@@ -81,6 +85,7 @@ import {
   SessionTraceEvent,
 } from './session-events.ts';
 import { PromptShortcutsParams, PromptShortcutsResult } from './shortcuts.ts';
+import { RepoStorageParams, RepoStorageResult } from './repo-storage.ts';
 import {
   DiagnosticEvent,
   MachinePresence,
@@ -107,16 +112,35 @@ import {
   StatusViewCommandResult,
 } from './status-view.ts';
 import {
+  TodayAppendSessionParams,
+  TodayAppendSessionResult,
+  TodayClosePageParams,
+  TodayCommandParams,
+  TodayCommandResult,
+  TodayDatesChangedEvent,
+  TodayExtractParams,
+  TodayExtractResult,
+  TodayGetSubtreeParams,
+  TodayListDatesParams,
+  TodayListDatesResult,
+  TodayOpenPageParams,
+  TodayPageSnapshotPayload,
+  TodaySubtreePayload,
+} from './today.ts';
+import {
   ConfirmSessionTurnParams,
   ConfirmSessionTurnResult,
   ConfirmSessionCreationParams,
   ConfirmSessionCreationResult,
   ArchiveSessionParams,
   SetTabClosedParams,
+  UnlinkPullRequestParams,
   CheckTurnQuotaParams,
   CheckTurnQuotaResult,
   ControlTurnParams,
   ControlTurnResult,
+  ManageMessageQueueParams,
+  ManageMessageQueueResult,
   CreateSessionParams,
   CreateTabParams,
   ForkSessionParams,
@@ -129,8 +153,11 @@ import {
   EditSessionParams,
   EditSessionResult,
   MarkSessionReadParams,
+  MarkSessionUnreadParams,
   PinSessionParams,
   RenameSessionParams,
+  GenerateSessionTitleParams,
+  GenerateSessionTitleResult,
   SetSessionOwnerParams,
   SessionWorkspacePathParams,
   SessionWorkspacePathResult,
@@ -152,6 +179,7 @@ export type { Grant } from './core.ts';
 export type {
   CheckTurnQuotaResult,
   ControlTurnResult,
+  ManageMessageQueueResult,
   CreateSessionResult,
   EditSessionResult,
   SendTurnResult,
@@ -159,6 +187,7 @@ export type {
 } from './sessions.ts';
 export type { CreationOptions } from './projects.ts';
 export type { SessionRuntimeEvent, SessionTrace } from './session-events.ts';
+export type { RepoStorageParams, RepoStorageResult } from './repo-storage.ts';
 export type { ShareRequestParams } from './sharing.ts';
 
 export type CallSpec = {
@@ -260,6 +289,11 @@ export const runtimeCalls = {
     result: AgentRoleSnapshot,
     timeoutMs: 45_000,
   },
+  mcpCatalog: {
+    params: McpCatalogParams,
+    result: McpCatalogResult,
+    timeoutMs: 45_000,
+  },
   mentionCatalog: {
     params: MentionCatalogParams,
     result: MentionCatalog,
@@ -289,6 +323,11 @@ export const runtimeCalls = {
     params: ScheduleCommandParams,
     result: ScheduleCommandResult,
     timeoutMs: 70_000,
+  },
+  sessionLiveStatus: {
+    params: SessionLiveStatusParams,
+    result: SessionLiveStatusResult,
+    timeoutMs: 15_000,
   },
   localProjects: {
     params: LocalProjectsParams,
@@ -363,6 +402,11 @@ export const runtimeCalls = {
     result: Empty,
     timeoutMs: 45_000,
   },
+  unlinkPullRequest: {
+    params: UnlinkPullRequestParams,
+    result: Empty,
+    timeoutMs: 45_000,
+  },
   pinSession: { params: PinSessionParams, result: Empty, timeoutMs: 45_000 },
   statusViewCommand: {
     params: StatusViewCommandParams,
@@ -379,10 +423,20 @@ export const runtimeCalls = {
     result: Empty,
     timeoutMs: 45_000,
   },
+  markSessionUnread: {
+    params: MarkSessionUnreadParams,
+    result: Empty,
+    timeoutMs: 45_000,
+  },
   renameSession: {
     params: RenameSessionParams,
     result: Empty,
     timeoutMs: 45_000,
+  },
+  generateSessionTitle: {
+    params: GenerateSessionTitleParams,
+    result: GenerateSessionTitleResult,
+    timeoutMs: 70_000,
   },
   setSessionOwner: {
     params: SetSessionOwnerParams,
@@ -412,7 +466,7 @@ export const runtimeCalls = {
   sendTurn: {
     params: SendTurnParams,
     result: SendTurnResult,
-    timeoutMs: 45_000,
+    timeoutMs: 90_000,
   },
   forkSession: {
     params: ForkSessionParams,
@@ -427,7 +481,7 @@ export const runtimeCalls = {
   retryPendingInput: {
     params: ForgetPendingInputParams,
     result: RetryPendingInputResult,
-    timeoutMs: 30_000,
+    timeoutMs: 60_000,
   },
   forgetPendingInput: {
     params: ForgetPendingInputParams,
@@ -438,6 +492,11 @@ export const runtimeCalls = {
     params: ControlTurnParams,
     result: ControlTurnResult,
     timeoutMs: 45_000,
+  },
+  manageMessageQueue: {
+    params: ManageMessageQueueParams,
+    result: ManageMessageQueueResult,
+    timeoutMs: 90_000,
   },
   respondPermission: {
     params: RespondPermissionParams,
@@ -459,6 +518,46 @@ export const runtimeCalls = {
     result: ProbeSchemaReport,
     timeoutMs: 45_000,
   },
+  todayListDates: {
+    params: TodayListDatesParams,
+    result: TodayListDatesResult,
+    timeoutMs: 15_000,
+  },
+  todayOpenPage: {
+    params: TodayOpenPageParams,
+    result: TodayPageSnapshotPayload,
+    timeoutMs: 30_000,
+  },
+  todayClosePage: {
+    params: TodayClosePageParams,
+    result: Empty,
+    timeoutMs: 10_000,
+  },
+  todayCloseAll: {
+    params: Empty,
+    result: Empty,
+    timeoutMs: 10_000,
+  },
+  todayGetSubtree: {
+    params: TodayGetSubtreeParams,
+    result: TodaySubtreePayload,
+    timeoutMs: 15_000,
+  },
+  todayCommand: {
+    params: TodayCommandParams,
+    result: TodayCommandResult,
+    timeoutMs: 15_000,
+  },
+  todayExtract: {
+    params: TodayExtractParams,
+    result: TodayExtractResult,
+    timeoutMs: 15_000,
+  },
+  todayAppendSession: {
+    params: TodayAppendSessionParams,
+    result: TodayAppendSessionResult,
+    timeoutMs: 30_000,
+  },
 } satisfies Record<string, CallSpec>;
 
 export const hostCalls = {
@@ -473,6 +572,11 @@ export const hostCalls = {
     result: ShareRequestResult,
     timeoutMs: 65_000,
   },
+  repoStorage: {
+    params: RepoStorageParams,
+    result: RepoStorageResult,
+    timeoutMs: 15_000,
+  },
 } satisfies Record<string, CallSpec>;
 
 export const runtimeEvents = {
@@ -483,6 +587,7 @@ export const runtimeEvents = {
     .object({ machineId: z.string() })
     .meta({ id: 'AgentProvidersChangedEvent' }),
   agentRolesChanged: Empty,
+  mcpCatalogChanged: Empty,
   catalog: CatalogEvent,
   shareProgress: ShareProgressEvent,
   creationOptionsChanged: Empty,
@@ -493,5 +598,7 @@ export const runtimeEvents = {
   session: SessionEvent,
   sessionCache: SessionCacheEvent,
   sessionTrace: SessionTraceEvent,
+  todayPageUpdated: TodayPageSnapshotPayload,
+  todayDatesChanged: TodayDatesChangedEvent,
   diagnostic: DiagnosticEvent,
 } satisfies Record<string, z.ZodType>;

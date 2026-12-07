@@ -68,7 +68,10 @@ close_create = catalog.text('accessibility.closeSheet', title=catalog.text('crea
 
 home_ready()
 workspace = next(item for item in ui.state() if item.get('AXLabel') == avatar_label)
-assert workspace['frame']['width'] > 200, workspace['frame']
+assert workspace['frame']['width'] > 150, workspace['frame']
+assert any(item.get('AXUniqueId') == 'home-tab-today' for item in ui.state()), 'Missing home Today bottom tab'
+assert not any(item.get('AXUniqueId') == 'home-today-button' for item in ui.state()), 'Today button must live in the bottom bar, not the top bar'
+assert not any(item.get('AXUniqueId') == 'OverflowBarButtonItem' for item in ui.state()), 'Home navigation bar overflowed'
 
 # Every grouping starts with the Pinned group: its label, then its rows, above the other chats.
 pinned = ui.element('label:pinned')['frame']

@@ -10,6 +10,16 @@ struct SessionPullRequest: Decodable, Equatable, Sendable {
   var merge: String? = nil
 }
 
+/// A PR link the computer has not associated yet (web `SessionPullRequestLinkListItem` pending):
+/// `checking` until GitHub confirms it, `unreadable` when the computer's GitHub account could not
+/// read it, `unsupported` for a provider Lody does not read.
+struct SessionPullRequestLink: Decodable, Equatable, Sendable {
+  var url: String
+  var repository: String?
+  var number: Int?
+  var reason: String
+}
+
 /// One repository or folder of a Project group conversation, in placement order.
 struct SessionProjectMember: Decodable, Equatable, Sendable {
   var id: String
@@ -74,6 +84,10 @@ struct SessionItem: Equatable, Sendable {
   var lastHandledUserMsgId: String?
   /// Latest user turn that ended in failure (session meta `lastFailedUserMsgId`).
   var lastFailedUserMsgId: String?
+  /// Latest failed user turn acknowledged in the foreground (session meta `lastSeenFailedUserMsgId`).
+  var lastSeenFailedUserMsgId: String?
+  /// Device-local seen failed turn watermark overlaid from `LocalStore`.
+  var localSeenFailedUserMsgId: String?
   var branchName: String?
   /// Web `session.baseBranch || project.branch`; the Copy menu offers it beside a different current branch.
   var baseBranch: String?
@@ -86,6 +100,8 @@ struct SessionItem: Equatable, Sendable {
   var agentType = ""
   var resume: String?
   var pullRequests: [SessionPullRequest] = []
+  /// Linked PRs not yet associated, in link order (runtime `pullRequestLinks`).
+  var pullRequestLinks: [SessionPullRequestLink] = []
   var iosSimulatorPreviewRequestId: String?
   var androidEmulatorPreviewRequestId: String?
   /// Uncommitted changes / local commits the remote lacks (the action bar's Commit & Push).
@@ -108,11 +124,22 @@ struct SessionItem: Equatable, Sendable {
 }
 
 extension SessionItem {
-  /// The latest finished turn failed: web `hasFailedLatestTurn`. A later handled or canceled
-  /// turn moves `lastHandledUserMsgId` on, which retires the marker.
+  /// The latest finished turn failed and has not been closed, archived, or viewed yet
+  /// (web `hasUnseenFailedLatestTurn`). A later handled or canceled turn moves
+  /// `lastHandledUserMsgId` on, and viewing writes `lastSeenFailedUserMsgId`.
   var latestTurnFailed: Bool {
-    guard let failed = lastFailedUserMsgId else { return false }
-    return failed == lastHandledUserMsgId
+    guard !isTabClosed, !archived, let failed = lastFailedUserMsgId else { return false }
+    guard failed == lastHandledUserMsgId else { return false }
+    return lastSeenFailedUserMsgId != failed && localSeenFailedUserMsgId != failed
+  }
+}
+
+extension SessionItem {
+  /// Offline fixtures only: what the catalog shows once the runtime has written the unlink.
+  mutating func unlinkPullRequest(_ url: String) {
+    let key = url.lowercased()
+    pullRequests.removeAll { ($0.url ?? "").lowercased() == key }
+    pullRequestLinks.removeAll { $0.url.lowercased() == key }
   }
 }
 
@@ -128,8 +155,8 @@ extension SessionItem: Decodable {
   private enum CodingKeys: String, CodingKey {
     case id, title, status, isTabClosed, archived, pinned, projectId, createdAt, openedBySessionId, openedByRootSessionId
     case childSessionPlacement, parentSessionId, lastMessageAt, lastReadAt, lastRunningSeen, awaitingUserSince, branchName, baseBranch, lastModel, diff, machineId
-    case lastHandledUserMsgId, lastFailedUserMsgId
-    case cliType, agentType, resume, pullRequests, iosSimulatorPreviewRequestId, androidEmulatorPreviewRequestId, userId, agentConfigId
+    case lastHandledUserMsgId, lastFailedUserMsgId, lastSeenFailedUserMsgId
+    case cliType, agentType, resume, pullRequests, pullRequestLinks, iosSimulatorPreviewRequestId, androidEmulatorPreviewRequestId, userId, agentConfigId
     case workspaceDirty, workspaceUnpushed, projectRun
   }
 
@@ -168,6 +195,7 @@ extension SessionItem: Decodable {
     awaitingUserSince = value(.awaitingUserSince)
     lastHandledUserMsgId = present(value(.lastHandledUserMsgId))
     lastFailedUserMsgId = present(value(.lastFailedUserMsgId))
+    lastSeenFailedUserMsgId = present(value(.lastSeenFailedUserMsgId))
     branchName = present(value(.branchName))
     baseBranch = present(value(.baseBranch))
     machineId = value(.machineId) ?? ""
@@ -175,6 +203,7 @@ extension SessionItem: Decodable {
     agentType = value(.agentType) ?? ""
     resume = present(value(.resume))
     pullRequests = value(.pullRequests) ?? []
+    pullRequestLinks = value(.pullRequestLinks) ?? []
     iosSimulatorPreviewRequestId = present(value(.iosSimulatorPreviewRequestId))
     androidEmulatorPreviewRequestId = present(value(.androidEmulatorPreviewRequestId))
     workspaceDirty = value(.workspaceDirty) ?? false
@@ -264,12 +293,17 @@ struct SessionCatalog: Equatable, Sendable {
     (machineCapabilities[machineId]?["previewStopProcess"] ?? 0) >= 1
   }
 
-  func viewed(_ views: [String: Double]) -> SessionCatalog {
-    guard !views.isEmpty else { return self }
+  func viewed(_ views: [String: Double], seenFailures: [String: String] = [:]) -> SessionCatalog {
+    guard !views.isEmpty || !seenFailures.isEmpty else { return self }
     var next = self
     next.sessions = sessions.map { session in
       var session = session
-      session.lastViewedMessageAt = views[session.id]
+      if let viewedAt = views[session.id] {
+        session.lastViewedMessageAt = viewedAt
+      }
+      if let seenFailed = seenFailures[session.id] {
+        session.localSeenFailedUserMsgId = seenFailed
+      }
       return session
     }
     return next

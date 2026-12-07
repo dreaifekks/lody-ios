@@ -50,6 +50,18 @@ export type PullRequestReference = {
   merge?: 'c' | 'b' | 'd' | 'h' | 'u';
 };
 
+/**
+ * A PR link the machine has not associated yet (Lody `SessionPullRequestLinkListItem`
+ * `pending`): `checking` until GitHub confirms it, `unreadable` when the machine's GitHub
+ * account could not read it, `unsupported` for a provider Lody does not read.
+ */
+export type PullRequestLink = {
+  url: string;
+  repository?: string;
+  number?: number;
+  reason: 'checking' | 'unreadable' | 'unsupported';
+};
+
 // Transient presentation params stay in memory, including these service actions.
 export type PullRequestActions = {
   openGitHub: (url?: string) => void;

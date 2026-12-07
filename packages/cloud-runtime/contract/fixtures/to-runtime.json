@@ -132,7 +132,8 @@
     "payload": {
       "ids": ["session-1", "session-2"],
       "current": "session-1",
-      "reserved": ["session-2"]
+      "reserved": ["session-2"],
+      "historyAnchorId": "turn-1"
     }
   },
   {
@@ -164,7 +165,8 @@
     "id": "req-open",
     "method": "openSession",
     "payload": {
-      "sessionId": "session-1"
+      "sessionId": "session-1",
+      "historyAnchorId": "turn-1"
     }
   },
   {
@@ -748,6 +750,64 @@
     "kind": "request",
     "id": "req-snooze-presets",
     "method": "snoozePresets",
+    "payload": {}
+  },
+  {
+    "v": 1,
+    "gen": 3,
+    "kind": "request",
+    "id": "req-mark-unread",
+    "method": "markSessionUnread",
+    "payload": {
+      "workspaceId": "workspace-1",
+      "sessionId": "session-1"
+    }
+  },
+  {
+    "v": 1,
+    "gen": 3,
+    "kind": "request",
+    "id": "req-today-list",
+    "method": "todayListDates",
+    "payload": {
+      "workspaceId": "workspace-1",
+      "userId": "user-1"
+    }
+  },
+  {
+    "v": 1,
+    "gen": 3,
+    "kind": "request",
+    "id": "req-today-open",
+    "method": "todayOpenPage",
+    "payload": {
+      "workspaceId": "workspace-1",
+      "userId": "user-1",
+      "date": "2026-11-29"
+    }
+  },
+  {
+    "v": 1,
+    "gen": 3,
+    "kind": "request",
+    "id": "req-today-command",
+    "method": "todayCommand",
+    "payload": {
+      "workspaceId": "workspace-1",
+      "userId": "user-1",
+      "date": "2026-11-29",
+      "command": {
+        "type": "insertFirst",
+        "text": "Plan release"
+      }
+    }
+  },
+  {
+    "v": 1,
+    "gen": 3,
+    "kind": "request",
+    "id": "req-today-close-all",
+    "method": "todayCloseAll",
     "payload": {}
   }
 ]

@@ -17,11 +17,16 @@ enum LodyAgentIcon {
     "devin", "dimcode", "factory-droid", "fast-agent", "gemini", "github-copilot-cli", "glm-acp-agent", "glm",
     "goose", "grok", "harn", "junie", "kilo", "kimchi", "kimi", "mimo", "minimax-code", "minimax", "minion-code",
     "mistral-vibe", "nova", "openai", "opencode-v2", "opencode", "pi-acp", "poolside", "qoder", "qwen-code",
-    "reasonix", "sigit", "stakpak",
+    "reasonix", "sigit", "sorbet", "stakpak",
   ]
   /// Agent types whose mark has another name (web `AgentIcon`'s special cases).
   private static let agentAliases: [String: String] = [
-    "claude-p": "claude", "claude-code": "claude", "kimi-code": "kimi", "grok-build": "grok", "pi": "pi-acp",
+    "claude-p": "claude",
+    "claude-code": "claude",
+    "kimi-code": "kimi",
+    "grok-build": "grok",
+    "pi": "pi-acp",
+    "antigravity": "antigravity-acp",
   ]
   /// Brand words in model ids / names → mark.
   private static let modelKinds: Set<String> = [
@@ -53,6 +58,7 @@ enum LodyAgentIcon {
     "antigravity-acp": "Antigravity",
     "auggie": "Auggie",
     "autohand": "Autohand",
+    "bub": "Bub",
     "claude": "Claude Code",
     "claude-code": "Claude Code",
     "claude-p": "Claude Code",
@@ -64,6 +70,7 @@ enum LodyAgentIcon {
     "deepagents": "DeepAgents",
     "deepseek": "DeepSeek",
     "devin": "Devin",
+    "dimcode": "Dimcode",
     "factory-droid": "Factory Droid",
     "fast-agent": "Fast Agent",
     "gemini": "Gemini",
@@ -89,6 +96,7 @@ enum LodyAgentIcon {
     "poolside": "Poolside",
     "qoder": "Qoder",
     "qwen-code": "Qwen Code",
+    "sorbet": "Lody Agent",
     "stakpak": "Stakpak",
   ]
 
@@ -120,6 +128,28 @@ enum LodyAgentIcon {
   static func asset(cliType: String?, agentType: String?) -> String? {
     if case .asset(let name) = mark(cliType: cliType, agentType: agentType) { return name }
     return nil
+  }
+
+  /// Normalized Live Activity logo kind for an agent type (`LodyWidgetAppearance`).
+  static func liveActivityLogoKind(for agentType: String) -> String {
+    switch agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "claude-p", "claude-code":
+      return "claude"
+    case "antigravity-acp":
+      return "antigravity"
+    case "kimi-code":
+      return "kimi"
+    case "grok-build":
+      return "grok"
+    case "pi-acp":
+      return "pi"
+    case "minimax-code":
+      return "minimax"
+    case "glm-acp-agent":
+      return "glm"
+    case let value:
+      return value
+    }
   }
 
   /// A model's brand from its id or display name ("claude-opus-4", "GPT-5"); nil when unknown.

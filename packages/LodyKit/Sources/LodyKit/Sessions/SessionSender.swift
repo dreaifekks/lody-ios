@@ -60,6 +60,7 @@ final class SessionSender {
 
   var awaitingReply: Bool {
     guard let record, record.creation == nil else { return false }
+    if record.phase == "accepted", record.send["rpcAccepted"] == .bool(false) { return false }
     return ["accepted", "uploaded"].contains(record.phase)
   }
 
@@ -78,6 +79,7 @@ final class SessionSender {
     send["status"] = .string(String(localized: String.LocalizationValue(OutboxForeground.statusKey(record.send, live: live)), bundle: .lody))
     send["reconnect"] = .bool(phase == "waiting" && !live)
     send["failed"] = .bool(phase == "failed")
+    send["reconciling"] = .bool(inflight.isReconciling(sessionId))
     return Self.encode(.object(send))
   }
 
@@ -87,7 +89,7 @@ final class SessionSender {
     settle()
   }
 
-  func submit(_ event: [String: Any], choice: [String: OutboxValue], role: OutboxValue? = nil) {
+  func submit(_ event: [String: Any], choice: [String: OutboxValue], role: OutboxValue? = nil, mcpServerIds: [String]? = nil) {
     let current = record
     guard let store, ready, !dispatching, !sending, !inputs.context.overflow, inputs.session?.archived != true,
           !inputs.userId.isEmpty, let session = inputs.session?.outboxValue ?? current?.session,
@@ -103,6 +105,9 @@ final class SessionSender {
     send["choice"] = .object(choice)
     // The turn's Agent Role (web session composer); absent inherits the latest turn's.
     send["agentRoleId"] = role
+    if let mcpServerIds {
+      send["mcpServerIds"] = .array(mcpServerIds.map(OutboxValue.string))
+    }
     send["guide"] = .bool(send["guide"] == .bool(true) && inputs.context.steerable)
     send["creation"] = current?.send["creation"]
     send["phase"] = .string("waiting")
@@ -120,12 +125,45 @@ final class SessionSender {
     try await store.remove(sessionId).value
   }
 
+  func discardMatching(_ inputId: String) {
+    guard let store, let record, record.sendId == inputId, !dispatching else { return }
+    store.remove(sessionId)
+  }
+
   func confirmPending(_ inputId: String) async throws {
     guard let store, let record, record.sendId == inputId else { return }
     guard ["unknown", "uploaded"].contains(record.phase), !dispatching else { throw OutboxError.scopeExpired }
-    // A dispatch ACK confirms delivery only. Keep the record until its reply;
-    // do not turn it into an inferred running timer.
-    try await store.put(record.with(phase: "uploaded")).value
+    // Durable handoff is confirmed; unlock the composer without inferring an active running timer.
+    var next = record.with(phase: "accepted")
+    next.send["reason"] = nil
+    next.send["rpcAccepted"] = .bool(false)
+    try await store.put(next).value
+  }
+
+  func markQueued(_ inputId: String) async throws {
+    guard let store, let record, record.sendId == inputId else { return }
+    guard ["unknown", "uploaded"].contains(record.phase), !dispatching else { throw OutboxError.scopeExpired }
+    var next = record.with(phase: "queued")
+    next.send["reason"] = nil
+    next.send["queue"] = .bool(true)
+    try await store.put(next).value
+  }
+
+  func markNotSaved(_ inputId: String) async throws {
+    guard let store, let record, record.sendId == inputId else { return }
+    guard ["unknown", "uploaded"].contains(record.phase), !dispatching else { throw OutboxError.scopeExpired }
+    // Authoritative server check proved the write never landed; unlock and keep payload retryable.
+    let next = record.with(phase: "failed", reason: "not_saved")
+    try await store.put(next).value
+  }
+
+  func markTerminal(_ inputId: String, replacementId: String = UUID().uuidString) async throws {
+    guard let store, let record, record.sendId == inputId else { return }
+    guard ["unknown", "uploaded"].contains(record.phase), !dispatching else { throw OutboxError.scopeExpired }
+    // Never replay a tombstoned input ID; mint a fresh UUID while preserving draft content.
+    var next = record.with(phase: "failed", reason: "input_already_terminal")
+    next.send["id"] = .string(replacementId)
+    try await store.put(next).value
   }
 
   func retry(_ id: String) {
@@ -148,7 +186,9 @@ final class SessionSender {
       progress = [:]
     }
     if let previous, previous.creation == nil, record?.sendId != previous.sendId,
-       inputs.context.transcript.replied.contains(previous.sendId) {
+       inputs.context.transcript.replied.contains(previous.sendId)
+       || inputs.context.transcript.settled.contains(previous.sendId)
+       || inputs.context.transcript.queued.contains(previous.sendId) {
       clear(previous)
     }
     if let record {

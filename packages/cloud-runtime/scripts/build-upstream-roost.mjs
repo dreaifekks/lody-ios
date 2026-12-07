@@ -17,7 +17,15 @@ export async function buildUpstreamRoost(check = true) {
     minifyWhitespace: true,
     write: false,
     metafile: true,
-    external: ['zod', 'i18next', 'acp-extension-core'],
+    external: [
+      'zod',
+      'i18next',
+      'acp-extension-core',
+      'effect',
+      '@loro-dev/streams-client',
+      '@loro-dev/streams-crdt',
+      '@loro-dev/streams-crdt/effect',
+    ],
     plugins: [
       {
         name: 'upstream-browser-boundary',
@@ -52,23 +60,30 @@ export async function buildUpstreamRoost(check = true) {
               };
             },
           );
-          // Only the remote factory is exported. The unused Electron entry has no
-          // side effects and must disappear from the browser bundle entirely.
           builder.onResolve({ filter: /^\.\/electron-ipc-client$/ }, () => ({
             path: 'electron-ipc-client',
             external: true,
             sideEffects: false,
           }));
+          builder.onResolve({ filter: /^\.\/schedule-registry$/ }, (args) => {
+            if (!args.importer.endsWith('/loro-streams-routing.ts')) return;
+            return {
+              path: 'schedule-registry-unused',
+              external: true,
+              sideEffects: false,
+            };
+          });
         },
       },
     ],
   });
   const code = `// Generated from the pinned upstream snapshot; see vendor/upstream-roost/README.md.\n${result.outputFiles[0].text}`;
   if (
-    code.includes('from "electron-ipc-client"') ||
-    code.includes('from "loro-mirror"')
+    /from\s*["'](electron-ipc-client|loro-mirror|schedule-registry-unused|croner)["']/.test(
+      code,
+    )
   )
-    throw new Error('Electron entry leaked into the browser bundle');
+    throw new Error('Disallowed dependency leaked into the browser bundle');
   if (check) {
     if ((await readFile(output, 'utf8')) !== code)
       throw new Error('Upstream Roost bundle differs from its pinned source');

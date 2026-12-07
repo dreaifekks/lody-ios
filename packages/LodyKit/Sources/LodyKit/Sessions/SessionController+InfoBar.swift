@@ -67,26 +67,47 @@ extension SessionController {
   /// PR number, else branch, else the repository name without its owner (web truncated the
   /// owner first; on a phone it carries nothing). CI trouble tints the PR glyph instead of text.
   private func contextItem(_ bar: SessionInfoBar, projectName: String?) -> [String: Any]? {
-    guard !bar.repository.isEmpty || !bar.branch.isEmpty || bar.pullRequest != nil else { return nil }
+    guard !bar.repository.isEmpty || !bar.branch.isEmpty || !bar.links.isEmpty else { return nil }
     let name = bar.repository.split(separator: "/").last.map(String.init) ?? bar.repository
     var label = bar.branch.isEmpty ? name : bar.branch
     var symbol = "arrow.triangle.branch"
     var tint = "secondary"
     var actions: [[String: Any]] = []
     var description = [bar.repository, bar.branch]
+    // One PR keeps the View PR row; more, or links GitHub has not confirmed, list every PR
+    // (web's linked-PR list). Either way each PR can be opened, copied or unlinked.
+    let listed = bar.links.count > 1 || bar.links.contains { $0.pullRequest == nil }
     if let pr = bar.pullRequest {
       label = "#\(pr.number)"
       symbol = pr.status == "merged" ? "arrow.triangle.merge" : "arrow.triangle.pull"
       tint = pr.status
-      var subtitle = String(localized: String.LocalizationValue("pr.state." + pr.status), bundle: .lody)
-      if let ci = pr.ci, ["s", "f", "e", "p", "x"].contains(ci) {
-        let key = ci == "x" ? "home.ci.expected" : "bar.ci." + ci
-        subtitle += " · " + String(localized: String.LocalizationValue(key), bundle: .lody)
+      let subtitle = Self.pullRequestSubtitle(pr)
+      if !listed {
+        actions.append([
+          "id": "pr", "title": String(localized: "bar.context.viewPR", bundle: .lody), "value": "#\(pr.number)",
+          "subtitle": subtitle, "symbol": symbol, "url": bar.links.first?.url ?? "",
+        ])
       }
-      if pr.merge == "d" { subtitle += " · " + String(localized: "bar.conflicts", bundle: .lody) }
-      actions.append(["id": "pr", "title": String(localized: "bar.context.viewPR", bundle: .lody), "value": "#\(pr.number)", "subtitle": subtitle, "symbol": symbol])
       description += [label, subtitle]
+    } else if let first = bar.links.first {
+      label = first.number.map { "#\($0)" } ?? "PR"
+      symbol = "arrow.triangle.pull"
     }
+    let links: [[String: Any]] = listed ? bar.links.map { link in
+      var row: [String: Any] = [
+        "id": link.url, "label": Self.linkLabel(link, repository: bar.repository), "primary": link.primary,
+        "canUnlink": link.reason != "unsupported",
+      ]
+      if let pr = link.pullRequest {
+        row["status"] = pr.status
+        if let ci = pr.ci { row["ci"] = ci }
+        row["subtitle"] = Self.pullRequestSubtitle(pr)
+      } else if let reason = link.reason {
+        row["reason"] = reason
+        row["subtitle"] = String(localized: String.LocalizationValue("bar.prLinks." + reason), bundle: .lody)
+      }
+      return row
+    } : []
     if !bar.branch.isEmpty {
       actions.append(["id": "branch", "title": bar.branch, "symbol": "doc.on.doc"])
     }
@@ -98,7 +119,25 @@ extension SessionController {
       "prStatus": bar.pullRequest?.status ?? "", "prCI": bar.pullRequest?.ci ?? "",
       // A PR write in flight: the mark spins until GitHub answers, then shows the real status.
       "busy": bar.pullRequest != nil && githubOperation != nil,
+      "links": links,
+      "linksTitle": String(localized: "bar.prLinks.title", bundle: .lody),
     ]
+  }
+
+  private static func pullRequestSubtitle(_ pr: SessionPullRequest) -> String {
+    var subtitle = String(localized: String.LocalizationValue("pr.state." + pr.status), bundle: .lody)
+    if let ci = pr.ci, ["s", "f", "e", "p", "x"].contains(ci) {
+      let key = ci == "x" ? "home.ci.expected" : "bar.ci." + ci
+      subtitle += " · " + String(localized: String.LocalizationValue(key), bundle: .lody)
+    }
+    if pr.merge == "d" { subtitle += " · " + String(localized: "bar.conflicts", bundle: .lody) }
+    return subtitle
+  }
+
+  /// `#12` in the conversation's repository, `owner/repo#12` elsewhere, the URL when unreadable.
+  private static func linkLabel(_ link: SessionInfoBar.LinkItem, repository: String) -> String {
+    guard let number = link.number, let repo = link.repository else { return link.url }
+    return repo.lowercased() == repository.lowercased() ? "#\(number)" : "\(repo)#\(number)"
   }
 
   /// A Project group: the capsule summarises the repositories and their PRs; its popover lists
@@ -183,7 +222,51 @@ extension SessionController {
         copyBranch(branch)
         return
       }
+      if id.hasPrefix("context:prLink:") {
+        linkedPullRequestAction(String(id.dropFirst("context:prLink:".count)), bar: bar)
+        return
+      }
       if id.hasPrefix("more:"), let action = SessionInfoBar.Action(rawValue: String(id.dropFirst(5))) { performInfoBarAction(action) }
+    }
+  }
+
+  /// `open:`, `github:`, `copy:` or `unlink:` followed by the link's URL.
+  private func linkedPullRequestAction(_ action: String, bar: SessionInfoBar) {
+    let parts = action.split(separator: ":", maxSplits: 1).map(String.init)
+    guard parts.count == 2, let link = bar.links.first(where: { $0.url == parts[1] }) else { return }
+    switch parts[0] {
+    case "open":
+      // Every GitHub PR opens the native PR page, as transcript links do; another provider opens in Safari.
+      if let pr = link.pullRequest {
+        openPullRequest(pr)
+      } else if let repository = link.repository, let number = link.number {
+        openPullRequest(SessionPullRequest(repository: repository, number: number, status: "open", url: link.url))
+      } else if let url = URL(string: link.url) {
+        UIApplication.shared.open(url)
+      }
+    case "github":
+      if let url = URL(string: link.url) { UIApplication.shared.open(url) }
+    case "copy":
+      UIPasteboard.general.string = link.url
+      LodyToastOverlay.shared.show(message: String(localized: "today.toast.linkCopied", bundle: .lody), kind: .neutral)
+    case "unlink":
+      unlinkPullRequest(link.url)
+    default:
+      return
+    }
+  }
+
+  /// The catalog drops the row once the runtime has written the user's unlink record.
+  private func unlinkPullRequest(_ url: String) {
+    let state = source.state
+    Task { [weak self] in
+      guard let self else { return }
+      do {
+        try await self.source.write(state.workspaceId, self.sessionId, .unlinkPullRequest(url))
+      } catch {
+        guard self.source.state.key == state.key else { return }
+        LodyToastOverlay.shared.show(message: String(localized: "bar.prLinks.unlinkFailed", bundle: .lody), kind: .error)
+      }
     }
   }
 

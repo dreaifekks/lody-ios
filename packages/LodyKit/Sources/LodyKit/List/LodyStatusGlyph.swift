@@ -19,6 +19,13 @@ final class LodyStatusGlyphView: UIView {
   private let base = CAShapeLayer()
   private let arc = CAShapeLayer()
 
+  override var isHidden: Bool {
+    didSet {
+      guard isHidden != oldValue else { return }
+      refreshSpin()
+    }
+  }
+
   var kind: LodyStatusGlyph.Kind {
     didSet {
       guard kind != oldValue else { return }
@@ -50,8 +57,8 @@ final class LodyStatusGlyphView: UIView {
 
   override var intrinsicContentSize: CGSize { CGSize(width: LodyDesign.Rail.glyph, height: LodyDesign.Rail.glyph) }
 
-  static func rotates(kind: LodyStatusGlyph.Kind, reduceMotion: Bool, inWindow: Bool) -> Bool {
-    kind == .live && !reduceMotion && inWindow
+  static func rotates(kind: LodyStatusGlyph.Kind, reduceMotion: Bool, inWindow: Bool, isHidden: Bool = false) -> Bool {
+    kind == .live && !reduceMotion && inWindow && !isHidden
   }
 
   override func didMoveToWindow() {
@@ -62,7 +69,12 @@ final class LodyStatusGlyphView: UIView {
   @objc private func reduceMotionChanged() { refreshSpin() }
 
   private func refreshSpin() {
-    let spins = Self.rotates(kind: kind, reduceMotion: UIAccessibility.isReduceMotionEnabled, inWindow: window != nil)
+    let spins = Self.rotates(
+      kind: kind,
+      reduceMotion: UIAccessibility.isReduceMotionEnabled,
+      inWindow: window != nil,
+      isHidden: isHidden
+    )
     guard spins != (arc.animation(forKey: Self.spinKey) != nil) else { return }
     guard spins else {
       arc.removeAnimation(forKey: Self.spinKey)

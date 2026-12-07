@@ -4,7 +4,8 @@ from driver import UI
 
 ui = UI(*sys.argv[1:])
 row = ui.element('delegated:user')
-assert row['AXLabel'] == 'iosDev · Mini · Planner · GPT\nCheck the native chat layout.', row
+assert row['AXLabel'] == 'Check the native chat layout.', row
+assert 'iosDev · Mini' in (row.get('AXValue') or ''), row
 human = ui.element('human:user')
 assert human['AXLabel'] == 'A message without an author stays unchanged.', human
 ui.capture('delegated-author')

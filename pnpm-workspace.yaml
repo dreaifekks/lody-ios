@@ -6,9 +6,20 @@ allowBuilds:
 nodeLinker: hoisted
 minimumReleaseAgeExclude:
   - '@rien7/anchored-overlay-kit@0.3.0'
-  - '@loro-dev/roost@0.3.2'
-  - '@loro-dev/streams-client@0.13.1'
-  - '@loro-dev/streams-crdt@0.21.1'
+  - '@loro-dev/roost@0.4.0'
+  - '@loro-dev/streams-client@0.16.0 || 0.17.1'
+  - '@loro-dev/streams-crdt@0.24.0 || 0.26.2'
+  - 'loro-repo@0.29.2'
+  - 'loro-crdt@1.19.1'
 
 overrides:
   happy-dom: 21.0.4
+  '@loro-dev/streams-crdt>@loro-dev/flock-wasm': ^0.5.0
+  '@loro-dev/streams-crdt>@loro-dev/streams-client': 0.17.1
+  '@loro-dev/roost>@loro-dev/streams-client': 0.17.1
+  'loro-repo>@loro-dev/flock-wasm': ^0.5.0
+  'loro-repo>@loro-dev/streams-crdt': 0.26.2
+
+patchedDependencies:
+  '@loro-dev/streams-crdt@0.26.2': patches/@loro-dev__streams-crdt@0.26.2.patch
+  'loro-repo@0.29.2': patches/loro-repo@0.29.2.patch

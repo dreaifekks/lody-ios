@@ -8,7 +8,8 @@ import { SendTurnResult } from '../../../../packages/cloud-runtime/src/contract/
 
 const bundle = await build({
   stdin: {
-    contents: `export {sessionMcpSelection} from './packages/cloud-runtime/src/runtime/mcp.ts';`,
+    contents: `export {sessionMcpSelection, readMcpCatalog, projectMcpKeyFromMeta} from './packages/cloud-runtime/src/runtime/mcp.ts';
+export {projectSession} from './packages/cloud-runtime/src/runtime/project.ts';`,
     resolveDir: process.cwd(),
   },
   bundle: true,
@@ -24,14 +25,19 @@ const bundle = await build({
           namespace: 'test',
         }));
         b.onLoad({ filter: /.*/, namespace: 'test' }, () => ({
-          contents:
-            'export class StreamsClient { constructor(args) { return new globalThis.__mcpClient(args); } }',
+          contents: `export * from ${JSON.stringify(import.meta.resolve('@loro-dev/streams-client').replace(/^file:\/\//, ''))}; export class StreamsClient { constructor(args) { return new globalThis.__mcpClient(args); } }`,
+          resolveDir: '/',
         }));
       },
     },
   ],
 });
-const { sessionMcpSelection } = await import(
+const {
+  sessionMcpSelection,
+  readMcpCatalog,
+  projectMcpKeyFromMeta,
+  projectSession,
+} = await import(
   `data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`
 );
 const grant = async () => ({
@@ -561,5 +567,149 @@ test('an MCP preparation deadline is retryable without promoting permission or s
         return true;
       },
     );
+  }
+});
+
+test('readMcpCatalog projects safe display fields and projectMcpDefault overrides without secrets', async () => {
+  const c = catalog();
+  c.remote.set(['mcpServer', 'docs'], {
+    ...c.remote.get(['mcpServer', 'docs']),
+    name: 'Docs',
+    description: 'Internal docs server',
+    enabledByDefault: true,
+  });
+  c.remote.set(['mcpServer', 'local-tool'], {
+    id: 'local-tool',
+    name: 'Local Tool',
+    transport: 'stdio',
+    enabledByDefault: false,
+    createdAt: 1,
+    updatedAt: 1,
+    connection: {
+      transport: 'stdio',
+      command: 'npx',
+      args: ['-y', '@acme/mcp'],
+      env: { SECRET: 'super-secret-value' },
+    },
+  });
+  c.remote.set(
+    ['projectMcpDefault', JSON.stringify(['v1', 'github', 'lodyai/lody'])],
+    { ids: ['local-tool'] },
+  );
+  c.remote.set(
+    ['projectMcpDefault', JSON.stringify(['v1', 'local', 'm1', 'p1'])],
+    { ids: [] },
+  );
+  const snapshot = await readMcpCatalog('w1', grant, signal());
+  assert.equal(snapshot.synced, true);
+  assert.equal(JSON.stringify(snapshot).includes('fixture-secret'), false);
+  assert.equal(JSON.stringify(snapshot).includes('super-secret-value'), false);
+  assert.deepEqual(snapshot.servers, [
+    {
+      id: 'docs',
+      name: 'Docs',
+      transport: 'http',
+      description: 'Internal docs server',
+      connectionSummary: 'https://example.invalid/mcp',
+      enabledByDefault: true,
+    },
+    {
+      id: 'local-tool',
+      name: 'Local Tool',
+      transport: 'stdio',
+      connectionSummary: 'npx -y @acme/mcp',
+      enabledByDefault: false,
+    },
+    {
+      id: 'search',
+      name: 'search',
+      transport: 'http',
+      connectionSummary: 'https://example.invalid/mcp',
+      enabledByDefault: false,
+    },
+  ]);
+  assert.deepEqual(snapshot.projectDefaults, {
+    'github:lodyai/lody': ['local-tool'],
+    'm1:local:p1': [],
+  });
+  assert.equal(
+    projectMcpKeyFromMeta(
+      { kind: 'github', repoFullName: 'LodyAI/Lody' },
+      'm1',
+    ),
+    'github:lodyai/lody',
+  );
+  assert.equal(
+    projectMcpKeyFromMeta({ kind: 'local', localProjectId: 'p1' }, 'm1'),
+    'm1:local:p1',
+  );
+  assert.deepEqual(
+    await sessionMcpSelection(
+      'w1',
+      grant,
+      undefined,
+      signal(),
+      undefined,
+      'github:lodyai/lody',
+    ),
+    ['local-tool'],
+  );
+  assert.deepEqual(
+    await sessionMcpSelection(
+      'w1',
+      grant,
+      undefined,
+      signal(),
+      undefined,
+      'm1:local:p1',
+    ),
+    [],
+  );
+});
+
+test('explicit mcpServerIds on sendTurn overrides persisted selection and projects into composer', async () => {
+  const c = catalog();
+  const calls = [];
+  const f = await openTestSession({
+    onRpc(request) {
+      calls.push(request);
+      return { result: { accepted: true } };
+    },
+  });
+  try {
+    assert.equal(
+      (
+        await f.runtime.sendTurn(
+          { ...turn, mcpServerIds: ['search'] },
+          undefined,
+          c.select,
+        )
+      ).state,
+      'accepted',
+    );
+    assert.deepEqual(calls[0].params.inputConfig.mcpServerIds, ['search']);
+    assert.deepEqual(projectSession(f.server, 'live').composer?.mcpServerIds, [
+      'search',
+    ]);
+    f.server.getList('history').get(0).set('status', 'handled');
+    f.server.commit();
+    await f.pushUpdate();
+    assert.equal(
+      (
+        await f.runtime.sendTurn(
+          { ...turn, mcpServerIds: [] },
+          undefined,
+          c.select,
+        )
+      ).state,
+      'accepted',
+    );
+    assert.deepEqual(calls[1].params.inputConfig.mcpServerIds, []);
+    assert.deepEqual(
+      projectSession(f.server, 'live').composer?.mcpServerIds,
+      [],
+    );
+  } finally {
+    f.close();
   }
 });

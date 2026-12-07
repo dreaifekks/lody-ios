@@ -117,6 +117,13 @@ func check(_ condition: @autoclosure () throws -> Bool) rethrows {
 var database: OpaquePointer?
 assert(sqlite3_open(url.path, &database) == SQLITE_OK)
 defer { sqlite3_close(database) }
+do {
+  var stmt: OpaquePointer?
+  assert(sqlite3_prepare_v2(database, "PRAGMA journal_mode", -1, &stmt, nil) == SQLITE_OK)
+  defer { sqlite3_finalize(stmt) }
+  assert(sqlite3_step(stmt) == SQLITE_ROW)
+  assert(String(cString: sqlite3_column_text(stmt, 0)).lowercased() == "wal")
+}
 @MainActor func sql(_ statement: String, _ values: [String] = []) {
   var prepared: OpaquePointer?
   assert(sqlite3_prepare_v2(database, statement, -1, &prepared, nil) == SQLITE_OK)

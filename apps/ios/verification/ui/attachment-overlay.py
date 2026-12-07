@@ -45,7 +45,8 @@ assert draft and draft.count('\n') == 3, 'Multiline draft injection failed'
 # Typing can add the prediction row; use the settled keyboard, not its entrance frame.
 keyboard_frame = keyboard()
 tap('session-attach')
-menu_rows = [ui.element('attachment-menu-' + action)['frame'] for action in ['takePhoto', 'recentPhotos', 'files']]
+menu_rows = [ui.element('attachment-menu-' + action)['frame'] for action in ['recentPhotos', 'takePhoto', 'files']]
+assert menu_rows[0]['y'] < menu_rows[1]['y'] < menu_rows[2]['y'], f'Expected Photos above Camera above Files, got {menu_rows}'
 ui.wait(lambda items: any((i.get('AXUniqueId') or '').startswith('attachment-menu-')
                           and i['frame']['y']+i['frame']['height'] > keyboard_frame['y'] for i in items),
         'Menu does not cover keyboard')

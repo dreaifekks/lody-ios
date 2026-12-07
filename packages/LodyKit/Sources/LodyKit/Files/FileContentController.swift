@@ -2,14 +2,6 @@ import UIKit
 
 @MainActor
 class FileContentController: UIViewController {
-  private static let errors = [
-    "too_large": "native.file.error.tooLarge",
-    "file_not_found": "native.file.error.notFound",
-    "permission_denied": "native.file.error.permissionDenied",
-    "path_not_allowed": "native.file.error.pathNotAllowed",
-    "decode_error": "native.file.error.decode",
-  ]
-
   let sessionId: String
   let path: String
   let line: Int?
@@ -98,20 +90,33 @@ class FileContentController: UIViewController {
         guard !Task.isCancelled, let self else { return }
         switch read {
         case .failed(let code):
+          let classified = FileReadErrorMapper.classify(code: code)
+          FileReadErrorMapper.recordFailure(sessionId: sessionId, stage: .contentResponse, code: classified.code)
           if html { self.issues = [["reference": path, "path": path, "kind": "document", "code": code]] }
-          self.error = String(localized: String.LocalizationValue(Self.errors[code] ?? "native.file.error.read"), bundle: .lody)
+          self.error = FileReadErrorMapper.message(for: classified)
         case .ok(let handle):
-          guard let data = ContentStore.shared.get(handle)?.data, let contents = String(data: data, encoding: .utf8) else {
+          guard let stored = ContentStore.shared.get(handle) else {
+            FileReadErrorMapper.recordFailure(sessionId: sessionId, stage: .contentStore, code: "content_expired")
             self.error = String(localized: "native.file.error.stale", bundle: .lody)
+            break
+          }
+          guard let contents = String(data: stored.data, encoding: .utf8) else {
+            let classified = FileReadErrorMapper.classify(code: "decode_error")
+            FileReadErrorMapper.recordFailure(sessionId: sessionId, stage: .contentDecode, code: classified.code)
+            self.error = FileReadErrorMapper.message(for: classified)
             break
           }
           self.handle = handle
           self.text = contents
         }
         self.render()
+      } catch is CancellationError {
+        return
       } catch {
         guard !Task.isCancelled, let self else { return }
-        self.error = String(localized: "native.file.error.read", bundle: .lody)
+        let classified = FileReadErrorMapper.classify(error: error)
+        FileReadErrorMapper.recordFailure(sessionId: sessionId, stage: .contentRpc, code: classified.code)
+        self.error = FileReadErrorMapper.message(for: classified)
         if html { self.issues = [["reference": path, "path": path, "kind": "document", "code": HTMLPreviewText.readError(error)]] }
         self.render()
       }
@@ -167,8 +172,10 @@ class FileContentController: UIViewController {
     if markdown, !source {
       let document = LodyMarkdownDocumentView(frame: .zero)
       document.failed = { [weak self] in
-        self?.error = String(localized: "native.file.error.stale", bundle: .lody)
-        self?.render()
+        guard let self else { return }
+        FileReadErrorMapper.recordFailure(sessionId: self.sessionId, stage: .contentStore, code: "content_expired")
+        self.error = String(localized: "native.file.error.stale", bundle: .lody)
+        self.render()
       }
       document.filePressed = { [weak self] href, line in self?.openLink(href, line: line) }
       document.setHandle(handle)

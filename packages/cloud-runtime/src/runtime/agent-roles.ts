@@ -12,8 +12,15 @@ import {
 } from '../protocol/agent-roles';
 import type { MachinePresence } from '../models/machines';
 
+export type WorkspaceFlockReplica = {
+  flock: Pick<Flock, 'get' | 'scan'>;
+  missing?: boolean;
+  synced?: boolean;
+};
+
 // Shared workspace catalog owner for Role consumers. Authorization is checked
-// from the fresh row on every read; the UI never supplies Role instructions.
+// from the synced workspace replica (or a cached incremental read); the UI
+// never supplies Role instructions.
 export async function workspaceRoleMentions(
   workspaceId: string,
   userId: string,
@@ -23,14 +30,34 @@ export async function workspaceRoleMentions(
   machineNames: Record<string, string> | Map<string, string> = {},
   preferredMachineId?: string,
   unhealthy?: ReadonlySet<string>,
+  workspaceReplica?: () => WorkspaceFlockReplica | undefined,
 ): Promise<MentionCatalog> {
-  const { flock } = await openSettings(
-    `${workspaceId}:wf:workspace`,
-    getGrant,
-    AbortSignal.timeout(30000),
-  );
+  const synced = workspaceReplica?.();
+  let rows: { key: unknown[]; value?: unknown }[];
+  if (synced?.synced) {
+    if (synced.missing)
+      return { items: [], truncated: false, incomplete: false };
+    rows = synced.flock.scan();
+  } else {
+    try {
+      const { flock } = await openSettings(
+        `${workspaceId}:wf:workspace`,
+        getGrant,
+        AbortSignal.timeout(30000),
+        { cached: true },
+      );
+      rows = flock.scan();
+    } catch (error) {
+      if (error instanceof Error && error.message === 'not_found')
+        return { items: [], truncated: false, incomplete: false };
+      if (synced?.missing)
+        return { items: [], truncated: false, incomplete: false };
+      if (synced) rows = synced.flock.scan();
+      else throw error;
+    }
+  }
   return roleMentions(
-    flock.scan(),
+    rows,
     userId,
     machines,
     getPresence(),
@@ -145,11 +172,18 @@ export async function resolveTurnRole(
   getGrant: Parameters<typeof openSettings>[1],
   signal: AbortSignal,
   open: typeof openSettings = openSettings,
+  workspaceReplica?: () => WorkspaceFlockReplica | undefined,
 ): Promise<TurnRole> {
+  const synced = workspaceReplica?.();
+  if (synced?.synced) {
+    if (synced.missing) throw new Error('role_unavailable');
+    return bindTurnRole(synced.flock.get(['agentRole', args.roleId]), args);
+  }
   const { flock } = await open(
     `${args.workspaceId}:wf:workspace`,
     getGrant,
     signal,
+    { cached: true },
   );
   return bindTurnRole(flock.get(['agentRole', args.roleId]), args);
 }

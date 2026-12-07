@@ -11,6 +11,8 @@ struct ChatMenuAction: Decodable, Equatable, Identifiable {
   var subtitle: String?
   var destructive: Bool?
   var disabled: Bool?
+  /// A PR row's link: its trailing menu opens, copies or unlinks that PR.
+  var url: String?
 }
 
 /// Web `SessionInfoBar` for the native composer, as grouped glass capsules above the input:
@@ -57,6 +59,24 @@ struct ChatActionBarState: Decodable, Equatable {
     /// A Project group: the popover lists these instead of one repository's actions.
     var menuSubtitle: String?
     var members: [Member]?
+    /// Every PR of the conversation when it holds more than one, or links GitHub has not
+    /// confirmed (web's linked-PR list); otherwise the single PR stays the `pr` action.
+    var links: [Link]?
+    var linksTitle: String?
+  }
+
+  /// One linked pull request; `id` is its URL.
+  struct Link: Decodable, Equatable, Identifiable {
+    let id: String
+    let label: String
+    var primary: Bool?
+    var status: String?
+    var ci: String?
+    /// The association's state, or why a link is not a PR yet.
+    var subtitle: String?
+    /// `checking`, `unreadable` or `unsupported` for a pending link.
+    var reason: String?
+    var canUnlink: Bool?
   }
 
   /// One repository or folder of a Project group conversation.
@@ -321,6 +341,7 @@ struct ChatActionBarContent: View {
         id: "diff", title: String(localized: "workspaceChanges.menuTitle", bundle: .lody), symbol: "plus.forwardslash.minus"
       ), at: actions.first?.id == "pr" ? 1 : 0)
     }
+    let links = context?.links ?? []
     let label = HStack(spacing: 6) {
       if let context {
           if context.busy == true {
@@ -340,7 +361,7 @@ struct ChatActionBarContent: View {
             .fixedSize()
           }
         }
-        if actions.count > 1 {
+        if actions.count + links.count > 1 {
           Image(systemName: "chevron.down")
             .font(.footnote.weight(.semibold))
             .foregroundStyle(LodyColor.iconSecondary)
@@ -351,6 +372,7 @@ struct ChatActionBarContent: View {
       .contentShape(Capsule())
     return ContextActionsPopover(
       actions: actions, title: context?.menuTitle, repository: context?.repository, diff: state.diff, prStatus: context?.prStatus, prCI: context?.prCI,
+      links: links, linksTitle: context?.linksTitle ?? "",
       onAction: { onAction("context:" + $0) }, label: label
     )
     .buttonStyle(.plain)
@@ -528,6 +550,8 @@ private struct ContextActionsPopover<Label: View>: View {
   let diff: ChatActionBarState.Diff?
   let prStatus: String?
   let prCI: String?
+  let links: [ChatActionBarState.Link]
+  let linksTitle: String
   let onAction: (String) -> Void
   let label: Label
   @State private var presented = false
@@ -606,19 +630,117 @@ private struct ContextActionsPopover<Label: View>: View {
               }
               .font(.body.monospacedDigit())
               .frame(minHeight: 44)
-              .padding(.horizontal, LodySpacing.md)
+              .padding(.leading, LodySpacing.md)
+              .padding(.trailing, action.url == nil ? LodySpacing.md : 0)
               .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(action.disabled == true)
             .foregroundStyle(LodyColor.textPrimary)
+            .overlay(alignment: .trailing) {
+              if let url = action.url, !url.isEmpty { linkMenu(url, label: action.value ?? action.title, canUnlink: true) }
+            }
           }
+          if !links.isEmpty { linkList }
         }
         .padding(LodySpacing.sm)
         .frame(width: 320)
         .fixedSize(horizontal: false, vertical: true)
         .presentationCompactAdaptation(.popover)
       }
+  }
+}
+
+extension ContextActionsPopover {
+  /// Web `SessionPullRequestLinksPanel`: every PR across repositories, the primary first, then
+  /// other PRs and links GitHub has not confirmed with their reason. A row opens the PR page.
+  private var linkList: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      HStack(spacing: LodySpacing.xs) {
+        Text(linksTitle).foregroundStyle(LodyColor.textSecondary)
+        Text(verbatim: "\(links.count)").foregroundStyle(LodyColor.textTertiary)
+      }
+      .font(.footnote)
+      .padding(.horizontal, LodySpacing.md)
+      .padding(.top, LodySpacing.xs)
+      ScrollView {
+        VStack(alignment: .leading, spacing: 0) {
+          ForEach(links) { linkRow($0) }
+        }
+      }
+      .scrollBounceBehavior(.basedOnSize)
+      .frame(maxHeight: 300)
+    }
+  }
+
+  private func linkRow(_ link: ChatActionBarState.Link) -> some View {
+    Button {
+      presented = false
+      onAction("prLink:open:" + link.id)
+    } label: {
+      HStack(spacing: LodySpacing.md) {
+        Group {
+          if let status = link.status {
+            LodyPullRequestIcon(status: status, ci: link.ci, size: LodyIconSize.md)
+          } else {
+            Image(systemName: link.reason == "checking" ? "circle.dashed" : "exclamationmark.circle")
+              .foregroundStyle(LodyColor.iconSecondary)
+          }
+        }
+        .frame(width: LodyIconSize.md)
+        VStack(alignment: .leading, spacing: 2) {
+          HStack(spacing: LodySpacing.xs) {
+            Text(verbatim: link.label).font(.body.monospacedDigit()).lineLimit(1).truncationMode(.middle)
+            if link.primary == true {
+              Text(String(localized: "bar.prLinks.primary", bundle: .lody))
+                .font(.caption2.weight(.medium)).foregroundStyle(LodyColor.textSecondary)
+                .padding(.horizontal, 6).padding(.vertical, 1)
+                .background(Capsule().fill(LodyColor.fillSecondary))
+                .fixedSize()
+            }
+          }
+          if let subtitle = link.subtitle, !subtitle.isEmpty {
+            Text(subtitle).font(.footnote).foregroundStyle(LodyColor.textSecondary)
+              .lineLimit(link.status == nil ? 3 : 1)
+          }
+        }
+        Spacer(minLength: 0)
+      }
+      .frame(minHeight: 52)
+      .padding(.leading, LodySpacing.md)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .foregroundStyle(LodyColor.textPrimary)
+    .padding(.trailing, 44)
+    .overlay(alignment: .trailing) { linkMenu(link.id, label: link.label, canUnlink: link.canUnlink != false) }
+    .accessibilityIdentifier("session-bar:pr-link:" + link.label)
+  }
+
+  private func linkMenu(_ url: String, label: String, canUnlink: Bool) -> some View {
+    Menu {
+      Button {
+        presented = false
+        onAction("prLink:github:" + url)
+      } label: { SwiftUI.Label(String(localized: "pr.github", bundle: .lody), systemImage: "arrow.up.right.square") }
+      Button {
+        presented = false
+        onAction("prLink:copy:" + url)
+      } label: { SwiftUI.Label(String(localized: "today.action.copyLink", bundle: .lody), systemImage: "link") }
+      if canUnlink {
+        Divider()
+        Button(role: .destructive) {
+          presented = false
+          onAction("prLink:unlink:" + url)
+        } label: { SwiftUI.Label(String(localized: "bar.prLinks.unlink", bundle: .lody), systemImage: "link.badge.minus") }
+      }
+    } label: {
+      Image(systemName: "ellipsis").font(.footnote.weight(.semibold))
+        .frame(width: 44, height: 44)
+        .contentShape(Rectangle())
+    }
+    .foregroundStyle(LodyColor.iconSecondary)
+    .accessibilityLabel("\(String(localized: "bar.more", bundle: .lody)): \(label)")
   }
 }
 

@@ -176,8 +176,8 @@ test('create a project session, open its empty history and dispatch the first tu
             namespace: 'test',
           }));
           b.onLoad({ filter: /.*/, namespace: 'test' }, () => ({
-            contents:
-              'export const StreamsClient = globalThis.__creationClient',
+            contents: `export * from ${JSON.stringify(import.meta.resolve('@loro-dev/streams-client').replace(/^file:\/\//, ''))}; export const StreamsClient = globalThis.__creationClient;`,
+            resolveDir: '/',
           }));
         },
       },
@@ -503,8 +503,8 @@ test('chat and fresh GitHub repositories can use workspace machines while local 
             namespace: 'test',
           }));
           b.onLoad({ filter: /.*/, namespace: 'test' }, () => ({
-            contents:
-              'export const StreamsClient = globalThis.__creationClient',
+            contents: `export * from ${JSON.stringify(import.meta.resolve('@loro-dev/streams-client').replace(/^file:\/\//, ''))}; export const StreamsClient = globalThis.__creationClient;`,
+            resolveDir: '/',
           }));
         },
       },
@@ -718,8 +718,8 @@ test('new sessions persist the upstream Roost preference only for compatible mac
             namespace: 'fixture',
           }));
           builder.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({
-            contents:
-              'export class StreamsClient { async create() { return {ok:true,result:{}} } }',
+            contents: `export * from ${JSON.stringify(import.meta.resolve('@loro-dev/streams-client').replace(/^file:\/\//, ''))}; export class StreamsClient { async create() { return {ok:true,result:{}} } }`,
+            resolveDir: '/',
           }));
         },
       },
@@ -773,4 +773,153 @@ test('new sessions persist the upstream Roost preference only for compatible mac
     assert.equal(result.state, 'created');
     assert.equal(flock.get(['m', `session-${id}`]).historyBackend, expected);
   }
+});
+
+test('stageFlockAppend stages sets and delete tombstones without exporting the full Flock', async () => {
+  const { stageFlockAppend } =
+    await import('../../../../packages/cloud-runtime/src/runtime/flock-stage.ts');
+  const { decodeFrames } =
+    await import('../../../../packages/cloud-runtime/src/frames.ts');
+  const live = new Flock('live-peer');
+  const peer = new Flock('remote-peer');
+  live.set(
+    ['m', 'session-s1'],
+    { title: 'Initial', latestUserMsgId: 'm0' },
+    1000,
+  );
+  live.set(['u', 'session-s1', 'k1'], 'to-delete', 1000);
+  live.commit();
+  peer.importFile(live.exportFile());
+
+  // Staging must never copy/export the live replica.
+  live.exportFile = () => {
+    throw new Error('exportFile_must_not_be_called');
+  };
+
+  const appended = [];
+  const client = {
+    async append({ part }) {
+      appended.push(part.body);
+      return { ok: true, result: {} };
+    },
+  };
+
+  await stageFlockAppend(live, client, (staged) => {
+    const current = staged.get(['m', 'session-s1']);
+    assert.equal(current.title, 'Initial');
+    staged.set(['m', 'session-s1'], { ...current, latestUserMsgId: 'm1' });
+    staged.delete(['u', 'session-s1', 'k1']);
+    // Deleting an absent key must be a safe no-op.
+    staged.delete(['u', 'session-s1', 'absent']);
+  });
+  await stageFlockAppend(live, client, (staged) => {
+    const current = staged.get(['m', 'session-s1']);
+    assert.equal(current.latestUserMsgId, 'm1');
+    staged.set(['m', 'session-s1'], { ...current, latestUserMsgId: 'm2' });
+  });
+
+  assert.equal(appended.length, 2);
+  for (const body of appended) {
+    for (const frame of decodeFrames(body)) {
+      peer.importJson(JSON.parse(new TextDecoder().decode(frame)));
+    }
+  }
+  assert.equal(peer.get(['m', 'session-s1']).latestUserMsgId, 'm2');
+  assert.equal(peer.get(['u', 'session-s1', 'k1']), undefined);
+});
+
+test('createSession avoids unfiltered meta scans and fires onStreamCreated before meta append finishes', async () => {
+  const bundle = await build({
+    stdin: {
+      contents: "export { createSession } from './create-session.ts'",
+      resolveDir: new URL(
+        '../../../../packages/cloud-runtime/src/runtime/',
+        import.meta.url,
+      ).pathname,
+      loader: 'ts',
+    },
+    bundle: true,
+    format: 'esm',
+    platform: 'browser',
+    write: false,
+    plugins: [
+      {
+        name: 'streams-fixture-order',
+        setup(builder) {
+          builder.onResolve({ filter: /^@loro-dev\/streams-client$/ }, () => ({
+            path: 'mock',
+            namespace: 'fixture',
+          }));
+          builder.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({
+            contents: `export * from ${JSON.stringify(import.meta.resolve('@loro-dev/streams-client').replace(/^file:\/\//, ''))}; export class StreamsClient { async create() { return {ok:true,result:{}} } }`,
+            resolveDir: '/',
+          }));
+        },
+      },
+    ],
+  });
+  const { createSession } = await import(
+    `data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`
+  );
+  const flock = new Flock('create-order-fixture');
+  flock.set(['m', 'machine-m'], {
+    protocolCapabilities: { sessionHistory: SESSION_HISTORY_PROTOCOL_VERSION },
+  });
+  flock.commit();
+
+  const scanCalls = [];
+  const origScan = flock.scan.bind(flock);
+  flock.scan = (opts) => {
+    scanCalls.push(opts);
+    assert.ok(
+      opts && (opts.prefix || opts.start),
+      'createSession must not run an unfiltered full Flock scan',
+    );
+    return origScan(opts);
+  };
+
+  const events = [];
+  const replica = {
+    flock,
+    client: {
+      async append() {
+        events.push('meta_append');
+        return { ok: true, result: {} };
+      },
+    },
+  };
+  const grant = async () => ({
+    token: 'synthetic',
+    gatewayBaseUrl: 'https://example.invalid',
+  });
+  const options = {
+    agents: [
+      { id: 'a', machineId: 'm', cliType: 'builtin', agentType: 'codex' },
+    ],
+  };
+
+  const proResult = await createSession(
+    {
+      workspaceId: 'w',
+      sessionId: crypto.randomUUID(),
+      machineId: 'm',
+      agentConfigId: 'a',
+      userId: 'u',
+      title: 'pro-plan',
+      entitlement: { effectivePlanTier: 'plus', checkoutPending: false },
+    },
+    options,
+    replica,
+    grant,
+    undefined,
+    undefined,
+    () => events.push('stream_created'),
+  );
+  assert.equal(proResult.state, 'created');
+  assert.deepEqual(events, ['stream_created', 'meta_append']);
+  // Plus plan skips the workspace session count range scan completely.
+  assert.equal(
+    scanCalls.some((opts) => opts?.start),
+    false,
+  );
 });

@@ -16,16 +16,18 @@ final class ChatTranscriptTests: XCTestCase {
   func testDelegatedAuthorsUseOnlyProjectedIdentity() throws {
     let json = """
     [{"id":"delegated","role":"user","status":"done","finished":true,
-      "author":{"kind":"agent","name":"Planner","role":{"name":"iosDev","instanceLabel":"Mini"},"model":"GPT"},
+      "author":{"kind":"agent","sessionId":"origin-session","turnId":"origin-turn","name":"Planner","role":{"id":"role-ios","revision":1,"name":"iosDev","emoji":"📱","instanceLabel":"Mini"},"model":{"id":"gpt-5.4","name":"GPT","source":"runtime"}},
       "items":[{"itemId":"text","type":"text","text":"Check the layout."}]},
      {"id":"human","role":"user","status":"done","finished":true,
-      "author":{"kind":"human","name":"Human"},"items":[{"itemId":"text","type":"text","text":"Human message"}]}]
+      "items":[{"itemId":"text","type":"text","text":"Human message"}]}]
     """
     let rows = try transcript(json).rows()
-    XCTAssertEqual(rows.first?.delegatedAuthor, "iosDev · Mini · Planner · GPT")
-    XCTAssertNil(rows.last?.delegatedAuthor)
+    XCTAssertEqual(rows.first?.agentAuthor?.displayName, "iosDev · Mini")
+    XCTAssertEqual(rows.first?.authorName, "iosDev · Mini")
+    XCTAssertEqual(rows.first?.agentAuthor?.resolvedModelDisplayName, "GPT")
+    XCTAssertNil(rows.last?.agentAuthor)
     let noAuthor = json.replacingOccurrences(of: "\"kind\":\"agent\"", with: "\"kind\":\"unknown\"")
-    XCTAssertNil(try transcript(noAuthor).rows().first?.delegatedAuthor)
+    XCTAssertNil(try transcript(noAuthor).rows().first?.agentAuthor)
   }
 
   func testBoardRowsRetainDetailsAndHideOnlyIdleInterruptedMaintenance() throws {

@@ -1,16 +1,38 @@
 import {
-  createRemoteRoostSessionDataFactory,
   createRoostHistoryReplica,
-  parseRoostCloudHistoryReadResult,
   readSessionHistoryMetadata,
-  roostCloudHistoryBinding,
-  RoostCloudHistoryRequestError,
-  RoostCloudHistoryTransportError,
+  type RoostDirectoryPage,
+  type RoostHistoryReplica,
   type RoostHistorySyncState,
+  type RoostStreamsTransportAccess,
+  type RoostTurn,
+  type RoostUserTurnLookupResult,
 } from './upstream-roost.js';
-import { createRoostHistoryTransport, type RoostWindow } from './roost-history';
+import {
+  isStreamsWebSocketEnabled,
+  streamsWebSocketEnabled,
+  workspaceSocketPoolKey,
+} from './live-read.ts';
 
 declare const LODY_MOBILE_STORAGE_SUFFIX: string;
+
+const ROOST_DEVICE_SEED_KEY_PREFIX = 'lody:roost-device-identity-v1:';
+const HEX_64 = /^[0-9a-f]{64}$/;
+const DEFAULT_PAGE_SIZE = 40;
+const MAX_RESTORE_ANCHOR_PAGES = 25;
+const STREAM_COALESCE_MS = 120;
+const MAX_TRACKED_CHANGED_IDS = DEFAULT_PAGE_SIZE;
+const MAX_TRACKED_METADATA_IDS = 64;
+
+export type RoostWindow = {
+  cursor: string | null;
+  hasMore: boolean;
+  turns: readonly RoostTurn[];
+};
+
+export type MobileRoostGrant = (() => Promise<RoostStreamsTransportAccess>) & {
+  invalidate?: (failedToken?: string) => void;
+};
 
 export function roostStorageAccount(accountId: string): string {
   const suffix =
@@ -20,256 +42,788 @@ export function roostStorageAccount(accountId: string): string {
   return suffix ? JSON.stringify([suffix, accountId]) : accountId;
 }
 
-export type MobileRoostCloudHistory = {
-  metadata: () => Record<string, unknown> | undefined;
-  observe: (wake: () => void) => () => void;
-};
+const hex = (bytes: Uint8Array): string =>
+  Array.from(bytes, (value) => value.toString(16).padStart(2, '0')).join('');
 
-type RoostSessionOptions = Parameters<typeof createRoostHistoryTransport>[0] & {
+const unhex = (value: string): Uint8Array =>
+  Uint8Array.from(value.match(/../g) ?? [], (byte) =>
+    Number.parseInt(byte, 16),
+  );
+
+const cachedSeeds = new Map<string, Uint8Array>();
+
+export function mobileRoostDeviceSeed(
+  accountId: string | null | undefined,
+): Uint8Array {
+  const scoped = roostStorageAccount(accountId?.trim() || 'local');
+  const cached = cachedSeeds.get(scoped);
+  if (cached) return cached;
+  const key = `${ROOST_DEVICE_SEED_KEY_PREFIX}${scoped}`;
+  try {
+    const stored = globalThis.localStorage?.getItem(key);
+    if (stored && HEX_64.test(stored)) {
+      const seed = unhex(stored);
+      cachedSeeds.set(scoped, seed);
+      return seed;
+    }
+  } catch {}
+  const seed = globalThis.crypto.getRandomValues(new Uint8Array(32));
+  try {
+    globalThis.localStorage?.setItem(key, hex(seed));
+  } catch {}
+  cachedSeeds.set(scoped, seed);
+  return seed;
+}
+
+export function resetMobileRoostDeviceSeedsForTests(): void {
+  cachedSeeds.clear();
+}
+
+export type MobileRoostReplicaOptions = {
   accountId?: string | null;
-  patches?: boolean;
-  coherentInspection?: boolean;
-  incremental?: boolean;
-  live?: boolean;
-  onSubscription?: (state: { checkpoint: string } | { reason: string }) => void;
-  cloud?: MobileRoostCloudHistory;
-  onCloudRoute?: (active: boolean) => void;
+  workspaceId: string;
+  sessionId: string;
+  getGrant: MobileRoostGrant;
+  signal: AbortSignal;
+  isCurrent?: () => boolean;
+  webSocketEnabled?: boolean;
+  fetch?: typeof fetch;
+  dbName?: string;
+  deviceSeed?: Uint8Array;
+  onSyncCheckpoint?: (checkpoint: string) => void;
   onHistorySync?: (state: RoostHistorySyncState) => void;
 };
 
-export function createMobileRoostSessionData(
-  options: RoostSessionOptions,
-  subscribeWake?: (wake: () => void) => () => void,
-) {
-  const transport = createRoostHistoryTransport(options);
-  const cloud = options.cloud;
-  let cloudActive = false;
-  return createRemoteRoostSessionDataFactory({
-    ...options,
-    accountId: options.accountId
-      ? roostStorageAccount(options.accountId)
-      : options.accountId,
-    active: () => !options.signal.aborted && (options.isCurrent?.() ?? true),
-    ...(cloud && {
-      onCloudHistoryRoute: (active: boolean) => {
-        cloudActive = active;
-        options.onCloudRoute?.(active);
-      },
-      cloudHistory: (sessionId: string) => {
-        return createRoostHistoryReplica({
-          accountId: options.accountId
-            ? roostStorageAccount(options.accountId)
-            : options.accountId,
-          workspaceId: options.workspaceId,
-          machineId: options.machineId,
-          sessionId,
-          replicaNamespace: 'mobile',
-          getBinding: () => roostCloudHistoryBinding(cloud.metadata()),
-          observeBinding: cloud.observe,
-          requestGrant: async (signal) => {
-            const scope = AbortSignal.any([signal, options.signal]);
-            scope.throwIfAborted();
-            if (options.isCurrent && !options.isCurrent())
-              throw new Error('workspace_changed');
-            const grant = await options.getHistoryProof({
-              workspaceId: options.workspaceId,
-              sessionId,
-              machineId: options.machineId,
-              cloudHistory: true,
-            });
-            scope.throwIfAborted();
-            if (options.isCurrent && !options.isCurrent())
-              throw new Error('workspace_changed');
-            if (grant && typeof grant === 'object') {
-              if ('failure' in grant && grant.failure === 'transport')
-                throw new RoostCloudHistoryTransportError();
-              if ('status' in grant && typeof grant.status === 'number')
-                throw new RoostCloudHistoryRequestError(grant.status);
-            }
-            return parseRoostCloudHistoryReadResult(grant);
-          },
-          onSyncState: (sync) => {
-            if (cloudActive) options.onSubscription?.(sync);
-          },
-        });
-      },
-    }),
-    subscribeWake,
-    subscribeHistory: async (_machineId, _sessionId, open, publish, signal) => {
-      let published = false;
-      try {
-        await transport.subscribe(
-          open,
-          (publication) => {
-            published = true;
-            publish(publication);
-            if (!cloudActive)
-              options.onSubscription?.({ checkpoint: publication.checkpoint });
-          },
-          signal,
-        );
-        if (!published && !signal.aborted)
-          throw new Error('history_subscription_unavailable');
-      } catch (error) {
-        if (!cloudActive && !signal.aborted && !options.signal.aborted)
-          options.onSubscription?.({
-            reason:
-              error instanceof Error && error.message
-                ? error.message
-                : 'history_subscription_unavailable',
-          });
-        throw error;
-      }
-    },
-    requestHistoryRead: (_machineId, _sessionId, query) =>
-      transport.read(query),
-    requestHistoryWrite: ({ operation, payload }) =>
-      transport.write(operation, payload),
-  })({ sessionId: options.sessionId });
+type ReplicaHolder = {
+  checkAllowed: () => boolean;
+  getGrant: MobileRoostGrant;
+  onSyncCheckpoint?: (checkpoint: string) => void;
+};
+
+type SharedReplicaEntry = {
+  replica: RoostHistoryReplica;
+  holders: Set<ReplicaHolder>;
+  suspended: boolean;
+  resumeWaiters: Set<() => void>;
+};
+
+const sharedReplicas = new Map<string, SharedReplicaEntry>();
+const replicaEntries = new WeakMap<RoostHistoryReplica, SharedReplicaEntry>();
+
+function wakeSharedReplicaEntry(entry: SharedReplicaEntry): void {
+  entry.suspended = false;
+  for (const resolve of [...entry.resumeWaiters]) {
+    entry.resumeWaiters.delete(resolve);
+    resolve();
+  }
 }
 
-/** Observe the upstream history in the native transcript's window format. */
-export function createUpstreamRoostHistory(options: RoostSessionOptions) {
-  let wake: (() => void) | undefined;
-  let cloudActive = false;
-  let sourceVersion = 0;
-  const data = createMobileRoostSessionData(
-    {
-      ...options,
-      onCloudRoute(active) {
-        if (active !== cloudActive) sourceVersion++;
-        cloudActive = active;
-        options.onCloudRoute?.(active);
+function attachSharedHolder(
+  key: string,
+  entry: SharedReplicaEntry,
+  holder: ReplicaHolder,
+): { replica: RoostHistoryReplica; release: () => void } {
+  entry.holders.add(holder);
+  let released = false;
+  return {
+    replica: entry.replica,
+    release: () => {
+      if (released) return;
+      released = true;
+      entry.holders.delete(holder);
+      if (entry.holders.size === 0) {
+        if (sharedReplicas.get(key) === entry) {
+          sharedReplicas.delete(key);
+        }
+        entry.replica.dispose();
+      }
+    },
+  };
+}
+
+function buildTransportResolver(
+  getActiveGrant: () => MobileRoostGrant | undefined,
+  isAllowed: () => boolean,
+) {
+  return async (opts?: {
+    readonly forceRefresh?: boolean;
+    readonly previousToken?: string;
+    readonly signal?: AbortSignal;
+  }): Promise<RoostStreamsTransportAccess> => {
+    opts?.signal?.throwIfAborted();
+    if (!isAllowed()) throw new Error('workspace_changed');
+    const getGrant = getActiveGrant();
+    if (!getGrant) throw new Error('workspace_changed');
+    if (opts?.forceRefresh || opts?.previousToken) {
+      getGrant.invalidate?.(opts.previousToken);
+    }
+    const grant = await getGrant();
+    opts?.signal?.throwIfAborted();
+    if (!isAllowed()) throw new Error('workspace_changed');
+    return {
+      token: grant.token,
+      gatewayBaseUrl: grant.gatewayBaseUrl,
+      ...(grant.shardHostSuffix
+        ? { shardHostSuffix: grant.shardHostSuffix }
+        : {}),
+    };
+  };
+}
+
+function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(signal.reason ?? new Error('aborted'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      promise.catch(() => {});
+      reject(signal.reason ?? new Error('aborted'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
       },
-    },
-    (next) => {
-      wake = next;
-      return () => {
-        wake = undefined;
-      };
-    },
+      (error) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+export function acquireMobileRoostReplica(options: MobileRoostReplicaOptions): {
+  replica: RoostHistoryReplica;
+  release: () => void;
+} {
+  const scopedAccount = options.accountId
+    ? roostStorageAccount(options.accountId)
+    : options.accountId;
+  const checkAllowed = () =>
+    !options.signal.aborted && (options.isCurrent?.() ?? true);
+  const holder: ReplicaHolder = {
+    checkAllowed,
+    getGrant: options.getGrant,
+    onSyncCheckpoint: options.onSyncCheckpoint,
+  };
+  const shareable = !options.dbName && !options.fetch && !options.deviceSeed;
+  const key = `${scopedAccount ?? 'local'}:${options.workspaceId}:${options.sessionId}`;
+
+  if (shareable) {
+    const existing = sharedReplicas.get(key);
+    if (existing) {
+      if (existing.replica.syncStatus().phase === 'refused') {
+        sharedReplicas.delete(key);
+      } else {
+        if (existing.suspended) wakeSharedReplicaEntry(existing);
+        return attachSharedHolder(key, existing, holder);
+      }
+    }
+  }
+
+  const holders = new Set<ReplicaHolder>([holder]);
+  const isAnyAllowed = () => [...holders].some((h) => h.checkAllowed());
+  const getActiveGrant = () => {
+    const list = [...holders];
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      if (list[i].checkAllowed()) return list[i].getGrant;
+    }
+    return undefined;
+  };
+  const wsEnabled = isStreamsWebSocketEnabled(
+    undefined,
+    options.webSocketEnabled ?? streamsWebSocketEnabled,
   );
+  const replica = createRoostHistoryReplica({
+    accountId: scopedAccount,
+    workspaceId: options.workspaceId,
+    sessionId: options.sessionId,
+    resolveStreamsTransport: buildTransportResolver(
+      getActiveGrant,
+      isAnyAllowed,
+    ),
+    isSyncAllowed: isAnyAllowed,
+    webSocketEnabled: wsEnabled,
+    wsAuthPoolKey: wsEnabled
+      ? workspaceSocketPoolKey(
+          options.workspaceId,
+          options.accountId ?? undefined,
+        )
+      : undefined,
+    ...(options.fetch ? { fetch: options.fetch } : {}),
+    ...(options.dbName ? { dbName: options.dbName } : {}),
+    deviceSeed: options.deviceSeed ?? mobileRoostDeviceSeed(options.accountId),
+    disableWebLocks: true,
+    onSyncState: ({ checkpoint }) => {
+      for (const activeHolder of holders) {
+        if (!activeHolder.onSyncCheckpoint) continue;
+        try {
+          activeHolder.onSyncCheckpoint(checkpoint);
+        } catch {}
+      }
+    },
+  });
+
+  if (!shareable) {
+    let released = false;
+    return {
+      replica,
+      release: () => {
+        if (released) return;
+        released = true;
+        replica.dispose();
+      },
+    };
+  }
+
+  const entry: SharedReplicaEntry = {
+    replica,
+    holders,
+    suspended: false,
+    resumeWaiters: new Set(),
+  };
+  sharedReplicas.set(key, entry);
+  replicaEntries.set(replica, entry);
+  return attachSharedHolder(key, entry, holder);
+}
+
+/** Capture a complete Roost session history snapshot via the shared mobile replica. */
+export async function readMobileRoostSnapshot(
+  options: MobileRoostReplicaOptions,
+): Promise<RoostTurn[]> {
+  const { replica, release } = acquireMobileRoostReplica(options);
+  try {
+    options.signal.throwIfAborted();
+    return await raceAbort(replica.readPublishedSnapshot(), options.signal);
+  } finally {
+    release();
+  }
+}
+
+export async function suspendAllMobileRoostReplicas(): Promise<void> {
+  await Promise.allSettled(
+    [...sharedReplicas.values()].map((entry) => {
+      entry.suspended = true;
+      return entry.replica.suspendSync();
+    }),
+  );
+}
+
+type RoostBatchTurnReader = {
+  readTurns?: (
+    ids: readonly string[],
+  ) => Promise<readonly { readonly state: string; readonly turn?: unknown }[]>;
+};
+
+type ChangeTracker = {
+  needsStructure: boolean;
+  ids: Set<string>;
+};
+
+function recordTrackedChange(
+  tracker: ChangeTracker,
+  change: unknown,
+  maxIds: number,
+): void {
+  if (tracker.needsStructure) return;
+  if (!change || typeof change !== 'object') {
+    tracker.needsStructure = true;
+    tracker.ids.clear();
+    return;
+  }
+  const value = change as { kind?: unknown; ids?: unknown };
+  if (
+    value.kind !== 'changed' ||
+    !Array.isArray(value.ids) ||
+    value.ids.length === 0
+  ) {
+    tracker.needsStructure = true;
+    tracker.ids.clear();
+    return;
+  }
+  for (const id of value.ids) {
+    if (typeof id !== 'string' || !id) {
+      tracker.needsStructure = true;
+      tracker.ids.clear();
+      return;
+    }
+    tracker.ids.add(id);
+    if (tracker.ids.size > maxIds) {
+      tracker.needsStructure = true;
+      tracker.ids.clear();
+      return;
+    }
+  }
+}
+
+function restoreTrackedChanges(
+  tracker: ChangeTracker,
+  prevNeedsStructure: boolean,
+  prevIds: readonly string[],
+  maxIds: number,
+): void {
+  if (prevNeedsStructure) {
+    tracker.needsStructure = true;
+    tracker.ids.clear();
+    return;
+  }
+  if (tracker.needsStructure) return;
+  for (const id of prevIds) {
+    tracker.ids.add(id);
+    if (tracker.ids.size > maxIds) {
+      tracker.needsStructure = true;
+      tracker.ids.clear();
+      return;
+    }
+  }
+}
+
+/** Observe a Roost 0.4.0 bidirectional Streams replica in the mobile transcript window format. */
+export function createUpstreamRoostHistory(options: MobileRoostReplicaOptions) {
+  const { replica, release } = acquireMobileRoostReplica(options);
+  const sharedEntry = replicaEntries.get(replica);
   let generation = 0;
   let consumed = 0;
-  const changes: unknown[] = [];
+  const windowChanges: ChangeTracker = {
+    needsStructure: false,
+    ids: new Set(),
+  };
+  const metadataChanges: ChangeTracker = {
+    needsStructure: false,
+    ids: new Set(),
+  };
+  let lastChangeDeliveredAt = 0;
   let notify: (() => void) | undefined;
-  const observation = data.history.observe((change) => {
-    changes.push(change);
-    generation++;
+  let cancelWait: (() => void) | undefined;
+  const resumeWaiterRefs = new Set<() => void>();
+  let disposed = false;
+
+  const emitSync = () => {
+    if (disposed || options.signal.aborted) return;
+    const sync = replica.syncStatus();
+    options.onHistorySync?.({
+      source: 'streams',
+      phase: sync.phase,
+      ...(sync.httpStatus !== undefined ? { httpStatus: sync.httpStatus } : {}),
+      ...(sync.writeBlocked ? { writeBlocked: true } : {}),
+    });
+  };
+  const unwatchStatus = replica.watchSyncStatus(emitSync);
+  emitSync();
+
+  const observation = replica.history.observe((change) => {
+    recordTrackedChange(windowChanges, change, MAX_TRACKED_CHANGED_IDS);
+    recordTrackedChange(metadataChanges, change, MAX_TRACKED_METADATA_IDS);
+    generation += 1;
     notify?.();
   });
-  // The upstream observation exposes both rows and page promises. Observe
-  // the unused rows rejection as well when the initial page fails.
   void observation.initial.catch(() => {});
-  let initial: typeof observation.initialPage | undefined =
+  let initial: Promise<RoostDirectoryPage> | undefined =
     observation.initialPage;
-  const pageWindow = async (
-    page: Awaited<typeof observation.initialPage>,
-  ): Promise<RoostWindow> => {
-    const source = sourceVersion;
-    const turns = await Promise.all(
-      page.rows.map(async (row) => {
-        if (row.state !== 'ready' || !row.turnId)
-          throw new Error('history_turn_unavailable');
-        const read = await data.history.readTurn(row.turnId);
-        if (
-          read.state !== 'ready' ||
-          !read.turn ||
-          typeof read.turn !== 'object'
-        )
-          throw new Error('history_turn_unavailable');
-        return read.turn as RoostWindow['turns'][number];
-      }),
-    );
+
+  const waitWhileSuspended = async (): Promise<void> => {
+    if (!sharedEntry?.suspended) return;
     options.signal.throwIfAborted();
-    if (source !== sourceVersion)
-      throw new Error('history_observation_superseded');
+    if (disposed) throw new Error('Roost history reader disposed');
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        sharedEntry.resumeWaiters.delete(onResume);
+        resumeWaiterRefs.delete(onResume);
+        reject(options.signal.reason ?? new Error('aborted'));
+      };
+      const onResume = () => {
+        options.signal.removeEventListener('abort', onAbort);
+        sharedEntry.resumeWaiters.delete(onResume);
+        resumeWaiterRefs.delete(onResume);
+        if (options.signal.aborted) {
+          reject(options.signal.reason ?? new Error('aborted'));
+          return;
+        }
+        if (disposed) {
+          reject(new Error('Roost history reader disposed'));
+          return;
+        }
+        resolve();
+      };
+      sharedEntry.resumeWaiters.add(onResume);
+      resumeWaiterRefs.add(onResume);
+      options.signal.addEventListener('abort', onAbort, { once: true });
+    });
+    options.signal.throwIfAborted();
+  };
+
+  const readTurnsByIds = async (
+    turnIds: readonly string[],
+  ): Promise<RoostTurn[]> => {
+    if (turnIds.length === 0) return [];
+    const batchReader = (replica.history as unknown as RoostBatchTurnReader)
+      .readTurns;
+    const reads = batchReader
+      ? await batchReader(turnIds)
+      : await Promise.all(turnIds.map((id) => replica.history.readTurn(id)));
+    options.signal.throwIfAborted();
+    if (reads.length !== turnIds.length) {
+      throw new Error('history_turn_unavailable');
+    }
+    return reads.map((read) => {
+      if (
+        read.state !== 'ready' ||
+        !read.turn ||
+        typeof read.turn !== 'object'
+      ) {
+        throw new Error('history_turn_unavailable');
+      }
+      return read.turn as RoostTurn;
+    });
+  };
+
+  const pageWindow = async (page: RoostDirectoryPage): Promise<RoostWindow> => {
+    const turnIds = page.rows.map((row) => {
+      if (row.state !== 'ready' || !row.turnId) {
+        throw new Error('history_turn_unavailable');
+      }
+      return row.turnId;
+    });
+    const turns = await readTurnsByIds(turnIds);
+    options.signal.throwIfAborted();
     return {
-      checkpoint: page.checkpoint,
-      count: page.totalCount,
-      start: page.startPosition,
       cursor: page.cursor,
+      hasMore: page.hasMoreOlder,
       turns,
     };
   };
-  options.signal.addEventListener(
-    'abort',
-    () => {
-      observation.unsubscribe();
-      data.dispose();
-      notify?.();
-    },
-    { once: true },
-  );
-  return {
-    sessionData: data,
-    wake() {
-      wake?.();
-    },
-    /** Re-reads the latest window even without a history change event. */
-    reload() {
-      generation++;
-      notify?.();
-    },
-    metadataChanged(metadata: readonly Record<string, unknown>[] | undefined) {
-      const seen = changes.splice(0);
-      if (!metadata) return true;
-      const roles = new Map(metadata.map((row) => [row.id, row.role]));
-      return seen.some((change) => {
-        if (!change || typeof change !== 'object') return true;
-        const value = change as { kind?: unknown; ids?: unknown };
-        return (
-          value.kind !== 'changed' ||
-          !Array.isArray(value.ids) ||
-          value.ids.some((id) => !roles.has(id) || roles.get(id) === 'user')
+
+  const cleanup = () => {
+    if (disposed) return;
+    disposed = true;
+    unwatchStatus();
+    observation.unsubscribe();
+    release();
+    notify?.();
+    cancelWait?.();
+    for (const wakeWaiter of [...resumeWaiterRefs]) {
+      wakeWaiter();
+    }
+  };
+  if (options.signal.aborted) {
+    cleanup();
+  } else {
+    options.signal.addEventListener('abort', cleanup, { once: true });
+  }
+
+  const older = async (window: RoostWindow): Promise<RoostWindow> => {
+    if (!window.cursor) return window;
+    const page = await pageWindow(
+      await replica.history.readOlderDirectoryPage(
+        window.cursor,
+        DEFAULT_PAGE_SIZE,
+      ),
+    );
+    const existingIds = new Set(window.turns.map((turn) => turn.id));
+    const prepended = page.turns.filter((turn) => !existingIds.has(turn.id));
+    return {
+      cursor: page.cursor,
+      hasMore: page.hasMore,
+      turns: [...prepended, ...window.turns],
+    };
+  };
+
+  const readLatestWindow = async (): Promise<RoostWindow> => {
+    await waitWhileSuspended();
+    const pending = initial;
+    initial = undefined;
+    let page: RoostDirectoryPage;
+    let started: number;
+    let prevNeedsStructure: boolean;
+    let prevIds: string[];
+    if (pending) {
+      page = await pending;
+      // observation.initialPage includes tail-join's initial import; snapshot
+      // generation and pending changes after it resolves so its own structure
+      // notification does not trigger an immediate duplicate page read.
+      started = generation;
+      prevNeedsStructure = windowChanges.needsStructure;
+      prevIds = [...windowChanges.ids];
+      windowChanges.needsStructure = false;
+      windowChanges.ids.clear();
+    } else {
+      started = generation;
+      prevNeedsStructure = windowChanges.needsStructure;
+      prevIds = [...windowChanges.ids];
+      windowChanges.needsStructure = false;
+      windowChanges.ids.clear();
+      try {
+        page = await replica.history.readLatestDirectoryPage(DEFAULT_PAGE_SIZE);
+      } catch (error) {
+        restoreTrackedChanges(
+          windowChanges,
+          prevNeedsStructure,
+          prevIds,
+          MAX_TRACKED_CHANGED_IDS,
         );
-      });
-    },
-    async metadata() {
-      if (cloudActive) return readSessionHistoryMetadata(data.history);
-      return readSessionHistoryMetadata({
-        readDirectory: data.history.readDirectory,
-      });
-    },
-    async latest() {
-      const started = generation;
-      const pending = initial;
-      initial = undefined;
-      const page = pending
-        ? await pending
-        : await data.history.readLatestDirectoryPage(40);
+        throw error;
+      }
+    }
+    try {
       const window = await pageWindow(page);
       consumed = started;
       return window;
-    },
-    async older(window: RoostWindow) {
-      if (!window.cursor) return window;
-      const page = await pageWindow(
-        await data.history.readOlderDirectoryPage(window.cursor, 40),
+    } catch (error) {
+      restoreTrackedChanges(
+        windowChanges,
+        prevNeedsStructure,
+        prevIds,
+        MAX_TRACKED_CHANGED_IDS,
       );
+      throw error;
+    }
+  };
+
+  const waitForNextSignal = (): Promise<void> =>
+    new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        if (notify === onNotify) notify = undefined;
+        if (cancelWait === onNotify) cancelWait = undefined;
+        reject(options.signal.reason ?? new Error('aborted'));
+      };
+      const onNotify = () => {
+        options.signal.removeEventListener('abort', onAbort);
+        if (notify === onNotify) notify = undefined;
+        if (cancelWait === onNotify) cancelWait = undefined;
+        if (options.signal.aborted) {
+          reject(options.signal.reason ?? new Error('aborted'));
+          return;
+        }
+        if (disposed) {
+          reject(new Error('Roost history reader disposed'));
+          return;
+        }
+        resolve();
+      };
+      notify = onNotify;
+      cancelWait = onNotify;
+      options.signal.addEventListener('abort', onAbort, { once: true });
+    });
+
+  const waitCoalesceDelay = (delayMs: number): Promise<void> =>
+    new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        if (cancelWait === finish) cancelWait = undefined;
+        reject(options.signal.reason ?? new Error('aborted'));
+      };
+      const finish = () => {
+        clearTimeout(timer);
+        options.signal.removeEventListener('abort', onAbort);
+        if (cancelWait === finish) cancelWait = undefined;
+        if (options.signal.aborted) {
+          reject(options.signal.reason ?? new Error('aborted'));
+          return;
+        }
+        if (disposed) {
+          reject(new Error('Roost history reader disposed'));
+          return;
+        }
+        resolve();
+      };
+      const timer = setTimeout(finish, delayMs);
+      cancelWait = finish;
+      options.signal.addEventListener('abort', onAbort, { once: true });
+    });
+
+  return {
+    replica,
+    syncStatus: () => replica.syncStatus(),
+    wake() {
+      if (sharedEntry) wakeSharedReplicaEntry(sharedEntry);
+      if (!disposed) replica.refresh();
+    },
+    reload() {
+      lastChangeDeliveredAt = 0;
+      windowChanges.needsStructure = true;
+      windowChanges.ids.clear();
+      metadataChanges.needsStructure = true;
+      metadataChanges.ids.clear();
+      generation += 1;
+      notify?.();
+    },
+    consumeMetadataRefresh(
+      metadata: readonly Record<string, unknown>[] | undefined,
+      windowTurns?: readonly RoostTurn[],
+    ): 'none' | 'patch' | 'full' {
+      const needsStructure = metadataChanges.needsStructure;
+      const ids = [...metadataChanges.ids];
+      metadataChanges.needsStructure = false;
+      metadataChanges.ids.clear();
+      if (!metadata) return 'full';
+      const windowFirstId = windowTurns?.[0]?.id;
+      const canPatchFromWindow =
+        windowFirstId !== undefined &&
+        metadata.some((row) => row.id === windowFirstId);
+      if (needsStructure) {
+        return canPatchFromWindow ? 'patch' : 'full';
+      }
+      if (ids.length === 0) return 'none';
+      const roles = new Map(metadata.map((row) => [row.id, row.role]));
+      const windowIds = new Set((windowTurns ?? []).map((turn) => turn.id));
+      let needsPatch = false;
+      for (const id of ids) {
+        if (roles.has(id) && roles.get(id) !== 'user') continue;
+        if (!windowIds.has(id)) return 'full';
+        needsPatch = true;
+      }
+      if (!needsPatch) return 'none';
+      return canPatchFromWindow ? 'patch' : 'full';
+    },
+    metadataChanged(metadata: readonly Record<string, unknown>[] | undefined) {
+      return this.consumeMetadataRefresh(metadata) !== 'none';
+    },
+    async metadata() {
+      await waitWhileSuspended();
+      return readSessionHistoryMetadata(replica.history);
+    },
+    latest: readLatestWindow,
+    async refreshWindow(currentWindow?: RoostWindow): Promise<RoostWindow> {
+      await waitWhileSuspended();
       if (
-        page.start + page.turns.length !== window.start ||
-        page.count !== window.count ||
-        (page.checkpoint &&
-          window.checkpoint &&
-          page.checkpoint !== window.checkpoint)
-      )
-        throw new Error('history_observation_superseded');
-      return { ...page, turns: [...page.turns, ...window.turns] };
-    },
-    async waitForChange(_window: RoostWindow) {
-      if (consumed === generation)
-        await new Promise<void>((resolve) => {
-          notify = resolve;
-        });
-      notify = undefined;
-      options.signal.throwIfAborted();
+        !currentWindow ||
+        windowChanges.needsStructure ||
+        windowChanges.ids.size === 0
+      ) {
+        return readLatestWindow();
+      }
+      const indexById = new Map<string, number>();
+      for (let i = 0; i < currentWindow.turns.length; i += 1) {
+        indexById.set(currentWindow.turns[i].id, i);
+      }
+      const changedIds = [...windowChanges.ids];
+      if (!changedIds.every((id) => indexById.has(id))) {
+        return readLatestWindow();
+      }
       const started = generation;
-      const window = await pageWindow(
-        await data.history.readLatestDirectoryPage(40),
-      );
-      consumed = started;
-      return window;
+      windowChanges.ids.clear();
+      try {
+        const batchReader = (replica.history as unknown as RoostBatchTurnReader)
+          .readTurns;
+        const reads = batchReader
+          ? await batchReader(changedIds)
+          : await Promise.all(
+              changedIds.map((id) => replica.history.readTurn(id)),
+            );
+        options.signal.throwIfAborted();
+        if (reads.length !== changedIds.length) {
+          return readLatestWindow();
+        }
+        const nextTurns = [...currentWindow.turns];
+        for (let i = 0; i < changedIds.length; i += 1) {
+          const read = reads[i];
+          if (
+            read.state !== 'ready' ||
+            !read.turn ||
+            typeof read.turn !== 'object'
+          ) {
+            // Fall back to a full page read if a turn was superseded or removed.
+            return readLatestWindow();
+          }
+          const turn = read.turn as RoostTurn;
+          const idx = indexById.get(changedIds[i]);
+          if (idx === undefined || turn.id !== changedIds[i]) {
+            return readLatestWindow();
+          }
+          nextTurns[idx] = turn;
+        }
+        consumed = started;
+        return {
+          cursor: currentWindow.cursor,
+          hasMore: currentWindow.hasMore,
+          turns: nextTurns,
+        };
+      } catch (error) {
+        restoreTrackedChanges(
+          windowChanges,
+          false,
+          changedIds,
+          MAX_TRACKED_CHANGED_IDS,
+        );
+        throw error;
+      }
     },
+    older,
+    async restoreToAnchor(
+      window: RoostWindow,
+      anchorTurnId: string,
+      maxPages = MAX_RESTORE_ANCHOR_PAGES,
+    ): Promise<RoostWindow> {
+      let current = window;
+      let pages = 0;
+      while (
+        current.cursor &&
+        pages < maxPages &&
+        !current.turns.some((turn) => turn.id === anchorTurnId)
+      ) {
+        current = await older(current);
+        pages += 1;
+      }
+      return current;
+    },
+    async waitForChange(): Promise<void> {
+      options.signal.throwIfAborted();
+      if (disposed) throw new Error('Roost history reader disposed');
+      if (consumed === generation) {
+        await waitForNextSignal();
+      }
+      const remaining =
+        lastChangeDeliveredAt > 0
+          ? STREAM_COALESCE_MS - (Date.now() - lastChangeDeliveredAt)
+          : 0;
+      if (remaining > 0) {
+        await waitCoalesceDelay(remaining);
+      }
+      lastChangeDeliveredAt = Date.now();
+    },
+    readTurn(turnId: string) {
+      return replica.history.readTurn(turnId);
+    },
+    compareTurnOrder(a: string, b: string) {
+      return replica.history.compareTurnOrder
+        ? replica.history.compareTurnOrder(a, b)
+        : Promise.resolve(null);
+    },
+    readPublishedSnapshot() {
+      return replica.readPublishedSnapshot();
+    },
+    acceptUserTurn(entry: {
+      readonly id: string;
+      readonly [key: string]: unknown;
+    }) {
+      return replica.acceptUserTurn(entry);
+    },
+    lookupUserTurnById(turnId: string): Promise<RoostUserTurnLookupResult> {
+      return replica.lookupUserTurnById(turnId);
+    },
+    respondPermission(
+      requestId: string,
+      outcome: Record<string, unknown>,
+      opts?: { readonly turnId?: string },
+    ) {
+      return replica.respondPermission(requestId, outcome, opts);
+    },
+    writeNoticeState(
+      turnId: string,
+      nextEntry: Record<string, unknown>,
+      suffix: string,
+    ) {
+      return replica.writeNoticeState(turnId, nextEntry, suffix);
+    },
+    waitForUploadAck(
+      timeoutMs?: number,
+      signal?: AbortSignal,
+      uploadOptions?: { readonly resumeWriteBlocked?: boolean },
+    ) {
+      return replica.waitForUploadAck(timeoutMs, signal, uploadOptions);
+    },
+    dispose: cleanup,
   };
 }

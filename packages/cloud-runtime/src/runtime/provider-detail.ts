@@ -126,7 +126,9 @@ export async function readProviderMachine(
   check: () => void,
 ) {
   check();
-  const meta = await openSettings(`${args.workspaceId}:meta`, grant, signal);
+  const meta = await openSettings(`${args.workspaceId}:meta`, grant, signal, {
+    cached: true,
+  });
   check();
   const room = `machine-${args.machineId}`,
     root = record(meta.flock.get(['m', room]));
@@ -149,6 +151,7 @@ export async function readProvider(
     `${args.workspaceId}:mf:${args.machineId}`,
     grant,
     signal,
+    { cached: true },
   );
   check();
   const direct = record(replica.flock.get(['agentConfig', args.id]));

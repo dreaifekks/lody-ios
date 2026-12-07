@@ -15,6 +15,7 @@ public struct LodyWorkingGrid: View {
     private let size: CGFloat
     private let color: Color
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
 
     public init(size: CGFloat = LodyIconSize.xs, color: Color = LodyColor.accentDefault) {
         self.size = size
@@ -22,7 +23,7 @@ public struct LodyWorkingGrid: View {
     }
 
     public var body: some View {
-        TimelineView(.animation(paused: reduceMotion)) { context in
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion || scenePhase != .active)) { context in
             Canvas { graphics, canvas in
                 let time = context.date.timeIntervalSinceReferenceDate / Self.period
                 let tile = canvas.width / (3 + 2 * Self.gap)

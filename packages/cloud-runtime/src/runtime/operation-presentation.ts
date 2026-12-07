@@ -27,27 +27,48 @@ export function operationPresentation(raw: any): OperationPresentation {
   const creates =
     raw.operationKind === 'session_create' ||
     raw.operationKind === 'session_create_many';
+  const chats =
+    raw.operationKind === 'session_chat' ||
+    raw.operationKind === 'session_chat_many';
   if (raw.type === 'operation_progress') {
+    if (!creates && !chats) return { cards, notices };
     for (const [index, item] of (raw.items ?? []).entries()) {
+      if (typeof item?.target?.sessionId !== 'string' || !item.target.sessionId)
+        continue;
       cards.push({
         id: String(index),
-        kind: 'created',
+        kind: creates ? 'created' : 'reply',
         sessionId: item.target.sessionId,
-        label: item.label,
-        status: item.status,
+        label: typeof item.label === 'string' ? item.label : undefined,
+        status: typeof item.status === 'string' ? item.status : 'unknown',
       });
     }
     return { cards, notices };
   }
   if (raw.type === 'operation_completion_batch') {
-    for (const member of raw.members ?? []) {
+    const seenCardIds = new Set<string>();
+    for (const [memberIndex, member] of (raw.members ?? []).entries()) {
       const presentation = operationPresentation(member);
-      cards.push(
-        ...presentation.cards.map((card) => ({
+      const deliveryPrefix =
+        typeof member?.deliveryId === 'string' && member.deliveryId
+          ? member.deliveryId
+          : `member-${memberIndex}`;
+      for (const card of presentation.cards) {
+        let cardId = `${deliveryPrefix}/${card.id}`;
+        if (seenCardIds.has(cardId)) {
+          cardId = `${deliveryPrefix}/${memberIndex}/${card.id}`;
+          let suffix = 1;
+          while (seenCardIds.has(cardId)) {
+            cardId = `${deliveryPrefix}/${memberIndex}/${card.id}#${suffix}`;
+            suffix += 1;
+          }
+        }
+        seenCardIds.add(cardId);
+        cards.push({
           ...card,
-          id: `${member.deliveryId}/${card.id}`,
-        })),
-      );
+          id: cardId,
+        });
+      }
       notices.push(...presentation.notices);
     }
     if (
@@ -112,7 +133,7 @@ export function operationPresentation(raw: any): OperationPresentation {
       item.status !== 'cancelled'
     )
       continue;
-    if (!item.target) {
+    if (typeof item?.target?.sessionId !== 'string' || !item.target.sessionId) {
       if (item.status === 'failed' || item.status === 'cancelled') {
         notices.push({
           kind: item.status,
@@ -121,16 +142,25 @@ export function operationPresentation(raw: any): OperationPresentation {
       }
       continue;
     }
+    const rawStatus = typeof item.status === 'string' ? item.status : 'unknown';
     cards.push({
       id: String(index),
       kind: creates ? 'created' : 'reply',
       sessionId: item.target.sessionId,
-      label: item.label,
-      status: item.status === 'active' ? 'running' : item.status,
-      detail: item.status === 'failed' ? item.error.message : undefined,
-      reply: item.status === 'succeeded' ? item.output?.text : undefined,
+      label: typeof item.label === 'string' ? item.label : undefined,
+      status: rawStatus === 'active' ? 'running' : rawStatus,
+      detail:
+        rawStatus === 'failed' && typeof item.error?.message === 'string'
+          ? item.error.message
+          : undefined,
+      reply:
+        rawStatus === 'succeeded' && typeof item.output?.text === 'string'
+          ? item.output.text
+          : undefined,
       replyTruncated:
-        item.status === 'succeeded' ? item.output?.truncated : undefined,
+        rawStatus === 'succeeded' && typeof item.output?.truncated === 'boolean'
+          ? item.output.truncated
+          : undefined,
     });
   }
   return { cards, notices };

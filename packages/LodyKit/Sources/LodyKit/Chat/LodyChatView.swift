@@ -185,6 +185,40 @@ final class LodyChatView: LodyAppearanceView, UICollectionViewDelegateFlowLayout
   }
   var onStop: ([String: Any]) -> Void = { _ in }
   var onSteer: ([String: Any]) -> Void = { _ in }
+  var onQueueAction: (ChatQueueAction) -> Void = { _ in }
+  var onQueueEditSave: ([String: Any]) -> Void = { _ in }
+  var onQueueEditCancel: (String) -> Void = { _ in }
+  var queuedItems: [QueuedMessageItem] = []
+  var hasAuthoritativeQueue = false
+  var suppressedQueueKeys = Set<String>()
+
+  func setQueuedItems(
+    _ items: [QueuedMessageItem],
+    transcriptEntryIDs: Set<String>? = nil,
+    authoritative: Bool = false
+  ) {
+    let wasAuthoritative = hasAuthoritativeQueue
+    if authoritative || !items.isEmpty {
+      hasAuthoritativeQueue = true
+    }
+    guard queuedItems != items || hasAuthoritativeQueue != wasAuthoritative else { return }
+    var suppressed = suppressedQueueKeys
+    if let transcriptEntryIDs {
+      let nextIDs = Set(items.map(\.id))
+      for removed in queuedItems where !nextIDs.contains(removed.id) && !transcriptEntryIDs.contains(removed.id) {
+        suppressed.insert(removed.id)
+        suppressed.insert(removed.cid)
+      }
+    }
+    queuedItems = items
+    updateComposerQueue(suppressedHandoffIDs: suppressed)
+  }
+
+  func setSuppressedQueueKeys(_ keys: Set<String>) {
+    guard suppressedQueueKeys != keys else { return }
+    suppressedQueueKeys = keys
+    updateComposerQueue(suppressedHandoffIDs: keys)
+  }
   var onErrorRetry: ([String: Any]) -> Void = { _ in }
   var onPlanDecision: ([String: Any]) -> Void = { _ in }
   /// Accept (`true`) or dismiss an Agent's proposal row; the owner reports back through `setProposalState`.
@@ -212,7 +246,9 @@ final class LodyChatView: LodyAppearanceView, UICollectionViewDelegateFlowLayout
   var turnInfoEnabled = false
   var onFilePress: ([String: Any]) -> Void = { _ in }
   var onLinkPress: (String) -> Void = { href in
-    if let url = URL(string: href), ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
+    if case .session = AppLink.parse(href), let url = URL(string: href) {
+      LodyApplication.shared.open(url)
+    } else if let url = ChatWebLink.openableURL(href) {
       UIApplication.shared.open(url)
     }
   }
@@ -233,7 +269,14 @@ final class LodyChatView: LodyAppearanceView, UICollectionViewDelegateFlowLayout
   var onMentionBrowse: ([String: Any]) -> Void = { _ in }
   let titleButton = ChatNavigationTitleButton()
   var pageOwnsHeader = false { didSet { composer.fullScreenTopInset = pageHeaderHeight } }
-  var pageHeaderHeight: CGFloat { pageOwnsHeader ? 56 : 0 }
+  var pageHeaderSitsInTopSafeArea = false {
+    didSet {
+      guard pageHeaderSitsInTopSafeArea != oldValue else { return }
+      composer.fullScreenTopInset = pageHeaderHeight
+      setNeedsLayout()
+    }
+  }
+  var pageHeaderHeight: CGFloat { (pageOwnsHeader && !pageHeaderSitsInTopSafeArea) ? 56 : 0 }
   var tabsAnchorView: UIView { titleButton }
   private var navigationTitle = ""
   private var navigationSubtitle = ""
@@ -266,6 +309,7 @@ final class LodyChatView: LodyAppearanceView, UICollectionViewDelegateFlowLayout
   var composerRetired = false
   let edgeFade = LodyEdgeFade()
   let overlay = ChatOverlay()
+  var liveStatusLabel: String?
   var shareSelection: ChatShareSelectionSession?
   let shareSelectionToolbar = ChatSelectionToolbar()
   var onPreviewShareImage: ((ChatShareSelectionSession, [RuntimeContract.ConversationShareMessage]) -> Void)?
@@ -326,14 +370,26 @@ final class LodyChatView: LodyAppearanceView, UICollectionViewDelegateFlowLayout
   var lastRenderTime = 0.0
   var renderTailLength = 0
   var rows: [String: ChatRow] = [:]
+  /// Outgoing rows kept readable while UIKit commits or animates a snapshot transition.
+  var retiringRows: [String: ChatRow] = [:]
   var pendingEntries: (json: String, animate: Bool, epoch: Int)?
   var pendingSnapshotEntries: Set<String> = []
   var snapshotEntries: Set<String> = []
   var preparedEntries: PreparedChatEntries?
   var workDurationTimer: Timer?
+  var workDurationBaselines: [String: (projectedAt: Double, durationMs: Int)] = [:]
   let preparation = DispatchQueue(label: "ai.lody.mobile.chat", qos: .userInitiated)
   var decoding = false
-  var displayError: String? { didSet { composer.displayError = displayError } }
+  var displayError: String? {
+    didSet {
+      composer.displayError = displayError
+      if displayError != nil {
+        empty.isHidden = true
+      } else if !tabClosed {
+        empty.isHidden = !rows.isEmpty
+      }
+    }
+  }
   var applying = false
   var needsApply = false
   var needsTextRefresh = false
@@ -446,6 +502,23 @@ final class LodyChatView: LodyAppearanceView, UICollectionViewDelegateFlowLayout
     }
   }
 
+  static func cellKind(for row: ChatRow) -> String {
+    if row.kind == "chat_failed" || row.kind == "agent_warning" { return "error" }
+    if row.kind == "proposal" { return "proposal" }
+    if row.kind == "file", row.file != nil { return "file-card" }
+    if row.kind.hasPrefix("operation") { return "operation" }
+    if row.subagent != nil { return "subagent" }
+    if row.kind == "meta" { return "meta" }
+    if row.kind == "changesHeader" { return "changesHeader" }
+    if row.kind == "tasksHeader" { return "tasksHeader" }
+    if row.kind == "attachments" { return "attachments" }
+    if row.kind == "imageStack" { return "image-stack" }
+    if row.image != nil { return "image" }
+    if row.kind == "proposed_plan" { return "proposed-plan" }
+    if row.kind == "text" || row.kind == "thought" { return "markdown" }
+    return "message"
+  }
+
   /// The output card's tasks row: a live spinner or the stack glyph, the count, and the newest
   /// running task's latest step; it opens the task sheet (`TasksController`).
   private let taskHeaderRegistration = UICollectionView.CellRegistration<ChatFileCell, ChatRow> { cell, _, row in
@@ -522,8 +595,11 @@ final class LodyChatView: LodyAppearanceView, UICollectionViewDelegateFlowLayout
     collection.register(ChatMessageActionsCell.self, forCellWithReuseIdentifier: "meta")
     collection.register(ChatPlanCell.self, forCellWithReuseIdentifier: "proposed-plan")
     collection.register(ChatMarkdownCell.self, forCellWithReuseIdentifier: "markdown")
+    collection.register(UICollectionViewCell.self, forCellWithReuseIdentifier: "fallback")
     dataSource = UICollectionViewDiffableDataSource<String, String>(collectionView: collection) { [weak self] collection, index, id in
-      guard let self, let row = self.rows[id] else { return nil }
+      guard let self, let row = self.rows[id] ?? self.retiringRows[id] else {
+        return collection.dequeueReusableCell(withReuseIdentifier: "fallback", for: index)
+      }
       let builtCell: UICollectionViewCell = {
       if row.kind == "chat_failed" || row.kind == "agent_warning" {
         let cell = collection.dequeueReusableCell(withReuseIdentifier: "error", for: index) as! ChatErrorCell
@@ -602,6 +678,10 @@ final class LodyChatView: LodyAppearanceView, UICollectionViewDelegateFlowLayout
         cell.canEdit = { [weak self] in self?.editableMessageID == row.entryID }
         cell.onEdit = { [weak self] in self?.onEditMessage(["entryId": row.entryID]) }
         cell.keptImages = self.keptImages
+        cell.onInspectAuthor = { [weak self] author, sourceView in
+          self?.presentAuthorDetails(author, canOpenSource: row.authorSourceNavigable, from: sourceView)
+        }
+        cell.onOpenSourceSession = { [weak self] sessionId in self?.onOperationOpen(sessionId) }
         cell.configure(row, workspace: self.imageWorkspace, session: self.imageSession, expanded: self.expandedAttachments.contains(row.entryID))
         cell.onToggle = { [weak self] in self?.toggleExpansion(row) }
         cell.onPreview = { [weak self] attachment, image in
@@ -657,6 +737,10 @@ final class LodyChatView: LodyAppearanceView, UICollectionViewDelegateFlowLayout
       cell.onInteraction = { [weak self] in self?.pauseTracking() }
       cell.canEdit = { [weak self] in self?.editableMessageID == row.entryID && row.kind == "user" }
       cell.onEdit = { [weak self] in self?.onEditMessage(["entryId": row.entryID]) }
+      cell.onInspectAuthor = { [weak self] author, sourceView in
+        self?.presentAuthorDetails(author, canOpenSource: row.authorSourceNavigable, from: sourceView)
+      }
+      cell.onOpenSourceSession = { [weak self] sessionId in self?.onOperationOpen(sessionId) }
       cell.label.onLink = row.kind == "user" ? { [weak self] in self?.openUserMessageLink($0) } : nil
       cell.onToggle = { [weak self] in self?.toggleExpansion(row) }
       cell.onActivate = { [weak self] in
@@ -695,6 +779,9 @@ final class LodyChatView: LodyAppearanceView, UICollectionViewDelegateFlowLayout
     }
     composer.onStop = { [weak self] in self?.onStop([:]) }
     composer.onSteer = { [weak self] in self?.onSteer(["id": $0]) }
+    composer.onQueueAction = { [weak self] in self?.onQueueAction($0) }
+    composer.onQueueEditSave = { [weak self] in self?.onQueueEditSave($0) }
+    composer.onQueueEditCancel = { [weak self] in self?.onQueueEditCancel($0) }
     composer.onReconnect = { [weak self] in self?.onReconnect([:]) }
     composer.onPreview = { [weak self] in self?.onPreview(["action": $0]) }
     addSubview(simulatorPreview)
@@ -759,6 +846,10 @@ final class LodyChatView: LodyAppearanceView, UICollectionViewDelegateFlowLayout
     ])
     composerBottom = composer.bottomAnchor.constraint(equalTo: keyboardLayoutGuide.topAnchor)
     composerBottom.isActive = true
+    let center = NotificationCenter.default
+    center.addObserver(self, selector: #selector(pauseWorkDurationTimerForBackground), name: UIApplication.willResignActiveNotification, object: nil)
+    center.addObserver(self, selector: #selector(pauseWorkDurationTimerForBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
+    center.addObserver(self, selector: #selector(resumeWorkDurationTimerIfNeeded), name: UIApplication.didBecomeActiveNotification, object: nil)
   }
 
   override func layoutSubviews() {
@@ -865,6 +956,34 @@ final class LodyChatView: LodyAppearanceView, UICollectionViewDelegateFlowLayout
     attachTitle()
   }
 
+  private func nearestHostController() -> UIViewController? {
+    if let scrollOwner { return scrollOwner.parent ?? scrollOwner }
+    var responder = next
+    while let current = responder {
+      if let controller = current as? UIViewController {
+        return controller.parent ?? controller
+      }
+      responder = current.next
+    }
+    return nil
+  }
+
+  func presentAuthorDetails(_ author: ChatMessageAuthor, canOpenSource: Bool, from sourceView: UIView) {
+    guard shareSelection == nil,
+          sourceView.window != nil,
+          let host = nearestHostController(),
+          host.presentedViewController == nil else { return }
+    pauseTracking()
+    let panel = ChatMessageAuthorPopoverController(author: author, canOpenSource: canOpenSource) { [weak self] target in
+      self?.onOperationOpen(target)
+    }
+    panel.popoverPresentationController?.delegate = panel
+    panel.popoverPresentationController?.permittedArrowDirections = [.up, .down]
+    panel.popoverPresentationController?.sourceView = sourceView
+    panel.popoverPresentationController?.sourceRect = sourceView.bounds
+    host.present(panel, animated: true)
+  }
+
   private func bindScrollOwnerIfNeeded() {
     guard window != nil, scrollOwner == nil else { return }
     var responder = next
@@ -918,9 +1037,11 @@ final class LodyChatView: LodyAppearanceView, UICollectionViewDelegateFlowLayout
   }
 
   // Off-window views have no size class yet; fall back to the idiom until the
-  // window reports one.
+  // window reports one. Before iOS 26, compact sheets have no system Liquid Glass
+  // surface behind clear content, so keep the solid reading canvas.
   var processBackground: UIColor {
     guard !processEntryID.isEmpty else { return .lodyBackground }
+    guard #available(iOS 26.0, *) else { return .lodyBackground }
     switch window?.traitCollection.horizontalSizeClass ?? .unspecified {
     case .compact: return .clear
     case .regular: return .lodyBackground
@@ -968,6 +1089,17 @@ final class LodyChatView: LodyAppearanceView, UICollectionViewDelegateFlowLayout
     }
   }
 
+  func setLiveStatusLabel(_ label: String?) {
+    let normalized = label?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let next = (normalized?.isEmpty == false) ? normalized : nil
+    guard liveStatusLabel != next else { return }
+    liveStatusLabel = next
+    applyOverlay()
+    if !transcript.entries.isEmpty || pendingSend != nil {
+      applyRows()
+    }
+  }
+
   override func didMoveToWindow() {
     super.didMoveToWindow()
     backgroundColor = processBackground
@@ -1005,7 +1137,19 @@ final class LodyChatView: LodyAppearanceView, UICollectionViewDelegateFlowLayout
       attachTitle()
       if pendingEntries != nil { scheduleUpdate() }
       renderFrame()
+      updateWorkDurationTimer(rows: Array(rows.values))
     }
+  }
+
+  @objc private func pauseWorkDurationTimerForBackground() {
+    workDurationTimer?.invalidate()
+    workDurationTimer = nil
+  }
+
+  @objc private func resumeWorkDurationTimerIfNeeded() {
+    guard window != nil, UIApplication.shared.applicationState == .active else { return }
+    _ = tickWorkDuration()
+    updateWorkDurationTimer(rows: Array(rows.values))
   }
 
   @objc private func handleCollectionTap(_ tap: UITapGestureRecognizer) {
@@ -1036,6 +1180,8 @@ final class LodyChatView: LodyAppearanceView, UICollectionViewDelegateFlowLayout
       onFilePress(["path": target.path, "line": target.line ?? 0])
     } else if let pr = ChatPullRequestLink(href), onPullRequestLink(pr) {
       return
+    } else if SessionLink(href) == nil, case .session = AppLink.parse(href), let url = URL(string: href) {
+      LodyApplication.shared.open(url)
     } else {
       onLinkPress(href)
     }
@@ -1226,6 +1372,9 @@ final class LodyChatView: LodyAppearanceView, UICollectionViewDelegateFlowLayout
     incoming.onSend = old.onSend
     incoming.onStop = old.onStop
     incoming.onSteer = old.onSteer
+    incoming.onQueueAction = old.onQueueAction
+    incoming.onQueueEditSave = old.onQueueEditSave
+    incoming.onQueueEditCancel = old.onQueueEditCancel
     incoming.onReconnect = old.onReconnect
     incoming.onPreview = old.onPreview
     incoming.onMentionBrowse = old.onMentionBrowse

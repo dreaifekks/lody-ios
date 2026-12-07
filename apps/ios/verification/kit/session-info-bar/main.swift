@@ -89,6 +89,32 @@ settled = await PullRequestMergeSettle.run(read: { throw NSError(domain: "synthe
 check(settled == nil, "a failed read ends settling")
 print("PASS: merge state read after Ready for review until the catalog converges")
 
+// Web `resolveSessionPullRequestLinkList`: every PR across repositories, primary first.
+do {
+  var linked = SessionItem(id: "linked")
+  let older = SessionPullRequest(repository: "owner/repo", number: 1, status: "merged", url: "https://github.com/owner/repo/pull/1")
+  let current = SessionPullRequest(repository: "owner/repo", number: 4, status: "open", url: "https://github.com/owner/repo/pull/4")
+  let other = SessionPullRequest(repository: "acme/api", number: 9, status: "open", url: "https://github.com/acme/api/pull/9")
+  linked.pullRequests = [older, current, other]
+  linked.pullRequestLinks = [SessionPullRequestLink(url: "https://github.com/acme/web/pull/2", repository: "acme/web", number: 2, reason: "checking")]
+  let links = bar(linked).links
+  check(bar(linked).pullRequest == current, "the repository's latest PR stays primary over a newer PR elsewhere")
+  check(links.map(\.url) == [current.url!, other.url!, older.url!, "https://github.com/acme/web/pull/2"],
+        "primary first, other associations newest first, then unconfirmed links")
+  check(links.map(\.primary) == [true, false, false, false], "only the primary PR is marked")
+  check(links.last?.pullRequest == nil && links.last?.reason == "checking", "an unconfirmed link keeps its reason")
+  linked.pullRequests = [other]
+  check(bar(linked).pullRequest == other, "without a PR in the repository the latest PR anywhere is primary")
+  linked.pullRequests = []
+  check(bar(linked).pullRequest == nil && bar(linked).links.count == 1 && bar(linked).actions.isEmpty,
+        "a pending link alone lists without inventing a PR or PR actions")
+  var copy = SessionItem(id: "copy")
+  copy.pullRequests = [current, other]
+  copy.unlinkPullRequest("https://github.com/OWNER/repo/pull/4")
+  check(copy.pullRequests == [other], "an unlinked URL leaves the fixture catalog case-insensitively")
+}
+print("PASS: linked PRs list across repositories with the primary first")
+
 // Release the pending write explicitly after navigation, without clocks or network.
 @MainActor final class ArchiveGate {
   var continuation: CheckedContinuation<Void, Error>?
@@ -133,3 +159,31 @@ let zeroLineData = Data(#"{"id":"files","diff":{"add":0,"del":0,"files":2}}"#.ut
 let decodedZeroLine = try JSONDecoder().decode(SessionItem.self, from: zeroLineData)
 check(decodedZeroLine.diff["files"] == 2 && bar(decodedZeroLine).hasDiff, "Catalog decoding preserves file counts independently of text lines")
 print("PASS: zero-line and mixed workspace summaries retain the review entry")
+
+// Any valid GitHub PR link opens the native PR page (same-repo, cross-repo, or no-repo); non-PR links return nil.
+let projectRepos = ["Lody/Zed", "lody/docs"]
+let knownPr = SessionPullRequest(repository: "Lody/Zed", number: 7, status: "draft", ci: "p", url: "https://github.com/Lody/Zed/pull/7")
+let sameRepoLink = ChatPullRequestLink("https://github.com/lody/zed/pull/7/files?w=1#diff")
+check(sameRepoLink != nil, "same-repo PR sub-page parses")
+check(sameRepoLink!.resolved(known: [knownPr], projectRepositories: projectRepos) == knownPr, "known same-repo PR preserves catalog metadata")
+
+let sameRepoOther = ChatPullRequestLink("http://www.github.com/lody/docs/pull/12")
+check(sameRepoOther?.resolved(known: [knownPr], projectRepositories: projectRepos) == SessionPullRequest(repository: "lody/docs", number: 12, status: "", ci: nil, url: "https://github.com/lody/docs/pull/12"), "project member PR normalizes repository casing")
+
+let crossRepoLink = ChatPullRequestLink("https://github.com/other/zed/pull/7")
+check(crossRepoLink?.resolved(known: [knownPr], projectRepositories: projectRepos) == SessionPullRequest(repository: "other/zed", number: 7, status: "", ci: nil, url: "https://github.com/other/zed/pull/7"), "cross-repo PR opens its own owner/repo without matching unrelated session PRs")
+
+let noRepoLink = ChatPullRequestLink("https://github.com/facebook/react/pull/30000/commits")
+check(noRepoLink?.resolved(known: [], projectRepositories: []) == SessionPullRequest(repository: "facebook/react", number: 30000, status: "", ci: nil, url: "https://github.com/facebook/react/pull/30000"), "session without repository binding still opens GitHub PRs")
+
+for ignored in [
+  "https://github.com/lody/zed/issues/7",
+  "https://github.com/lody/zed/pull/+7",
+  "https://github.com/lody/zed/pull/0",
+  "https://github.com/../zed/pull/7",
+  "https://github.com/lody/../pull/7",
+  "https://gist.github.com/lody/zed/pull/7",
+] {
+  check(ChatPullRequestLink(ignored) == nil, "non-PR or malformed URL stays external: \(ignored)")
+}
+print("PASS: GitHub PR link resolution accepts same-repo, cross-repo and no-repo targets while ignoring non-PR links")

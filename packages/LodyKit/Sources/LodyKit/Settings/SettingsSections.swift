@@ -7,7 +7,7 @@ enum SettingsSections {
     var sections = [
       section("account", rows: [accountRow(account, latency: hubLatency)]),
       section("personal", header: text("section.personal"), rows: [
-        row("preferences", text("preferences.title"), subtitle: text("preferences.subtitle"), image: "slider.horizontal.3"),
+        row("preferences", text("preferences.title"), image: "slider.horizontal.3"),
       ]),
     ]
     if account != nil {
@@ -37,10 +37,11 @@ enum SettingsSections {
       unavailable.disclosure = false
       return section("remote", header: text("section.workspace"), rows: [unavailable])
     }
-    var general = row("workspace-general", text("workspace.general"), subtitle: text("workspace.generalSubtitle"), image: "building.2")
+    var general = row("workspace-general", text("workspace.general"), image: "building.2")
     general.navigates = false
     var rows = [
       general,
+      row("workspace-members", String(localized: "workspace.members.title", bundle: .lody), image: "person.2"),
       row("remote-agent", text("remote.agent"), image: "sparkles"),
       row("agent-roles", text("roles.title"), image: "person.crop.square"),
       row("prompt-shortcuts", text("shortcuts.title"), image: "doc.text"),
@@ -53,7 +54,7 @@ enum SettingsSections {
       row("ai-usage", text("aiUsage.title"), image: "chart.bar.xaxis"),
     ]
     if lan {
-      let cloudRows: Set<String> = ["workspace-general", "prompt-shortcuts", "project-visibility", "github-settings", "ai-usage", "published-shares"]
+      let cloudRows: Set<String> = ["workspace-general", "workspace-members", "prompt-shortcuts", "project-visibility", "github-settings", "ai-usage", "published-shares"]
       rows.removeAll { cloudRows.contains($0.id) }
     }
     // Only trouble needs a footer; a live workspace stays quiet.

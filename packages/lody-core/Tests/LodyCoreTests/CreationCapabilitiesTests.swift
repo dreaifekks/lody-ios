@@ -31,8 +31,24 @@ final class CreationCapabilitiesTests: XCTestCase {
     XCTAssertEqual(CreateLogic.resolvedModelId(capability, modelId: "small"), "small")
     XCTAssertEqual(CreateLogic.resolvedEffort(capability, ModelChoice()), "high")
     XCTAssertEqual(CreateLogic.resolvedEffort(capability, ModelChoice(effort: "low")), "low")
+    XCTAssertEqual(CreateLogic.resolvedEffort(capability, ModelChoice(configOptionValues: ["thought_level": .string("low")])), "low")
     XCTAssertNil(CreateLogic.resolvedEffort(capability, ModelChoice(modelId: "small")))
     XCTAssertNil(CreateLogic.resolvedModelId(nil))
+
+    let claudeModes = Capability(
+      machineId: "m", cliType: "builtin", agentType: "claude",
+      modes: [CapabilityChoice(id: "default", name: "Manual"), CapabilityChoice(id: "auto", name: "Auto")])
+    XCTAssertEqual(CreateLogic.permissionMode(claudeModes, ModelChoice())?.value, "auto")
+
+    let deepseekMode = Capability(
+      machineId: "m", cliType: "builtin", agentType: "deepseek",
+      modes: [CapabilityChoice(id: "read-only", name: "Read"), CapabilityChoice(id: "workspace-write", name: "Write")],
+      legacyModes: [],
+      configOptions: [ConfigOption(
+        id: "mode", name: "Permission", category: "mode", type: "select", currentValue: .string("read-only"),
+        options: [CapabilityChoice(id: "read-only", name: "Read"), CapabilityChoice(id: "workspace-write", name: "Write")])])
+    XCTAssertEqual(CreateLogic.permissionMode(deepseekMode, ModelChoice(modeId: "read-only"))?.value, "read-only")
+    XCTAssertEqual(CreateLogic.permissionMode(deepseekMode, ModelChoice())?.value, "workspace-write")
   }
 
   func testObservedModelConfigOptionsDrivePermissionReadWriteAndPersistence() throws {

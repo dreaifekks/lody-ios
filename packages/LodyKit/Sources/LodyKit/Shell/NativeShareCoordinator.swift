@@ -4,6 +4,7 @@ import UIKit
 @MainActor
 final class NativeShareCoordinator {
   var workspaceMode: (String) -> WorkspaceContentMode = { WorkspaceModePins.shared.mode($0) }
+  var prepareDelivery: ((_ workspaceId: String, _ userId: String) -> Void)?
   private var drain: Task<Void, Never>?
   private var form: LodyPageController?
   private var prefetch: Task<Void, Never>?
@@ -103,14 +104,11 @@ final class NativeShareCoordinator {
         guard !Task.isCancelled, SessionSource.live.state.key == state.key, workspaceMode(state.workspaceId) == .plaintext else { return }
         try? ShareStore.writePrefs(prefs)
       }
-      for project in [nil] + projects.prefix(10).map({ Optional($0.id) }) {
+      do {
+        let options = try await CreateSessionService.live.options(state.workspaceId, nil)
         guard !Task.isCancelled, SessionSource.live.state.key == state.key, workspaceMode(state.workspaceId) == .plaintext else { return }
-        do {
-          let options = try await CreateSessionService.live.options(state.workspaceId, project)
-          guard !Task.isCancelled, SessionSource.live.state.key == state.key, workspaceMode(state.workspaceId) == .plaintext else { return }
-          try ShareStore.writeOptions(options, target: project ?? "chat")
-        } catch { self?.report(error, operation: "options") }
-      }
+        try ShareStore.writeOptions(options, target: "chat")
+      } catch { self?.report(error, operation: "options") }
       guard !Task.isCancelled, SessionSource.live.state.key == state.key, workspaceMode(state.workspaceId) == .plaintext else { return }
       do {
         let roles = try await CreateSessionService.live.roles(state.workspaceId)
@@ -123,6 +121,14 @@ final class NativeShareCoordinator {
         guard !Task.isCancelled, SessionSource.live.state.key == state.key, workspaceMode(state.workspaceId) == .plaintext else { return }
         try ShareStore.writeProjectGroups(groups, userId: state.userId, workspaceId: state.workspaceId)
       } catch { self?.report(error, operation: "groups") }
+      for project in projects.prefix(10) {
+        guard !Task.isCancelled, SessionSource.live.state.key == state.key, workspaceMode(state.workspaceId) == .plaintext else { return }
+        do {
+          let options = try await CreateSessionService.live.options(state.workspaceId, project.id)
+          guard !Task.isCancelled, SessionSource.live.state.key == state.key, workspaceMode(state.workspaceId) == .plaintext else { return }
+          try ShareStore.writeOptions(options, target: project.id)
+        } catch { self?.report(error, operation: "options") }
+      }
     }
   }
 
@@ -140,6 +146,7 @@ final class NativeShareCoordinator {
     }
     var available = adopted.draft != nil
     if let draft = adopted.draft {
+      prepareDelivery?(draft.workspaceId, draft.userId)
       do {
         let target = draft.projectId?.hasPrefix(CreateSessionSelection.groupPrefix) == true ? nil : draft.projectId
         let options = try await CreateSessionService.live.options(draft.workspaceId, target)

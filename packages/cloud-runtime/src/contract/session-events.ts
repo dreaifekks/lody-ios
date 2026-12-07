@@ -20,6 +20,7 @@ export const SessionEvent = z
     session: z.string(),
     synced: z.boolean(),
     historyStart: z.number().int().nonnegative().optional(),
+    historyAnchorId: z.string().min(1).optional(),
     backgroundWork: SessionBackgroundWork.optional(),
   })
   .meta({ id: 'SessionEvent' });

@@ -79,12 +79,19 @@ export type Session = {
    * conversation is failed only while it equals `lastHandledUserMsgId`.
    */
   lastFailedUserMsgId?: string;
+  /**
+   * Latest `lastFailedUserMsgId` acknowledged by a viewer in the foreground
+   * (session meta `lastSeenFailedUserMsgId`).
+   */
+  lastSeenFailedUserMsgId?: string;
   branchName?: string;
   /** Web `session.baseBranch || project.branch`: the branch the session started from. */
   baseBranch?: string;
   iosSimulatorPreviewRequestId?: string;
   androidEmulatorPreviewRequestId?: string;
   pullRequests?: import('./pull-request').PullRequestReference[];
+  /** Linked PRs not yet associated, in link order (omitted when none). */
+  pullRequestLinks?: import('./pull-request').PullRequestLink[];
   diff?: { add: number; del: number; files?: number };
   /** Uncommitted changes / local commits the remote lacks; drive the action bar's Commit & Push. */
   workspaceDirty?: boolean;

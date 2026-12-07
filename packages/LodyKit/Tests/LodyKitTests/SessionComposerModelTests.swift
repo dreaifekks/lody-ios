@@ -291,6 +291,466 @@ final class SessionComposerModelTests: XCTestCase {
     window.isHidden = true
   }
 
+  private func descendantScrollViews(in root: UIView) -> [UIScrollView] {
+    Self.descendantScrollViews(in: root)
+  }
+
+  private func roleItem(
+    _ id: String,
+    _ name: String,
+    state: RuntimeContract.AgentRoleItemTargetsItemState = .configured
+  ) -> RuntimeContract.AgentRoleItem {
+    RuntimeContract.AgentRoleItem(
+      id: id,
+      ownerUserId: "u1",
+      visibility: .workspace,
+      name: name,
+      description: "",
+      promptPrefix: "",
+      emoji: "🧪",
+      revision: 1,
+      updatedAt: 1,
+      targets: [
+        RuntimeContract.AgentRoleItemTargetsItem(
+          machineId: "m1",
+          agentConfigId: "a1",
+          runConfig: .init(modelId: "gpt"),
+          machineName: "Mac",
+          agentName: "Codex",
+          state: state
+        ),
+      ]
+    )
+  }
+
+  func testCreateSessionRestoresCachedRolesAndRetriesFailedRoleReadWithoutHidingSend() async {
+    UIView.setAnimationsEnabled(false)
+    defer { UIView.setAnimationsEnabled(true) }
+
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+    let input = LodyComposerView(frame: .zero)
+    let controller = CreateSessionController(composer: input.composer, host: input)
+    controller.form = CreateSessionForm(
+      userId: "u1",
+      workspaceId: "w1",
+      projects: [],
+      machineNames: ["m1": "Mac"],
+      machineOs: ["m1": "darwin"]
+    )
+    controller.form.open(projectId: nil, context: "chat")
+
+    let cachedRole = roleItem("r-cached", "Cached Reviewer")
+    let liveRole = roleItem("r-live", "Live Reviewer")
+    var roleAttempts = 0
+    var roleReplies: [Result<[RuntimeContract.AgentRoleItem], Error>] = [
+      .failure(Unready()),
+      .success([liveRole]),
+      .failure(Unready()),
+    ]
+    var presentedSheet: CreateRunConfigSheetController?
+    controller.presentSheet = { viewController, _ in
+      guard let sheet = viewController as? CreateRunConfigSheetController else { return }
+      presentedSheet = sheet
+    }
+    controller.loadCachedOptions = { [complete] in complete }
+    controller.loadOptions = { [complete] in complete }
+    controller.loadCachedRoles = { [cachedRole] in [cachedRole] }
+    controller.loadRoles = {
+      roleAttempts += 1
+      return try roleReplies.removeFirst().get()
+    }
+
+    window.rootViewController = UINavigationController(rootViewController: controller)
+    window.makeKeyAndVisible()
+    controller.loadViewIfNeeded()
+    window.layoutIfNeeded()
+    await controller.rolesTask?.value
+
+    let noneLabel = String(localized: "create.role.none", bundle: .lody)
+    // First live read failed while runtime started: cached Role row still renders immediately.
+    XCTAssertFalse(controller.rolesLoaded)
+    XCTAssertEqual(roleAttempts, 1)
+    input.composer.onRunConfig?()
+    guard let sheet = presentedSheet else {
+      return XCTFail("Expected CreateRunConfigSheetController to present with cached Role row")
+    }
+    XCTAssertEqual(sheet.state.runConfig.map(\.id), ["role", "agent", "model"])
+    XCTAssertEqual(sheet.state.runConfig.first?.options.map(\.title), [noneLabel, "Cached Reviewer"])
+
+    // Runtime turns live: retrying loadAgentRoles replaces cached rows with live rows in the open sheet.
+    controller.loadAgentRoles()
+    await controller.rolesTask?.value
+    XCTAssertTrue(controller.rolesLoaded)
+    XCTAssertEqual(roleAttempts, 2)
+    XCTAssertEqual(sheet.state.runConfig.first?.options.map(\.title), [noneLabel, "Live Reviewer"])
+
+    // A later transient failure on `agentRolesChanged` keeps the last loaded Role list.
+    controller.loadAgentRoles()
+    await controller.rolesTask?.value
+    XCTAssertEqual(roleAttempts, 3)
+    XCTAssertEqual(sheet.state.runConfig.first?.options.map(\.title), [noneLabel, "Live Reviewer"])
+
+    sheet.dismissCleanly(animated: false)
+    window.isHidden = true
+  }
+
+  func testSessionComposerRetriesUnloadedRolesOnOptionsAndRolesEventsAndKeepsLoadedList() async {
+    let noneLabel = String(localized: "create.role.none", bundle: .lody)
+    let options = Options()
+    options.replies = [.success(complete), .success(complete)]
+    let cachedRole = roleItem("r-cached", "Cached Reviewer")
+    let liveRole = roleItem("r-live", "Live Reviewer")
+    var roleReads = 0
+    var roleReplies: [Result<[RuntimeContract.AgentRoleItem], Error>] = [
+      .failure(Unready()),
+      .success([liveRole]),
+      .failure(Unready()),
+    ]
+    let composer = SessionComposerModel(choice: nil, service: SessionComposerService(
+      options: { _, _ in
+        options.reads += 1
+        return try options.replies.removeFirst().get()
+      },
+      tier: { _, _ in nil },
+      cachedRoles: { _ in [cachedRole] },
+      roles: { _ in
+        roleReads += 1
+        return try roleReplies.removeFirst().get()
+      }
+    ))
+
+    await settle(composer) { composer.load(workspaceId: "w1", projectId: nil, session: session) }
+    await composer.rolesTask?.value
+    XCTAssertEqual(roleReads, 1)
+    XCTAssertEqual(composer.runConfig.first?.id, "role", "Cached Roles keep the Role row visible while live read is unready")
+    XCTAssertEqual(composer.runConfig.first?.options.map(\.title), [noneLabel, "Cached Reviewer"])
+
+    // Ordinary renders do not loop failed Role reads; `optionsChanged` (runtime live) retries an unloaded Role list
+    // even when capability/agent options were already complete.
+    composer.load(workspaceId: "w1", projectId: nil, session: session)
+    XCTAssertEqual(roleReads, 1)
+    composer.optionsChanged()
+    await composer.rolesTask?.value
+    XCTAssertEqual(roleReads, 2)
+    XCTAssertEqual(composer.runConfig.first?.options.map(\.title), [noneLabel, "Live Reviewer"])
+
+    // Once loaded, routine live `optionsChanged()` stops re-reading Roles, while explicit
+    // `optionsChanged(refreshRoles: true)` (creationOptionsChanged) and `rolesChanged` refresh.
+    composer.optionsChanged()
+    await composer.rolesTask?.value
+    XCTAssertEqual(roleReads, 2)
+    composer.rolesChanged()
+    await composer.rolesTask?.value
+    XCTAssertEqual(roleReads, 3)
+    XCTAssertEqual(composer.runConfig.first?.options.map(\.title), [noneLabel, "Live Reviewer"])
+  }
+
+  func testSessionComposerRefreshesUnavailableRoleStateWhenMachineOptionsCatchUp() async {
+    let options = Options()
+    options.replies = [.success(caughtUpLate), .success(complete)]
+    let staleRole = roleItem("r1", "Steward", state: .machineUnavailable)
+    let readyRole = roleItem("r1", "Steward", state: .configured)
+    var roleReads = 0
+    var roleReplies: [Result<[RuntimeContract.AgentRoleItem], Error>] = [
+      .success([staleRole]),
+      .success([readyRole]),
+    ]
+    let composer = SessionComposerModel(choice: nil, service: SessionComposerService(
+      options: { _, _ in
+        options.reads += 1
+        return try options.replies.removeFirst().get()
+      },
+      tier: { _, _ in nil },
+      roles: { _ in
+        roleReads += 1
+        return try roleReplies.removeFirst().get()
+      }
+    ))
+
+    await settle(composer) { composer.load(workspaceId: "w1", projectId: nil, session: session) }
+    await composer.rolesTask?.value
+    XCTAssertEqual(roleReads, 1)
+    XCTAssertEqual(composer.roleItems.first?.unavailable, "create.role.unavailable.machine")
+    XCTAssertEqual(composer.runConfig.first?.options.last?.disabled, true)
+
+    // Machine stream finishes catching up: creationOptionsChanged refreshes both options and Roles
+    // even though the initial Roles read already succeeded.
+    await settle(composer) { composer.optionsChanged(refreshRoles: true) }
+    await composer.rolesTask?.value
+    XCTAssertEqual(roleReads, 2)
+    XCTAssertNil(composer.roleItems.first?.unavailable)
+    XCTAssertEqual(composer.runConfig.first?.options.last?.disabled, false)
+
+    composer.selectRole("r1")
+    XCTAssertEqual(composer.activeRole?.role.id, "r1")
+    XCTAssertEqual(composer.active.modelId, "gpt")
+  }
+
+  func testMcpSelectionResolvesProjectDefaultsOverridesAndPersistedSelections() async {
+    let catalog = RuntimeContract.McpCatalogResult(
+      servers: [
+        .init(id: "docs", name: "Docs", transport: .http, description: "Docs API", connectionSummary: "https://example.invalid/mcp", enabledByDefault: true),
+        .init(id: "local", name: "Local", transport: .stdio, description: nil, connectionSummary: "npx -y @acme/mcp", enabledByDefault: false),
+        .init(id: "bare", name: "Bare", transport: .http, description: nil, connectionSummary: nil, enabledByDefault: false),
+      ],
+      projectDefaults: [
+        "github:lodyai/lody": ["local"],
+        "m1:local:p1": [],
+      ],
+      synced: true
+    )
+
+    // New conversation inherits workspace defaults without a project override, or project overrides (including []).
+    XCTAssertEqual(SessionMcpLogic.effectiveDefaults(catalog: catalog, projectId: nil), ["docs"])
+    XCTAssertEqual(SessionMcpLogic.effectiveDefaults(catalog: catalog, projectId: "github:LodyAI/Lody"), ["local"])
+    XCTAssertEqual(SessionMcpLogic.effectiveDefaults(catalog: catalog, projectId: "m1:local:p1"), [])
+    XCTAssertEqual(SessionMcpLogic.effectiveDefaults(catalog: catalog, projectId: "group:1234"), ["docs"])
+
+    // Detail formatting matches Web: description (non-mono), connectionSummary (mono), then transport label (mono).
+    let docsDetail = SessionMcpLogic.detail(for: catalog.servers[0])
+    XCTAssertEqual(docsDetail.text, "Docs API")
+    XCTAssertFalse(docsDetail.monospaced)
+    let localDetail = SessionMcpLogic.detail(for: catalog.servers[1])
+    XCTAssertEqual(localDetail.text, "npx -y @acme/mcp")
+    XCTAssertTrue(localDetail.monospaced)
+    let bareDetail = SessionMcpLogic.detail(for: catalog.servers[2])
+    XCTAssertEqual(bareDetail.text, "Streamable HTTP")
+    XCTAssertTrue(bareDetail.monospaced)
+
+    // CreateSessionForm scopes manual MCP edits to the target project and includes mcpServerIds on the draft.
+    var form = CreateSessionForm(
+      userId: "u1",
+      workspaceId: "w1",
+      projects: [
+        CreateProject(id: "github:LodyAI/Lody", machineId: "", name: "LodyAI/Lody"),
+        CreateProject(id: "m1:local:p1", machineId: "m1", name: "Local"),
+      ]
+    )
+    form.mcpCatalog = catalog
+    form.open(projectId: "github:LodyAI/Lody", context: nil)
+    form.applyOptions(complete)
+    form.applyBranches(CreateBranches(names: ["main"], defaultBranch: "main"))
+    XCTAssertEqual(form.selectedMcpIds, ["local"])
+    form.setSelectedMcpIds(["docs", "local"])
+    XCTAssertEqual(form.draft(sessionId: "s1")?.mcpServerIds, ["docs", "local"])
+
+    // Switching project resets the manual override and adopts the new project's defaults ([] disables all).
+    form.selectProject(form.projects[1])
+    XCTAssertEqual(form.selectedMcpIds, [])
+    XCTAssertEqual(form.draft(sessionId: "s1")?.mcpServerIds, [])
+
+    // Existing session retains persisted selection (including []) and drops local edits when a newer turn lands.
+    let options = Options()
+    options.replies = [.success(complete)]
+    let composer = SessionComposerModel(choice: nil, service: SessionComposerService(
+      options: { _, _ in try options.replies.removeFirst().get() },
+      tier: { _, _ in nil },
+      roles: { _ in [] },
+      mcpCatalog: { _ in catalog }
+    ))
+    composer.load(workspaceId: "w1", projectId: nil, session: session, isDraftTab: false)
+    await composer.mcpTask?.value
+    composer.hydrate(pending: nil, ready: true, snapshot: nil, role: nil, mcpServerIds: [])
+    XCTAssertEqual(composer.selectedMcpIds, [], "existing session with [] must not adopt workspace defaults")
+    composer.setSelectedMcpIds(["local"])
+    XCTAssertEqual(composer.selectedMcpIds, ["local"])
+    XCTAssertEqual(composer.sendMcpServerIds, ["local"])
+    XCTAssertEqual(composer.mcpState(disabled: false)?.existingSession, true)
+
+    // A newer persisted turn resets the local override to the new persisted selection.
+    composer.hydrate(pending: nil, ready: true, snapshot: nil, role: nil, mcpServerIds: ["docs"])
+    XCTAssertEqual(composer.selectedMcpIds, ["docs"])
+    XCTAssertEqual(composer.sendMcpServerIds, ["docs"])
+  }
+
+  func testComposerFollowsLatestRemoteTurnsAndDropsUnsentOverrideWhenNewerTurnLands() async {
+    let options = Options()
+    let rich = CreationOptions(
+      sessionId: "s1",
+      agents: complete.agents,
+      capabilities: [Capability(
+        machineId: "m1", agentConfigId: "a1", cliType: "builtin", agentType: "codex",
+        models: [CapabilityChoice(id: "gpt", name: "GPT"), CapabilityChoice(id: "mini", name: "Mini")],
+        modes: [CapabilityChoice(id: "agent-auto-review", name: "Auto"), CapabilityChoice(id: "agent-full-access", name: "Full")],
+        reasoningEfforts: ["gpt": ["low", "high"], "mini": ["low"]],
+        reasoningEffortConfigId: "thinking",
+        configOptions: [ConfigOption(
+          id: "thinking", name: "Thinking", category: "thought_level", type: "select", currentValue: .string("low"),
+          options: [CapabilityChoice(id: "low", name: "Low"), CapabilityChoice(id: "high", name: "High")])])])
+    options.replies = [.success(rich)]
+    let composer = model(options)
+    await settle(composer) { composer.load(workspaceId: "w1", projectId: nil, session: session) }
+
+    // First remote turn uses custom `thinking` option key and `agent-auto-review`.
+    composer.hydrate(
+      pending: nil, ready: true,
+      snapshot: ModelChoice(modelId: "gpt", modeId: "agent-auto-review", configOptionValues: ["thinking": .string("high")]),
+      role: nil, turnKey: "turn:t1")
+    XCTAssertEqual(composer.active.modelId, "gpt")
+    XCTAssertEqual(CreateLogic.chosenEffort(composer.capability, composer.active), "high")
+    XCTAssertTrue(composer.sendChoice.isEmpty, "untouched composer delegates inheritance to sendTurn")
+
+    // Another client sends a second turn switching model and mode: iOS follows immediately.
+    composer.hydrate(
+      pending: nil, ready: true,
+      snapshot: ModelChoice(modelId: "mini", effort: "low", modeId: "agent-full-access"),
+      role: nil, turnKey: "turn:t2")
+    XCTAssertEqual(composer.active.modelId, "mini")
+    XCTAssertEqual(composer.active.modeId, "agent-full-access")
+
+    // Local unsent edit holds across streaming frames of the same turn, then yields to a newer turn.
+    composer.pick("model", "gpt")
+    composer.pick("effort", "high")
+    XCTAssertEqual(composer.active.modelId, "gpt")
+    XCTAssertEqual(composer.sendChoice["modelId"], .string("gpt"))
+    XCTAssertEqual(composer.sendChoice["effort"], .string("high"))
+    composer.hydrate(
+      pending: nil, ready: true,
+      snapshot: ModelChoice(modelId: "mini", effort: "low", modeId: "agent-full-access"),
+      role: nil, turnKey: "turn:t2")
+    XCTAssertEqual(composer.active.modelId, "gpt", "same-turn streaming frame preserves unsent edit")
+
+    composer.hydrate(
+      pending: nil, ready: true,
+      snapshot: ModelChoice(modelId: "mini", effort: "low", modeId: "agent-auto-review"),
+      role: nil, turnKey: "turn:t3")
+    XCTAssertEqual(composer.active.modelId, "mini", "a newly sent turn becomes the authority")
+    XCTAssertEqual(composer.active.modeId, "agent-auto-review")
+    XCTAssertTrue(composer.sendChoice.isEmpty)
+  }
+
+  func testDurableRoleStaysActiveWhenSnapshotStoresCustomThoughtLevelInConfigOptionValues() async {
+    let antigravitySession = SessionItem(
+      id: "s-ag", agentConfigId: "ag1", machineId: "m1", cliType: "builtin", agentType: "antigravity"
+    )
+    let options = Options()
+    options.replies = [.success(CreationOptions(
+      sessionId: "s-ag",
+      agents: [CreationAgent(id: "ag1", name: "Antigravity", machineId: "m1", machineName: "Mac", cliType: "builtin", agentType: "antigravity")],
+      capabilities: [Capability(
+        machineId: "m1", agentConfigId: "ag1", cliType: "builtin", agentType: "antigravity",
+        models: [CapabilityChoice(id: "gemini", name: "Gemini")],
+        modes: [CapabilityChoice(id: "auto", name: "Auto")],
+        reasoningEfforts: ["gemini": ["low", "high", "xhigh"]],
+        reasoningEffortConfigId: "thought_level",
+        configOptions: [ConfigOption(
+          id: "thought_level", name: "Thinking", category: "thought_level", type: "select",
+          currentValue: .string("high"),
+          options: [
+            CapabilityChoice(id: "low", name: "Low"),
+            CapabilityChoice(id: "high", name: "High"),
+            CapabilityChoice(id: "xhigh", name: "Extra"),
+          ]
+        )]
+      )]
+    ))]
+    let leader = RuntimeContract.AgentRoleItem(
+      id: "leader", ownerUserId: "u1", visibility: .private, name: "Leader", description: "",
+      promptPrefix: "Lead.", emoji: nil, revision: 1, updatedAt: 1,
+      targets: [.init(
+        machineId: "m1", agentConfigId: "ag1",
+        runConfig: .init(modelId: "gemini", modeId: "auto", configOptionValues: ["thought_level": .string("xhigh")]),
+        machineName: "Mac", agentName: "Antigravity", state: .configured
+      )]
+    )
+    let composer = SessionComposerModel(choice: nil, service: SessionComposerService(
+      options: { _, _ in try options.replies.removeFirst().get() },
+      tier: { _, _ in nil },
+      roles: { _ in [leader] }
+    ))
+    await settle(composer) { composer.load(workspaceId: "w1", projectId: nil, session: antigravitySession) }
+    await composer.rolesTask?.value
+
+    // Hydrated snapshot from cloud-runtime leaves custom thought_level in configOptionValues with effort == nil.
+    composer.hydrate(
+      pending: nil, ready: true,
+      snapshot: ModelChoice(modelId: "gemini", modeId: "auto", configOptionValues: ["thought_level": .string("xhigh")]),
+      role: .some("leader"),
+      turnKey: "turn:t1"
+    )
+    XCTAssertEqual(composer.activeRole?.role.id, "leader")
+    XCTAssertEqual(composer.sendRole, .string("leader"))
+    XCTAssertEqual(CreateLogic.chosenEffort(composer.capability, composer.active), "xhigh")
+
+    // Changing effort away from the pinned custom thought_level detaches the Role and sends explicit null.
+    composer.pick("effort", "high")
+    XCTAssertNil(composer.activeRole)
+    XCTAssertEqual(composer.sendRole, .null)
+  }
+
+  func testCreateSessionHidesFailureWarningAndAutoRetriesWithoutPollingOnceLive() async {
+    UIView.setAnimationsEnabled(false)
+    defer { UIView.setAnimationsEnabled(true) }
+
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+    let input = LodyComposerView(frame: .zero)
+    let controller = CreateSessionController(composer: input.composer, host: input)
+    controller.retryDelays = [.milliseconds(15), .milliseconds(15), .milliseconds(15)]
+    controller.form = CreateSessionForm(
+      userId: "u1",
+      workspaceId: "w1",
+      projects: [CreateProject(id: "m1:local:p1", machineId: "m1", name: "App", rootPath: "/app")],
+      machineNames: ["m1": "Mac"],
+      machineOs: ["m1": "darwin"]
+    )
+    controller.form.open(projectId: nil, context: nil)
+    // While still loading a local project without options, never falsely show an offline warning.
+    XCTAssertNil(controller.form.current.unavailableMessage)
+    XCTAssertEqual(CreateSessionContext.panel(controller.form).note, "")
+
+    let unknown = CreationOptions(availability: "unknown", sessionId: "s-unknown", agents: [], capabilities: [])
+    let replies: [Result<CreationOptions, Error>] = [
+      .failure(Unready()),
+      .success(unknown),
+      .success(complete),
+    ]
+    var attempts = 0
+    var beforeRetries = 0
+    let recovered = Signal()
+    let firstFailure = Signal()
+
+    controller.onBeforeRetry = { beforeRetries += 1 }
+    controller.loadCachedOptions = { [complete] in complete }
+    controller.loadOptions = {
+      let index = attempts
+      attempts += 1
+      let reply = replies[min(index, replies.count - 1)]
+      return try reply.get()
+    }
+    controller.onSelection = { form in
+      if form.current.failed && attempts == 1 {
+        firstFailure.fire()
+      }
+      if form.canSend {
+        recovered.fire()
+      }
+    }
+
+    window.rootViewController = UINavigationController(rootViewController: controller)
+    window.makeKeyAndVisible()
+    controller.loadViewIfNeeded()
+    window.layoutIfNeeded()
+
+    await firstFailure.wait()
+    XCTAssertTrue(controller.form.current.failed)
+    XCTAssertFalse(controller.form.canSend)
+    XCTAssertEqual(controller.form.current.options, complete, "failed refresh retains cached options")
+    XCTAssertNil(controller.form.current.unavailableMessage, "transient failure must not surface a tap-to-retry warning")
+    XCTAssertEqual(CreateSessionContext.panel(controller.form).note, "")
+
+    await recovered.wait()
+    XCTAssertEqual(attempts, 3, "bounded auto-retry recovers across failure and unknown presence")
+    XCTAssertEqual(beforeRetries, 2)
+    XCTAssertTrue(controller.form.canSend)
+    XCTAssertFalse(controller.form.current.failed)
+    XCTAssertEqual(CreateSessionContext.panel(controller.form).note, "")
+
+    // Once live options succeed, auto-retry stops and does not poll.
+    try? await Task.sleep(for: .milliseconds(60))
+    XCTAssertEqual(attempts, 3)
+    window.isHidden = true
+  }
+
   private static func descendantScrollViews(in root: UIView) -> [UIScrollView] {
     var result: [UIScrollView] = []
     if let scroll = root as? UIScrollView { result.append(scroll) }

@@ -26,6 +26,14 @@ struct StatusViewRow: Equatable, Sendable {
 
   /// This row and its children, depth first.
   var family: [StatusViewRow] { [self] + children.flatMap(\.family) }
+
+  static func == (left: StatusViewRow, right: StatusViewRow) -> Bool {
+    // `activityAt` defaults to NaN when absent; compare it by value so equal snapshots stay equal.
+    left.id == right.id && left.tier == right.tier && left.children == right.children
+      && (left.activityAt == right.activityAt || (left.activityAt.isNaN && right.activityAt.isNaN))
+      && left.unread == right.unread && left.snoozedUntil == right.snoozedUntil
+      && left.woken == right.woken && left.canManage == right.canManage && left.canPrefer == right.canPrefer
+  }
 }
 
 extension StatusViewRow: Decodable {
@@ -516,16 +524,28 @@ struct StatusViewHold: Equatable, Sendable {
 enum StatusViewRead {
   struct Receipt: Equatable, Sendable {
     var sessionId: String
-    /// `lastReadAt` to write (server clock).
-    var at: Double
+    /// `lastReadAt` to write (server clock), or nil when only acknowledging a failed turn.
+    var at: Double?
     /// The watermark the local viewed store records, so the list clears before the receipt syncs.
-    var viewed: Double
+    var viewed: Double?
+    /// Latest failed turn id to acknowledge on `sessionId`, if unseen.
+    var seenFailedUserMsgId: String?
   }
 
   static func receipts(page: SessionItem, root: SessionItem, rootRow: StatusViewRow?, now: Double) -> [Receipt] {
     var result: [Receipt] = []
+    let readAt: Double?
+    let viewedAt: Double?
     if let message = page.lastMessageAt, message.isFinite, !page.isTabClosed, message > (page.lastReadAt ?? -.infinity) {
-      result.append(Receipt(sessionId: page.id, at: max(now, message), viewed: message))
+      readAt = max(now, message)
+      viewedAt = message
+    } else {
+      readAt = nil
+      viewedAt = nil
+    }
+    let seenFailed = page.latestTurnFailed ? page.lastFailedUserMsgId : nil
+    if readAt != nil || seenFailed != nil {
+      result.append(Receipt(sessionId: page.id, at: readAt, viewed: viewedAt, seenFailedUserMsgId: seenFailed))
     }
     guard let rootRow, rootRow.id == root.id, rootRow.unread, rootRow.activityAt.isFinite else { return result }
     let read = root.lastReadAt ?? -.infinity
@@ -534,10 +554,10 @@ enum StatusViewRead {
     guard messagesRead, rootRow.activityAt > read else { return result }
     let at = max(now, rootRow.activityAt)
     if let index = result.firstIndex(where: { $0.sessionId == root.id }) {
-      result[index].at = max(result[index].at, at)
-      result[index].viewed = max(result[index].viewed, rootRow.activityAt)
+      result[index].at = max(result[index].at ?? -.infinity, at)
+      result[index].viewed = max(result[index].viewed ?? -.infinity, rootRow.activityAt)
     } else {
-      result.append(Receipt(sessionId: root.id, at: at, viewed: rootRow.activityAt))
+      result.append(Receipt(sessionId: root.id, at: at, viewed: rootRow.activityAt, seenFailedUserMsgId: nil))
     }
     return result
   }

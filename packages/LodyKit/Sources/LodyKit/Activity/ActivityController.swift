@@ -13,6 +13,7 @@ class ActivityController: UIViewController {
   private lazy var actions = SessionActions(source: source)
   private var requested = ""
   private var views: [String: Double] = [:]
+  private var seenFailures: [String: String] = [:]
   private var viewsKey = ""
   private var viewsLoad = 0
   private var observers: [NSObjectProtocol] = []
@@ -67,7 +68,7 @@ class ActivityController: UIViewController {
     }
     let ready = allowed && state.workspaceId == workspaceId
     loadViews(state)
-    var catalog = state.catalog.viewed(views)
+    var catalog = state.catalog.viewed(views, seenFailures: seenFailures)
     catalog.sessions = ready ? catalog.sessions.filter(Self.isActive) : []
     var placeholder = "activity.empty"
     if !localReady() || (allowed && (!ready || state.loading)) {
@@ -87,13 +88,16 @@ class ActivityController: UIViewController {
     if state.key != viewsKey {
       viewsKey = state.key
       views = [:]
+      seenFailures = [:]
     }
     viewsLoad += 1
     let load = viewsLoad
     Task { [weak self] in
       let next = await SessionSource.views(userId: state.userId, workspaceId: state.workspaceId)
-      guard let self, self.viewsLoad == load, next != self.views else { return }
+      let nextFailures = await SessionSource.seenFailures(userId: state.userId, workspaceId: state.workspaceId)
+      guard let self, self.viewsLoad == load, next != self.views || nextFailures != self.seenFailures else { return }
       self.views = next
+      self.seenFailures = nextFailures
       self.render()
     }
   }

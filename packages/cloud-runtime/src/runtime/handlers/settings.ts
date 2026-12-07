@@ -4,6 +4,7 @@ import type {
   ShortcutRequest,
 } from '../../models/prompt-shortcuts.ts';
 import { promptShortcuts } from '../prompt-shortcuts';
+import { readMcpCatalog } from '../mcp';
 import { roleSettings } from '../role-settings';
 import { remoteSettings } from '../settings';
 import { agentProviders } from '../provider-settings';
@@ -231,7 +232,38 @@ export function registerSettings(ctx: RuntimeContext) {
         : undefined,
     );
   });
+  async function waitCatchUp(modes: readonly string[]) {
+    const pending = modes.flatMap((mode) => {
+      const waiting =
+        mode === 'meta'
+          ? state.unhealthy.has('meta') || !state.metaReplica
+          : state.unhealthy.has(mode) || !state.machineReplicas.has(mode);
+      const wait = waiting ? state.catchingUp?.get(mode) : undefined;
+      return wait ? [wait] : [];
+    });
+    if (!pending.length) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      Promise.all(pending),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, 3000);
+      }),
+    ]);
+    if (timer !== undefined) clearTimeout(timer);
+  }
   channel.handle('agentRoles', async (args) => {
+    if (args.action === 'list' && args.workspaceId === state.workspace) {
+      await waitCatchUp(['meta']);
+      if (args.workspaceId === state.workspace) {
+        const machineModes = new Set<string>([
+          ...state.machineReplicas.keys(),
+          ...(state.catalogs.get('meta')?.machineIds ?? []),
+          ...(state.catchingUp?.keys() ?? []),
+        ]);
+        machineModes.delete('meta');
+        await waitCatchUp([...machineModes]);
+      }
+    }
     const { flock, check, scopedGrant } = replicaScope(args);
     const machines = new Map(
       [...state.machineReplicas].filter(([id]) => !state.unhealthy.has(id)),
@@ -256,6 +288,23 @@ export function registerSettings(ctx: RuntimeContext) {
           if (live && live.synced && !live.missing)
             live.flock.importFile(written.exportFile());
         },
+      },
+    );
+  });
+  channel.handle('mcpCatalog', async (args) => {
+    const check = () => {
+      if (args.workspaceId !== state.workspace)
+        throw new Error('workspace_changed');
+    };
+    check();
+    return readMcpCatalog(
+      args.workspaceId,
+      scopedWorkspaceGrant(ctx, args.workspaceId, state.userId),
+      AbortSignal.timeout(35000),
+      check,
+      {
+        workspaceReplica: () => state.workspaceReplica,
+        onStreamDiscovered: () => ctx.refreshWorkspace(),
       },
     );
   });

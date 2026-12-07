@@ -132,7 +132,9 @@ final class FileQuickLookController: QLPreviewController, QLPreviewControllerDat
         return
       } catch {
         guard !Task.isCancelled, let self else { return }
-        self.fail(String(localized: "native.file.error.read", bundle: .lody))
+        let classified = FileReadErrorMapper.classify(error: error)
+        FileReadErrorMapper.recordFailure(sessionId: sessionId, stage: .quickLookRpc, code: classified.code)
+        self.fail(FileReadErrorMapper.message(for: classified))
       }
     }
   }
@@ -140,28 +142,26 @@ final class FileQuickLookController: QLPreviewController, QLPreviewControllerDat
   private func show(_ json: String) {
     guard let data = json.data(using: .utf8),
       let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-      fail(String(localized: "native.file.error.read", bundle: .lody))
+      FileReadErrorMapper.recordFailure(sessionId: sessionId, stage: .quickLookParse, code: "invalid_json")
+      fail(FileReadErrorMapper.message(forCode: "invalid_json"))
       return
     }
     if object["status"] as? String != "ok" {
       let code = object["code"] as? String ?? ""
-      let keys = [
-        "too_large": "native.file.error.tooLarge",
-        "file_not_found": "native.file.error.notFound",
-        "permission_denied": "native.file.error.permissionDenied",
-        "path_not_allowed": "native.file.error.pathNotAllowed",
-        "decode_error": "native.file.error.decode",
-      ]
-      fail(String(localized: String.LocalizationValue(keys[code] ?? "native.file.error.read"), bundle: .lody))
+      let classified = FileReadErrorMapper.classify(code: code)
+      FileReadErrorMapper.recordFailure(sessionId: sessionId, stage: .quickLookResponse, code: classified.code)
+      fail(FileReadErrorMapper.message(for: classified))
       return
     }
     guard let handle = object["handle"] as? String else {
-      fail(String(localized: "native.file.error.read", bundle: .lody))
+      FileReadErrorMapper.recordFailure(sessionId: sessionId, stage: .quickLookParse, code: "missing_handle")
+      fail(FileReadErrorMapper.message(forCode: "missing_handle"))
       return
     }
     do {
       previewURL = try ContentPreview.prepare(handle: handle, directory: directory)
     } catch {
+      FileReadErrorMapper.recordFailure(sessionId: sessionId, stage: .quickLookPrepare, code: "content_expired")
       fail(String(localized: "native.file.error.stale", bundle: .lody))
       return
     }

@@ -188,27 +188,10 @@ extension SessionController {
 
   private func turn(id: String, text: String, choice: ModelChoice, deliveryKind: String? = nil) async throws -> String {
     guard let session = source.state.catalog.session(sessionId) else { throw OutboxError.scopeExpired }
-    let capability = composerModel.capability
-    var payload: [String: Any] = [
-      "id": id, "sessionId": sessionId, "machineId": session.machineId, "userId": source.state.userId,
-      "cliType": session.cliType, "agentType": session.agentType, "text": text, "attachments": [Any](),
-      "queue": false, "guide": false,
-    ]
-    payload["deliveryKind"] = deliveryKind
-    payload["resume"] = session.resume
-    payload["modeId"] = choice.modeId
-    payload["reasoningEffortConfigId"] = capability?.reasoningEffortConfigId
-    for (key, value) in [("modelId", choice.modelId), ("reasoningEffort", choice.effort)] {
-      if let value { payload[key] = value } else if capability != nil { payload[key] = NSNull() }
-    }
-    if let values = choice.configOptionValues {
-      payload["configOptionValues"] = values.mapValues { value -> Any in
-        switch value {
-        case .string(let text): text
-        case .bool(let flag): flag
-        }
-      }
-    }
+    let payload = SessionDecision.turnPayload(
+      id: id, sessionId: sessionId, session: session, userId: source.state.userId,
+      text: text, choice: choice, capability: composerModel.capability, deliveryKind: deliveryKind
+    )
     return try await environment.turn(Self.json(payload))
   }
 }

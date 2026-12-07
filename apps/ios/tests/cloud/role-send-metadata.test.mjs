@@ -24,8 +24,8 @@ const bundle = await build({
         b.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({
           contents: `
       export const sendTurn = args => args;
-      export const checkTurnQuota = () => {}, controlTurn = () => {}, cancelRoostInputs = () => {}, actOnPendingInput = () => {}, editSession = () => {}, confirmTurn = () => {},
-        sessionDoc = () => {}, sessionHistory = () => {}, readyHistory = () => [], releaseDeletedSessions = () => {}, respondPermission = () => {};
+      export const checkTurnQuota = () => {}, controlTurn = () => {}, manageMessageQueue = () => ({ state: 'ok' }), cancelRoostInputs = () => {}, actOnPendingInput = () => {}, editSession = () => {}, confirmTurn = () => {},
+        sessionDoc = () => {}, sessionHistory = () => {}, sessionHistoryMetadata = () => {}, readyHistory = () => [], releaseDeletedSessions = () => {}, respondPermission = () => {};
     `,
         }));
       },
@@ -97,7 +97,7 @@ async function loadLifecycle() {
         export const openSession = (...args) => { globalThis.__target = args[6]; };
         export const ensureSession = () => {}, closeSession = () => {}, loadOlderSession = () => {}, releaseReserve = () => {},
           traceSessionResume = () => {}, traceStalledReads = () => {},
-          startAcceptedInputs = () => {}, resumeAcceptedInputs = () => {}, resumeSessions = () => {}, stopSessions = () => {};
+          resumeSessions = () => {}, stopSessions = () => {};
       `,
           }));
         },
@@ -111,7 +111,7 @@ async function loadLifecycle() {
   ).registerLifecycle;
 }
 
-test('Roost opening can use Streams before publication and machine capability hints reach the device', async () => {
+test('Roost opening resolves v5 Streams bidirectional target and rejects v4 machines for writes', async () => {
   const registerLifecycle = await loadLifecycle();
   const handlers = new Map();
   const state = {
@@ -132,117 +132,50 @@ test('Roost opening can use Streams before publication and machine capability hi
     state.metaReplica = { flock };
     flock.set(['e', 'session-s'], true);
     flock.set(['m', 'session-s'], { machineId: 'm', historyBackend: 'roost' });
+    flock.commit();
+    // Before machine metadata arrives, protocolSupported stays optimistic so reads/sends aren't falsely blocked.
+    const beforeMachine = globalThis.__target();
+    assert.equal(beforeMachine.backend, 'roost');
+    assert.equal(beforeMachine.protocolSupported, true);
+
     flock.set(['e', 'machine-m'], true);
     flock.set(['m', 'machine-m'], {
       protocolCapabilities: {
         sessionHistory: SESSION_HISTORY_PROTOCOL_VERSION,
-        sessionHistoryIncremental: 1,
-        sessionHistorySubscription: 1,
-        sessionHistoryInspection: 2,
-        sessionInputAcceptance: 1,
-        sessionInputDispatch: 1,
       },
     });
     flock.commit();
     const target = globalThis.__target();
     assert.equal(globalThis.__target.legacyFallbackAllowed(), false);
     assert.equal(target.isCurrent(), true);
-    const { isCurrent, getHistoryProof, cloud, ...capabilities } = target;
-    assert.equal(typeof getHistoryProof, 'function');
-    assert.equal(cloud.metadata().roostCloudAuthor, undefined);
+    const { isCurrent, ...capabilities } = target;
     assert.deepEqual(capabilities, {
       backend: 'roost',
       accountId: 'u',
       machineId: 'm',
-      incremental: true,
-      live: true,
-      acceptsInput: true,
-      dispatchesInput: true,
+      protocolSupported: true,
       isArchived: false,
       latestUserMsgId: undefined,
-      patches: false,
-      coherentInspection: true,
     });
     state.workspace = 'other';
     assert.equal(isCurrent(), false);
     assert.throws(() => globalThis.__target(), /workspace_changed/);
     state.workspace = 'w';
+    // A v4 daemon no longer supports v5 bidirectional Roost writes.
     flock.set(['m', 'machine-m', 'protocolCapabilities'], {
-      sessionHistory: String(SESSION_HISTORY_PROTOCOL_VERSION),
-      sessionHistoryIncremental: 1,
-      sessionHistorySubscription: 1,
+      sessionHistory: SESSION_HISTORY_PROTOCOL_VERSION - 1,
     });
     flock.commit();
-    const withoutOwnerProtocol = globalThis.__target();
-    assert.equal(withoutOwnerProtocol.backend, 'roost');
-    assert.equal(typeof withoutOwnerProtocol.getHistoryProof, 'function');
-    assert.equal(
-      withoutOwnerProtocol.cloud.metadata().roostCloudAuthor,
-      undefined,
-    );
-    assert.equal(withoutOwnerProtocol.acceptsInput, false);
-    assert.equal(withoutOwnerProtocol.dispatchesInput, false);
+    const olderDaemon = globalThis.__target();
+    assert.equal(olderDaemon.backend, 'roost');
+    assert.equal(olderDaemon.protocolSupported, false);
     assert.equal(globalThis.__target.legacyFallbackAllowed(), false);
-    flock.set(['m', 'machine-m', 'protocolCapabilities'], {
-      sessionHistory: SESSION_HISTORY_PROTOCOL_VERSION,
-    });
-    flock.commit();
-    const compatible = globalThis.__target();
-    assert.equal(compatible.backend, 'roost');
-    assert.equal(compatible.incremental, false);
-    assert.equal(compatible.live, false);
+
     flock.set(['m', 'session-s', 'historyBackend'], 'loro');
     flock.set(['m', 'session-s', 'machineId'], undefined);
     flock.commit();
     assert.deepEqual(globalThis.__target(), { backend: 'loro' });
     assert.equal(globalThis.__target.legacyFallbackAllowed(), true);
-  } finally {
-    delete globalThis.__target;
-  }
-});
-
-test('an open Roost session can observe the publication of its first history binding', async () => {
-  const registerLifecycle = await loadLifecycle();
-  const handlers = new Map();
-  const flock = new Flock('history-binding');
-  const observed = [];
-  registerLifecycle({
-    state: {
-      workspace: 'w',
-      userId: 'u',
-      unhealthy: new Set(),
-      metaReplica: { flock },
-    },
-    channel: { handle: (name, fn) => handlers.set(name, fn) },
-    publishSubscriptions() {},
-    observeMeta: (wake) => {
-      observed.push(wake);
-      return () => {};
-    },
-  });
-  flock.set(['e', 'session-s'], true);
-  flock.set(['m', 'session-s'], { machineId: 'm', historyBackend: 'roost' });
-  flock.set(['e', 'machine-m'], true);
-  flock.set(['m', 'machine-m'], {
-    protocolCapabilities: { sessionHistory: SESSION_HISTORY_PROTOCOL_VERSION },
-  });
-  flock.commit();
-  await handlers.get('openSession')({ sessionId: 's' });
-  try {
-    const owner = globalThis.__target();
-    assert.equal(owner.backend, 'roost');
-    assert.equal(owner.cloud.metadata().roostCloudAuthor, undefined);
-    let notified;
-    const stop = owner.cloud.observe(() => {
-      notified = owner.cloud.metadata().roostCloudAuthor;
-    });
-
-    flock.set(['m', 'session-s', 'roostCloudGeneration'], 'root');
-    flock.set(['m', 'session-s', 'roostCloudAuthor'], 'A'.repeat(43));
-    flock.commit();
-    for (const wake of observed) wake();
-    assert.equal(notified, 'A'.repeat(43));
-    stop();
   } finally {
     delete globalThis.__target;
   }

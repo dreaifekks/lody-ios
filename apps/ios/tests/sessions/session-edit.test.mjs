@@ -5,7 +5,11 @@ import {
   isAttachmentBlock,
   replacementInput,
 } from '../../../../packages/cloud-runtime/src/runtime/edit-session.ts';
-import { openTestSession } from '../helpers.mjs';
+import {
+  createMockRoostStreamsServer,
+  createRoostFrameProducer,
+  openTestSession,
+} from '../helpers.mjs';
 
 const meta = { machineId: 'm1', cliType: 'builtin', agentType: 'codex' };
 const original = {
@@ -243,38 +247,24 @@ test('edit RPC leaves history server-owned, preserves failed drafts and never au
   }
 });
 
-test('editing a Roost session uses its owner history and the edit RPC', async () => {
+test('editing a Roost session reads from the Streams Roost replica and sends the edit RPC', async () => {
   const requests = [];
+  const roostServer = createMockRoostStreamsServer();
+  const producer = await createRoostFrameProducer('w1', 's1', 1);
+  roostServer.appendItems(
+    await producer.acceptTurn({ ...original, timestamp: '2026-01-01' }),
+  );
   const fixture = await openTestSession({
     target: {
       backend: 'roost',
       machineId: 'm1',
-      acceptsInput: true,
-      dispatchesInput: true,
+      protocolSupported: true,
     },
-    async onRpc(request, runtime) {
-      if (request.method === 'session/edit-and-resend') {
-        requests.push(request);
-        return { result: { success: true } };
-      }
-      return {
-        result: await runtime.sealPayload('s1', {
-          type: 'session/history-read_response',
-          sessionId: 's1',
-          success: true,
-          historyRevision: 1,
-          historyCount: 1,
-          result: {
-            checkpoint: 'c1',
-            startPosition: 0,
-            totalCount: 1,
-            rows: [{ position: 0, state: 'ready', turnId: 'original' }],
-            hasMoreOlder: false,
-            cursor: null,
-          },
-          pageTurns: [{ ...original, timestamp: '2026-01-01' }],
-        }),
-      };
+    roostServer,
+    async onRpc(request) {
+      assert.equal(request.method, 'session/edit-and-resend');
+      requests.push(request);
+      return { result: { success: true } };
     },
   });
   try {
@@ -306,7 +296,8 @@ test('editing a Roost session uses its owner history and the edit RPC', async ()
     assert.equal(requests[0].params.expectedUserTurnId, 'original');
     assert.deepEqual(fixture.server.toJSON().history ?? [], []);
   } finally {
-    fixture.close();
+    await fixture.close();
+    await producer.close();
   }
 });
 

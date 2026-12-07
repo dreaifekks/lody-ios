@@ -71,13 +71,18 @@ do {
   app.record("session-sync", "privacy", fields: ["session": "private-session", "readStage": "private-read",
     "syncCode": "https://private.host/path", "syncStatus": "private-status", "ageMs": "private-age",
     "runtimePhase": "private-phase", "runtimeReason": "Private Reason", "hasView": "private-bool"])
+  let fileFields = ["session": DiagnosticsStore.correlation("session-file"), "stage": "file_content_rpc", "fileErrorCode": "metadata_not_ready"]
+  app.record("file-preview", "read_failed", fields: fileFields)
+  app.record("file-preview", "privacy", fields: ["stage": "private_stage", "fileErrorCode": "/Users/private/secret.md"])
   app.flush()
   let (syncText, syncRecords) = try exported(app)
   let retry = syncRecords.first { $0["event"] as? String == "read_retry" }?["fields"] as? [String: String]
   try expect(retry == syncFields, "Session sync records keep read stage, code, age, attempts and status")
   let resume = syncRecords.first { $0["event"] as? String == "runtime_resume" }?["fields"] as? [String: String]
   try expect(resume?.count == 5, "Runtime resume keeps view, contract, handshake, phase and reason")
-  for secret in ["private-session", "private-read", "private.host", "private-status", "private-age", "private-phase", "Private Reason", "private-bool"] {
+  let fileFailure = syncRecords.first { $0["category"] as? String == "file-preview" && $0["event"] as? String == "read_failed" }?["fields"] as? [String: String]
+  try expect(fileFailure == fileFields, "File preview failure records keep hashed session, stage and error code")
+  for secret in ["private-session", "private-read", "private.host", "private-status", "private-age", "private-phase", "Private Reason", "private-bool", "private_stage", "secret.md"] {
     try expect(!syncText.contains(secret), "Session sync metadata rejects unvalidated values")
   }
   let before = try app.count(since: 86400)

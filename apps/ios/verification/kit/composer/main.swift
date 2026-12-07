@@ -675,10 +675,18 @@ let retiredSend = descendants(retiredComposer).compactMap { $0 as? UIButton }.fi
 retiredComposer.setPendingSend(transferred)
 retiredComposer.clearPendingSend(id: "another-send")
 precondition(!retiredSend.isEnabled, "A different send must not release the pending composer")
+var durableHandoff = acknowledged
+durableHandoff.phase = "accepted"
+durableHandoff.rpcAccepted = false
+retiredComposer.setPendingSend(durableHandoff)
+precondition(!retiredSend.isEnabled, "A late confirmation must not release a different send")
 retiredComposer.clearPendingSend(id: transferred.id)
 retiredInput.text = "已完成后继续发送"
 retiredComposer.textViewDidChange(retiredInput)
 precondition(retiredSend.isEnabled, "Retiring the published send must release the composer without a token transition")
+retiredComposer.setPendingSend(durableHandoff)
+precondition(retiredSend.isEnabled && retiredInput.text == "已完成后继续发送",
+  "A delivered handoff without an RPC acknowledgement must not acquire the draft lock")
 
 let typingComposer = ChatComposerView(frame: CGRect(x: 0, y: 0, width: 390, height: 64))
 typingComposer.setComposerState(ready)
@@ -866,7 +874,12 @@ precondition(queueSend.accessibilityIdentifier == "session-stop" && queueSend.is
 queueComposer.setQueue((1...4).map { ChatQueuedDraft(id: "q\($0)", text: "Queued \($0)") })
 queueComposer.layoutIfNeeded()
 let queuePanel = descendants(queueComposer).first { $0.accessibilityIdentifier == "session-queue" }!
-precondition(queuePanel.bounds.height == 132 && !queuePanel.isHidden, "Long plain queues stay compact at three 44 pt rows and scroll")
+let queueHeader = descendants(queuePanel).first { $0.accessibilityIdentifier == "session-queue-toggle" }!
+let queueScroll = descendants(queuePanel).compactMap { $0 as? UIScrollView }.first!
+precondition(queueHeader.bounds.height == 36 && queuePanel.bounds.height == 36 + 3 * 44 && !queuePanel.isHidden,
+  "Long plain queues fit a disclosure header and three 44 pt rows")
+precondition(queueScroll.contentSize.height >= 4 * 44 && queueScroll.contentSize.height > queueScroll.bounds.height,
+  "The fourth queued row must remain reachable by scrolling")
 queueComposer.setQueue([
   ChatQueuedDraft(id: "q1", text: "Queued 1"),
   ChatQueuedDraft(id: "q2", text: "Queued 2", attachments: ["shot.png"]),
@@ -874,7 +887,7 @@ queueComposer.setQueue([
 queueComposer.layoutIfNeeded()
 let queuedRows = descendants(queuePanel).compactMap { $0 as? UILabel }
 precondition(queuedRows.contains { $0.text == "shot.png" }, "Queued attachments must show their file names")
-precondition(queuePanel.bounds.height > 44 + 44, "An attachment row is taller than a plain row")
+precondition(queuePanel.bounds.height > 36 + 2 * 44, "An attachment row is taller than a plain row")
 queueComposer.setQueue([ChatQueuedDraft(id: "q3", text: "", attachments: ["shot.png"])])
 queueComposer.layoutIfNeeded()
 precondition(
@@ -1187,13 +1200,14 @@ materialComposer.layoutIfNeeded()
 RunLoop.main.run(until: Date().addingTimeInterval(0.4))
 let materialQueue = descendants(materialComposer).first { $0.accessibilityIdentifier == "session-queue" } as! CKGlassSurface
 let withQueue = materialHeight
+let materialQueueHeight: CGFloat = 36 + 44
 materialComposer.setQueue([])
 precondition(!materialQueue.isHidden && !materialQueue.isUserInteractionEnabled && materialHeight == withQueue,
   "The last queue card must keep its space until its glass leaves")
-precondition(materialComposer.retiringQueueHeight == 44,
+precondition(materialComposer.retiringQueueHeight == materialQueueHeight,
   "Retiring glass must stop reserving transcript space before the message flies")
 RunLoop.main.run(until: Date().addingTimeInterval(0.4))
-precondition(materialQueue.isHidden && materialHeight == withQueue - 44 && materialComposer.retiringQueueHeight == 0)
+precondition(materialQueue.isHidden && materialHeight == withQueue - materialQueueHeight && materialComposer.retiringQueueHeight == 0)
 ChatSendHandoff.cancel(id: "material-queue")
 
 let materialInput = descendants(materialComposer).compactMap { $0 as? UITextView }.first!
@@ -1683,4 +1697,27 @@ do {
   hostedInput.resignFirstResponder()
   pageWindow.isHidden = true
   print("Hosted creation composer: auto-grows to context ceiling, scrolls internally, and grabber covers context to header")
+}
+
+// Attachment menu places Photos above Camera above Files.
+do {
+  var selected: [ChatAttachmentMenu.Action] = []
+  let menu = ChatAttachmentMenu.content(mcp: nil) { selected.append($0) }
+  menu.frame = CGRect(x: 0, y: 0, width: 280, height: 220)
+  menu.setNeedsLayout()
+  menu.layoutIfNeeded()
+  let buttons = descendants(menu).compactMap { $0 as? UIButton }.filter {
+    ($0.accessibilityIdentifier ?? "").hasPrefix("attachment-menu-") && !$0.isHidden
+  }
+  let identifiers = buttons.compactMap(\.accessibilityIdentifier)
+  precondition(
+    identifiers == ["attachment-menu-recentPhotos", "attachment-menu-takePhoto", "attachment-menu-files"],
+    "Expected Photos before Camera before Files, got \(identifiers)"
+  )
+  let frames = buttons.map { $0.convert($0.bounds, to: menu) }
+  precondition(
+    frames[0].minY < frames[1].minY && frames[1].minY < frames[2].minY,
+    "Expected menu rows to lay out top-to-bottom as Photos, Camera, Files; got \(frames.map(\.minY))"
+  )
+  print("Composer: attachment menu orders Photos before Camera before Files")
 }

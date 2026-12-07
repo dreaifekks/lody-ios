@@ -11,6 +11,11 @@ extension LodyPageOwnedHeader {
   var allowsPageSwipeBack: Bool { true }
 }
 
+/// Container that hosts a primary `UINavigationController` alongside sibling split chrome.
+@MainActor protocol LodyNestedNavigationHost: AnyObject {
+  var hostedNavigation: UINavigationController { get }
+}
+
 struct ShellPageSpec {
   var title: String
   var style: String
@@ -50,9 +55,18 @@ final class LodyPageController: UIViewController {
     if inSheet, spec.headerVariant == "glass" {
       appearance.backgroundEffect = UIBlurEffect(style: .systemChromeMaterial)
     }
-    navigationItem.standardAppearance = appearance
+    let scrolledAppearance: UINavigationBarAppearance
+    if #available(iOS 26.0, *) {
+      scrolledAppearance = appearance
+    } else if inSheet {
+      scrolledAppearance = UINavigationBarAppearance()
+      scrolledAppearance.configureWithDefaultBackground()
+    } else {
+      scrolledAppearance = appearance
+    }
+    navigationItem.standardAppearance = scrolledAppearance
     navigationItem.scrollEdgeAppearance = appearance
-    navigationItem.compactAppearance = appearance
+    navigationItem.compactAppearance = scrolledAppearance
     navigationItem.backButtonDisplayMode = .minimal
     NotificationCenter.default.addObserver(
       self, selector: #selector(appearanceChanged), name: .lodyAppearanceDidChange, object: nil
@@ -167,8 +181,13 @@ final class LodyPageController: UIViewController {
     let container = navigationController?.modalPresentationStyle
     let regular = (view.window?.traitCollection ?? traitCollection).horizontalSizeClass == .regular
     let overlay = spec.style == "overFullScreen" || container == .overFullScreen
-    let compactSheet = inSheet && !regular && (container == .formSheet || container == .pageSheet)
-    view.backgroundColor = overlay || compactSheet ? .clear : .lodyGroupedBackground
+    let glassSheet: Bool
+    if #available(iOS 26.0, *) {
+      glassSheet = inSheet && !regular && (container == .formSheet || container == .pageSheet)
+    } else {
+      glassSheet = false
+    }
+    view.backgroundColor = overlay || glassSheet ? .clear : .lodyGroupedBackground
   }
 }
 
@@ -184,10 +203,26 @@ final class PageHeaderPopGestureDelegate: NSObject, UIGestureRecognizerDelegate 
   private weak var original: UIGestureRecognizerDelegate?
   private nonisolated(unsafe) static var association: UInt8 = 0
 
+  private static func unwrapTopPage(_ top: UIViewController?) -> (page: LodyPageController?, innerDepth: Int) {
+    var current = top
+    var innerDepth = 1
+    while let candidate = current {
+      if let host = candidate as? LodyNestedNavigationHost {
+        innerDepth = max(innerDepth, host.hostedNavigation.viewControllers.count)
+        current = host.hostedNavigation.topViewController
+      } else if let nav = candidate as? UINavigationController {
+        innerDepth = max(innerDepth, nav.viewControllers.count)
+        current = nav.topViewController
+      } else {
+        return (candidate as? LodyPageController, innerDepth)
+      }
+    }
+    return (nil, innerDepth)
+  }
+
   static func install(on navigation: UINavigationController) {
-    let top = navigation.topViewController
-    let page = (top as? UINavigationController)?.topViewController ?? top
-    let pageOwned = (page as? LodyPageController)?.ownsHeader == true && navigation.viewControllers.count > 1
+    let unwrapped = unwrapTopPage(navigation.topViewController)
+    let pageOwned = unwrapped.page?.ownsHeader == true && unwrapped.innerDepth <= 1 && navigation.viewControllers.count > 1
     var gestures = [navigation.interactivePopGestureRecognizer]
     if #available(iOS 26.0, *) { gestures.append(navigation.interactiveContentPopGestureRecognizer) }
     for gesture in gestures.compactMap({ $0 }) {
@@ -209,9 +244,8 @@ final class PageHeaderPopGestureDelegate: NSObject, UIGestureRecognizerDelegate 
 
   func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
     guard let navigation else { return false }
-    let top = navigation.topViewController
-    let page = (top as? UINavigationController)?.topViewController ?? top
-    guard let page = page as? LodyPageController, page.ownsHeader else {
+    let unwrapped = Self.unwrapTopPage(navigation.topViewController)
+    guard let page = unwrapped.page, page.ownsHeader, unwrapped.innerDepth <= 1 else {
       return original?.gestureRecognizerShouldBegin?(gestureRecognizer) ?? true
     }
     guard page.allowsPageSwipeBack, navigation.viewControllers.count > 1, navigation.transitionCoordinator == nil,

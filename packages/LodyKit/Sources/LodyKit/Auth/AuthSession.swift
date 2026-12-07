@@ -43,6 +43,7 @@ final class AuthSession {
   var presenter: (() -> UIViewController?)?
   var stopRuntime: (() -> Void)?
   var restartRuntime: (() -> Void)?
+  var clearRuntimeStorage: (() async -> Void)?
   var isLAN: Bool { snapshot.account?.isLAN == true }
   var probeLAN: @Sendable (LanInvite) async throws -> Void = { try await LanHub.probe($0) }
 
@@ -119,6 +120,7 @@ final class AuthSession {
     if let modeRefresh { await modeRefresh.value; return }
     guard let account, let credential else { return }
     let identity = attempt, generation = LocalStore.shared.generation
+    let beforeModes = account.workspaces.map { api.modePins.mode($0.id) }
     let task = Task { [self] in
       guard let rows = try? await api.workspaceModes(token: credential, workspaces: account.workspaces),
         active(identity), self.credential == credential, var current = self.account, current.user.id == account.user.id else { return }
@@ -129,7 +131,8 @@ final class AuthSession {
         return next
       }
       self.account = current
-      publish()
+      let afterModes = current.workspaces.map { api.modePins.mode($0.id) }
+      publish(force: afterModes != beforeModes)
       await save(current, generation: generation)
     }
     modeRefresh = task
@@ -166,6 +169,24 @@ final class AuthSession {
     let updated = try await api.updateWorkspaceIcon(token: credential, id: id, image: image)
     await persist(updated, account: account, credential: credential, generation: generation)
     return image
+  }
+
+  /// Member management with the signed-in credential (Settings › Members). Only `leaveWorkspace` changes the account.
+  func team<T: Sendable>(_ body: @Sendable (AuthAPI, String) async throws -> T) async throws -> T {
+    guard account != nil, let credential else { throw AuthFailure(message: String(localized: "workspace.edit.signedOut", bundle: .lody)) }
+    return try await body(api, credential)
+  }
+
+  /// Leaves on the server, then drops the workspace from the account; the catalog falls back to another workspace.
+  func leaveWorkspace(id: String) async throws {
+    guard let account, let credential else { throw AuthFailure(message: String(localized: "workspace.edit.signedOut", bundle: .lody)) }
+    let generation = LocalStore.shared.generation
+    try await api.leave(token: credential, workspaceId: id)
+    guard self.credential == credential, var current = self.account, current.user.id == account.user.id else { return }
+    current.workspaces.removeAll { $0.id == id }
+    self.account = current
+    publish()
+    await save(current, generation: generation)
   }
 
   private func begin(_ work: @escaping @MainActor (Int) async -> Void) async {
@@ -371,6 +392,7 @@ final class AuthSession {
     stopRuntime?()
     ShareStore.clear()
     try await Self.onStore { try $0.clear() }
+    await clearRuntimeStorage?()
   }
 
   private func clearCredentials() async throws {
@@ -401,7 +423,7 @@ final class AuthSession {
     LodyToastOverlay.shared.show(message: String(localized: String.LocalizationValue(key), bundle: .lody), kind: .error)
   }
 
-  private func publish() {
+  private func publish(force: Bool = false) {
     if localReady && (!busy || account == nil) {
       PushNotifications.shared.identify(account?.user.id, credential: credential)
     }
@@ -414,7 +436,8 @@ final class AuthSession {
       error: error,
       verificationSent: verificationSent
     )
-    guard Self.published.set(snapshot.json) else { return }
+    let changed = Self.published.set(snapshot.json)
+    guard changed || force else { return }
     NotificationCenter.default.post(name: .lodyAuthDidChange, object: nil)
   }
 

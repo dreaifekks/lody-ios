@@ -6,27 +6,51 @@ import UIKit
 // The owner lives in Swift, so a wedged JS event loop cannot disable its watchdog.
 @MainActor
 final class DataRuntime: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
+  private struct SessionCacheKey: Hashable {
+    let userId: String
+    let workspace: String
+    let id: String
+  }
+
+  private struct PendingSessionWrite {
+    let key: SessionCacheKey
+    let session: String
+    let generation: Int
+    let storeGeneration: Int
+    var task: Task<Void, Never>?
+  }
+
+  private static let activeWorkStates: Set<String> = ["syncing", "sent", "receiving"]
+  private static let terminalWorkStates: Set<String> = ["completed", "waiting", "failed"]
+
   static weak var current: DataRuntime?
+  weak var hostWindow: UIWindow?
   var webView: WKWebView?
   var sessionId: String?
   private var sessionHistoryStart: Int?
+  private var sessionHistoryAnchorId: String?
   private(set) var sessionSnapshot: (generation: Int, json: String)?
   private var retainedSessions: [String] = []
   private var sessionWatchers = SessionSubscriptions()
   var reservedSessions: [String] = []
   var userId = ""
   private let localStore: LocalStore
+  private let sessionCacheDebounceNanoseconds: UInt64
+  private var pendingSessionWrites: [SessionCacheKey: PendingSessionWrite] = [:]
+  private var syncedSessions: Set<SessionCacheKey> = []
+  private var activeWorkSessions: Set<SessionCacheKey> = []
+  private(set) var sessionWriteDispatchCount = 0
   let billing = WorkspaceBilling()
   private var cacheErrorShown = false
   // One diagnostic per opened session: every later projection of an oversized session repeats the same outcome.
   private var overflowReported: String?
   private var timer: Timer?
+  var isTimerArmed: Bool { timer != nil }
+  var pendingSessionWriteCount: Int { pendingSessionWrites.count }
   var attachmentTasks: [String: Task<Void, Never>] = [:]
   var attachmentAttempts: [String: UUID] = [:]
   var grantTask: URLSessionDataTask?
   var prefetchedGrant: (value: RuntimeContract.Grant, requestedAt: ContinuousClock.Instant)?
-  /// The Streams gateway origin of the latest workspace grant; Roost history grants must name it.
-  var streamsOrigin: (workspace: String, origin: String)?
   var grantWaiters: [String] = []
   var channel: RuntimeChannel?
   var contractReady = false
@@ -63,17 +87,12 @@ final class DataRuntime: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
   var knownRepos: [String: String] = [:]
   private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
-  init(localStore: LocalStore) {
+  init(localStore: LocalStore, sessionCacheDebounceNanoseconds: UInt64 = 1_500_000_000) {
     self.localStore = localStore
+    self.sessionCacheDebounceNanoseconds = sessionCacheDebounceNanoseconds
     super.init()
     observers.add(NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
-      MainActor.assumeIsolated {
-        guard let self, self.workspace != nil else { return }
-        self.backgrounded = true
-        self.health.suspend(at: self.now)
-        self.publishPresenceUnknown()
-        self.dispatch(RuntimeContract.Calls.SetActive.self, .init(active: false))
-      }
+      MainActor.assumeIsolated { self?.enterBackground() }
     })
     observers.add(NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { _ in
       MainActor.assumeIsolated { ContentStore.shared.clearAll() }
@@ -84,7 +103,16 @@ final class DataRuntime: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
       })
     }
   }
-  private func resumeFromBackground() {
+  func enterBackground() {
+    guard workspace != nil else { return }
+    backgrounded = true
+    disarmTimer()
+    flushPendingSessionWrites()
+    health.suspend(at: now)
+    publishPresenceUnknown()
+    dispatch(RuntimeContract.Calls.SetActive.self, .init(active: false))
+  }
+  func resumeFromBackground() {
     guard workspace != nil, backgrounded else { return }
     backgrounded = false
     recordRuntime("runtime_resume", phase: phase, reason: reason, extra: [
@@ -99,6 +127,8 @@ final class DataRuntime: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
       if health.startupExpired(at: now) { publish("failed", reason: "restart_limit"); return }
       build(reason: "foreground")
     } else {
+      if let view = webView { attachToHostWindow(view) }
+      armTimer()
       dispatch(RuntimeContract.Calls.SetActive.self, .init(active: true))
       if handshakeDeferred, let view = webView {
         handshakeDeferred = false
@@ -113,10 +143,11 @@ final class DataRuntime: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
     lastCatalog = nil
     lan = LanHub.credential(for: workspace)
     followedAt = -.infinity
-    disposeView()
     if self.workspace != workspace || self.userId != userId {
-      sessionId = nil; sessionHistoryStart = nil; sessionSnapshot = nil; retainedSessions = []; reservedSessions = []; billing.clear()
+      dropPendingSessionWrites()
+      sessionId = nil; sessionHistoryStart = nil; sessionHistoryAnchorId = nil; sessionSnapshot = nil; retainedSessions = []; reservedSessions = []; billing.clear()
     }
+    disposeView()
     self.userId = userId; cacheErrorShown = false
     self.workspace = workspace; self.owner = owner; health = RuntimeHealth()
     workspaceSlug = slug; workspaceName = name
@@ -125,12 +156,66 @@ final class DataRuntime: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
     }
     backgrounded = UIApplication.shared.applicationState == .background
     if backgrounded { publish("background", reason: "paused") }
-    else { build(reason: "subscribe"); followHub(force: true) }
+    else {
+      if !isLAN { billing.warm(workspace: workspace, user: userId) }
+      build(reason: "subscribe")
+      followHub(force: true)
+    }
   }
   func stop(owner: String? = nil) {
     if let owner, self.owner != owner { return }
     cancelFollow(); lastCatalog = nil; lan = nil
-    workspace = nil; sessionId = nil; sessionHistoryStart = nil; retainedSessions = []; reservedSessions = []; userId = ""; billing.clear(); disposeView(); publish("stopped", reason: "unsubscribe")
+    dropPendingSessionWrites()
+    workspace = nil; sessionId = nil; sessionHistoryStart = nil; sessionHistoryAnchorId = nil; retainedSessions = []; reservedSessions = []; userId = ""; billing.clear(); disposeView(); publish("stopped", reason: "unsubscribe")
+  }
+  private static let pendingStorageClearKey = "lody.runtime.pendingIndexedDBClear"
+
+  static func clearPersistentStorage() async {
+    StreamsGrantKeychain.clear()
+    await withCheckedContinuation { continuation in
+      RepoSqliteStore.queue.async {
+        RepoSqliteStore.shared.clearAll()
+        continuation.resume()
+      }
+    }
+    UserDefaults.standard.set(true, forKey: pendingStorageClearKey)
+    let completed = await removeIndexedDBData(timeoutSeconds: 5)
+    if !completed {
+      DiagnosticsStore.shared.record("runtime", "indexeddb_clear_timeout")
+    }
+  }
+
+  private static func removeIndexedDBData(timeoutSeconds: TimeInterval) async -> Bool {
+    await withCheckedContinuation { continuation in
+      @MainActor final class Gate {
+        private var continuation: CheckedContinuation<Bool, Never>?
+        var timer: Task<Void, Never>?
+        init(_ continuation: CheckedContinuation<Bool, Never>) {
+          self.continuation = continuation
+        }
+        func finish(_ value: Bool) {
+          guard let continuation else { return }
+          self.continuation = nil
+          timer?.cancel()
+          timer = nil
+          continuation.resume(returning: value)
+        }
+      }
+      let gate = Gate(continuation)
+      gate.timer = Task { @MainActor in
+        try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+        gate.finish(false)
+      }
+      WKWebsiteDataStore.default().removeData(
+        ofTypes: [WKWebsiteDataTypeIndexedDBDatabases, WKWebsiteDataTypeLocalStorage],
+        modifiedSince: .distantPast
+      ) {
+        Task { @MainActor in
+          UserDefaults.standard.removeObject(forKey: pendingStorageClearKey)
+          gate.finish(true)
+        }
+      }
+    }
   }
   func status() -> [String: any Sendable] {
     var value: [String: any Sendable] = ["owner": owner, "generation": generation, "state": phase, "reason": reason, "acknowledgements": acknowledgements, "lastStartReason": lastStartReason]
@@ -174,28 +259,39 @@ final class DataRuntime: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
     // A signature drift silently drops the optional policy witness, and with it the navigation guard.
     assert(responds(to: #selector(webView(_:decidePolicyFor:decisionHandler:) as (WKWebView, WKNavigationAction, @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) -> Void)))
     webView = view
+    attachToHostWindow(view)
     publish("starting", reason: reason)
-    timer = Timer(timeInterval: 2, repeats: true) { [weak self] timer in
-      guard self != nil else { timer.invalidate(); return }
-      MainActor.assumeIsolated { self?.tick() }
-    }
-    if let timer { RunLoop.main.add(timer, forMode: .common) }
+    armTimer()
     if backgroundProbe {
       view.loadHTMLString(Self.backgroundProbeHTML, baseURL: URL(string: "https://lody.ai"))
       return
     }
     do {
+      if lan == nil { fetchGrant(allowCached: true) }
       try RuntimeDocument.load(in: view, bundle: Bundle.main, origin: pageOrigin)
-      if lan == nil { fetchGrant() }
     } catch { disposeView(); publish("failed", reason: "missing_resource") }
+  }
+  private func armTimer() {
+    guard timer == nil, !backgrounded, webView != nil else { return }
+    let timer = Timer(timeInterval: 2, repeats: true) { [weak self] timer in
+      guard self != nil else { timer.invalidate(); return }
+      MainActor.assumeIsolated { self?.tick() }
+    }
+    self.timer = timer
+    RunLoop.main.add(timer, forMode: .common)
+  }
+  private func disarmTimer() {
+    timer?.invalidate()
+    timer = nil
   }
   private func disposeView() {
     simulatorClients.forEach { $0.value?.release() }; simulatorClients.removeAll()
+    flushPendingSessionWrites()
     SessionBackgroundTasks.shared.finishAll(owner: owner)
     for task in attachmentTasks.values { task.cancel() }
     attachmentTasks.removeAll()
     attachmentAttempts.removeAll()
-    timer?.invalidate(); timer = nil
+    disarmTimer()
     grantTask?.cancel(); grantTask = nil; grantWaiters.removeAll(); prefetchedGrant = nil
     channel?.close("runtime_replaced"); channel = nil; contractReady = false; handshakeDeferred = false
     githubTasks.values.forEach { $0.cancel() }; githubTasks.removeAll()
@@ -206,6 +302,27 @@ final class DataRuntime: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
     old?.configuration.userContentController.removeScriptMessageHandler(forName: "dataRuntime")
     old?.navigationDelegate = nil
     old?.stopLoading()
+    old?.removeFromSuperview()
+  }
+  /// Keeps the runtime WebView attached to the foreground window hierarchy so iOS WebKit
+  /// does not aggressively suspend WebContent / NetworkStorageManager (which aborts active
+  /// IndexedDB transactions and stalls pooled Streams WebSockets).
+  private func attachToHostWindow(_ view: WKWebView) {
+    guard view.superview == nil else { return }
+    let window = hostWindow ?? activeForegroundWindow()
+    guard let window else { return }
+    view.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
+    view.alpha = 0.01
+    view.isUserInteractionEnabled = false
+    view.isAccessibilityElement = false
+    view.accessibilityElementsHidden = true
+    window.insertSubview(view, at: 0)
+  }
+  private func activeForegroundWindow() -> UIWindow? {
+    let windows = UIApplication.shared.connectedScenes
+      .compactMap { $0 as? UIWindowScene }
+      .flatMap(\.windows)
+    return windows.first(where: \.isKeyWindow) ?? windows.first
   }
   func recover(_ reason: String) {
     guard workspace != nil else { return }
@@ -250,26 +367,42 @@ final class DataRuntime: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
     default: break
     }
   }
-  private func receiveSession(_ id: String, session: String?, synced: Bool?, work: (id: String, state: String)?, active: Bool, historyStart: Int? = nil) {
+  func receiveSession(_ id: String, session: String?, synced: Bool?, work: (id: String, state: String)?, active: Bool, historyStart: Int? = nil, historyAnchorId: String? = nil) {
     if let work { SessionBackgroundTasks.shared.update(id: work.id, state: work.state, owner: owner) }
-    guard let session else { return }
-    let fits = session.utf8.count <= 12 * 1024 * 1024
-    if fits, synced == true, let workspace, !userId.isEmpty {
-      let generation = self.generation, userId = self.userId
-      LocalStore.queue.async { [weak self] in
-        guard let self else { return }
-        do { try self.localStore.writeSession(session, userId: userId, workspace: workspace, id: id) }
-        catch {
-          DispatchQueue.main.async { [weak self] in
-            guard let self, self.generation == generation, self.workspace != nil, !self.cacheErrorShown else { return }
-            self.cacheErrorShown = true
-            self.emitStatus(["reason": "session_cache_failed"])
-          }
-        }
+    let key: SessionCacheKey? = if let workspace, !userId.isEmpty {
+      SessionCacheKey(userId: userId, workspace: workspace, id: id)
+    } else {
+      nil
+    }
+    let workFinished: Bool
+    if let key {
+      let isActiveWork = work.map { Self.activeWorkStates.contains($0.state) } ?? false
+      let isTerminalWork = work.map { Self.terminalWorkStates.contains($0.state) } ?? false
+      let wasActiveWork = activeWorkSessions.contains(key)
+      if isActiveWork {
+        activeWorkSessions.insert(key)
+        workFinished = false
+      } else {
+        activeWorkSessions.remove(key)
+        workFinished = isTerminalWork || wasActiveWork
       }
+    } else {
+      workFinished = false
+    }
+    guard let session else {
+      if workFinished, let key { flushPendingSessionWrite(for: key) }
+      return
+    }
+    let fits = session.utf8.count <= 12 * 1024 * 1024
+    if fits, synced == true, let key {
+      let isInitialSync = syncedSessions.insert(key).inserted
+      enqueueSessionWrite(session, for: key, immediate: isInitialSync || workFinished)
+    } else if workFinished, let key {
+      flushPendingSessionWrite(for: key)
     }
     guard active, id == sessionId else { return }
     if fits, synced == true || historyStart != nil { sessionHistoryStart = historyStart }
+    if fits, synced == true || historyAnchorId != nil { sessionHistoryAnchorId = historyAnchorId }
     if !fits, overflowReported != id {
       overflowReported = id
       DiagnosticsStore.shared.record("session-sync", "session_overflow", fields: [
@@ -278,6 +411,80 @@ final class DataRuntime: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
     }
     let payload = fits ? session : #"{"v":1,"overflow":true}"#
     emitStatus(["sessionId": id, "session": payload])
+  }
+  private func enqueueSessionWrite(_ session: String, for key: SessionCacheKey, immediate: Bool) {
+    pendingSessionWrites[key]?.task?.cancel()
+    let pending = PendingSessionWrite(
+      key: key,
+      session: session,
+      generation: generation,
+      storeGeneration: localStore.generation,
+      task: nil
+    )
+    if immediate {
+      pendingSessionWrites.removeValue(forKey: key)
+      dispatchSessionWrite(pending)
+      return
+    }
+    var scheduled = pending
+    let delay = sessionCacheDebounceNanoseconds
+    scheduled.task = Task { @MainActor [weak self] in
+      do {
+        try await Task.sleep(nanoseconds: delay)
+      } catch {
+        return
+      }
+      guard !Task.isCancelled else { return }
+      self?.flushPendingSessionWrite(for: key)
+    }
+    pendingSessionWrites[key] = scheduled
+  }
+  private func flushPendingSessionWrite(for key: SessionCacheKey) {
+    guard var pending = pendingSessionWrites.removeValue(forKey: key) else { return }
+    pending.task?.cancel()
+    pending.task = nil
+    dispatchSessionWrite(pending)
+  }
+  func flushPendingSessionWrites() {
+    let keys = Array(pendingSessionWrites.keys)
+    for key in keys {
+      flushPendingSessionWrite(for: key)
+    }
+  }
+  private func dropPendingSessionWrites() {
+    for pending in pendingSessionWrites.values {
+      pending.task?.cancel()
+    }
+    pendingSessionWrites.removeAll()
+    syncedSessions.removeAll()
+    activeWorkSessions.removeAll()
+  }
+  private func dispatchSessionWrite(_ pending: PendingSessionWrite) {
+    guard pending.key.workspace == workspace,
+          pending.key.userId == userId,
+          pending.generation == generation,
+          !pending.key.userId.isEmpty else { return }
+    sessionWriteDispatchCount += 1
+    let generation = pending.generation
+    let storeGeneration = pending.storeGeneration
+    let key = pending.key
+    let session = pending.session
+    LocalStore.queue.async { [weak self] in
+      guard let self else { return }
+      do { try self.localStore.writeSession(session, userId: key.userId, workspace: key.workspace, id: key.id, generation: storeGeneration) }
+      catch {
+        DispatchQueue.main.async { [weak self] in
+          guard let self, self.generation == generation, self.workspace != nil, !self.cacheErrorShown else { return }
+          self.cacheErrorShown = true
+          self.emitStatus(["reason": "session_cache_failed"])
+        }
+      }
+    }
+  }
+  func recoverIfRestartLimitReached() {
+    guard restartLimitReached, !backgrounded, workspace != nil else { return }
+    health = RuntimeHealth()
+    build(reason: "create_retry")
   }
   func reconnectSession(_ id: String) {
     if restartLimitReached {
@@ -289,9 +496,9 @@ final class DataRuntime: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
     openSession(id)
   }
   func openSession(_ id: String) {
-    if sessionId != id { sessionHistoryStart = nil; sessionSnapshot = nil; overflowReported = nil }
+    if sessionId != id { sessionHistoryStart = nil; sessionHistoryAnchorId = nil; sessionSnapshot = nil; overflowReported = nil }
     sessionId = id
-    dispatch(RuntimeContract.Calls.OpenSession.self, .init(sessionId: id, historyStart: sessionHistoryStart))
+    dispatch(RuntimeContract.Calls.OpenSession.self, .init(sessionId: id, historyStart: sessionHistoryStart, historyAnchorId: sessionHistoryAnchorId))
   }
   func loadOlderSession(_ id: String) {
     dispatch(RuntimeContract.Calls.LoadOlderSession.self, .init(sessionId: id))
@@ -307,9 +514,13 @@ final class DataRuntime: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
   }
   func closeSession(_ id: String) {
     ContentStore.shared.clear(session: id)
+    if let workspace, !userId.isEmpty {
+      flushPendingSessionWrite(for: SessionCacheKey(userId: userId, workspace: workspace, id: id))
+    }
     guard sessionId == id else { return }
     sessionId = nil
     sessionHistoryStart = nil
+    sessionHistoryAnchorId = nil
     sessionSnapshot = nil
     dispatch(RuntimeContract.Calls.CloseSession.self, .init())
     emitStatus()
@@ -356,7 +567,8 @@ final class DataRuntime: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
     // The runtime cannot see the member's role; Home also withdraws actions once the role is read later.
     let params = RuntimeContract.StartParams(
       workspaceId: workspace, userId: userId, active: !backgrounded, knownRepos: knownRepos,
-      workspaceReadOnly: WorkspaceMembers.readOnly(userId: userId, workspaceId: workspace)
+      workspaceReadOnly: WorkspaceMembers.readOnly(userId: userId, workspaceId: workspace),
+      nativeRepoStorage: true
     )
     Task { @MainActor [weak self, weak view] in
       let started = (try? await channel.call(RuntimeContract.Calls.Start.self, params)) != nil
@@ -366,7 +578,7 @@ final class DataRuntime: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
       let current = self.sessionId.flatMap { $0.isEmpty ? nil : $0 }
       self.dispatch(RuntimeContract.Calls.RestoreSessions.self, .init(
         ids: self.retainedSessions, current: current, reserved: self.reservedSessions,
-        historyStart: self.sessionHistoryStart))
+        historyStart: self.sessionHistoryStart, historyAnchorId: self.sessionHistoryAnchorId))
     }
   }
   private func handle(_ event: RuntimeContract.Event) {
@@ -379,6 +591,8 @@ final class DataRuntime: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
       NotificationCenter.default.post(name: .lodyProvidersChanged, object: value, userInfo: ["scopeKey": "\(userId):\(workspace ?? "")"])
     case .agentRolesChanged:
       NotificationCenter.default.post(name: .lodyRolesChanged, object: nil, userInfo: ["scopeKey": "\(userId):\(workspace ?? "")"])
+    case .mcpCatalogChanged:
+      NotificationCenter.default.post(name: .lodyMcpCatalogChanged, object: nil, userInfo: ["scopeKey": "\(userId):\(workspace ?? "")"])
     case .agentProviderAuthChanged(let value):
       NotificationCenter.default.post(name: .lodyProviderAuthChanged, object: value, userInfo: ["scopeKey": "\(userId):\(workspace ?? "")"])
     case .agentProviderOperationProgress(let value):
@@ -405,18 +619,26 @@ final class DataRuntime: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
       reservedSessions = value.reserved
     case .session(let value):
       receiveSession(value.sessionId, session: value.session, synced: value.synced,
-        work: value.backgroundWork.map { ($0.id, $0.state.rawValue) }, active: true, historyStart: value.historyStart)
+        work: value.backgroundWork.map { ($0.id, $0.state.rawValue) }, active: true,
+        historyStart: value.historyStart, historyAnchorId: value.historyAnchorId)
     case .sessionCache(let value):
       receiveSession(value.sessionId, session: value.session, synced: value.synced,
         work: value.backgroundWork.map { ($0.id, $0.state.rawValue) }, active: false)
     case .sessionTrace(let value):
       recordSessionTrace(value)
-    #if DEBUG
+    case .todayPageUpdated(let value):
+      guard let workspace, workspace == value.workspaceId,
+            WorkspaceModePins.shared.mode(workspace) == .plaintext else { return }
+      NotificationCenter.default.post(name: .lodyTodayPageUpdated, object: value)
+    case .todayDatesChanged(let value):
+      guard let workspace, workspace == value.workspaceId,
+            WorkspaceModePins.shared.mode(workspace) == .plaintext else { return }
+      NotificationCenter.default.post(name: .lodyTodayDatesChanged, object: value)
     case .diagnostic(let value):
-      NSLog("LodyRuntime stage=%@ stream=%@", value.stage, value.stream)
-    #else
-    case .diagnostic: break
-    #endif
+      #if DEBUG
+      NSLog("LodyRuntime stage=%@ stream=%@ code=%@", value.stage, value.stream, value.code ?? "")
+      #endif
+      recordRuntimeDiagnostic(value)
     }
   }
   private var pageOrigin: String {

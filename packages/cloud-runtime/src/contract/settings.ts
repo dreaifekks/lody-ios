@@ -95,6 +95,16 @@ export const AgentRolesParams = z
           agentConfigId: z.string().min(1),
         })
         .optional(),
+      targetChanges: z
+        .array(
+          z.object({
+            fromMachineId: z.string().min(1),
+            machineId: z.string().min(1),
+            agentConfigId: z.string().min(1),
+          }),
+        )
+        .max(64)
+        .optional(),
     }),
     z.object({
       ...settingsScope,
@@ -222,3 +232,30 @@ export const AgentProvidersResult = z
     authRequired: z.boolean().optional(),
   })
   .meta({ id: 'AgentProvidersResult' });
+
+export const McpServerItem = z
+  .object({
+    id: z.string().min(1),
+    name: z.string().min(1),
+    transport: z.enum(['stdio', 'http']),
+    description: z.string().optional(),
+    /** One-line connection summary (URL or command+args); secrets never cross. */
+    connectionSummary: z.string().optional(),
+    enabledByDefault: z.boolean(),
+  })
+  .meta({ id: 'McpServerItem' });
+
+export const McpCatalogParams = z
+  .object({
+    workspaceId: z.string().min(1),
+  })
+  .meta({ id: 'McpCatalogParams' });
+
+export const McpCatalogResult = z
+  .object({
+    servers: z.array(McpServerItem),
+    /** Project-level default overrides keyed by mobile project id (`github:<lower-repo>` or `<machineId>:local:<localProjectId>`). */
+    projectDefaults: z.record(z.string(), z.array(z.string())),
+    synced: z.boolean(),
+  })
+  .meta({ id: 'McpCatalogResult' });

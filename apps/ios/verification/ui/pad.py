@@ -39,6 +39,7 @@ def panel_chrome(ui):
         'view': find(lambda i: i.get('AXLabel') == catalog.text('inbox.settings.section.view'), 'Missing view menu'),
         'search': find(lambda i: i.get('AXUniqueId') == 'magnifyingglass' or i.get('subrole') == 'AXSearchField', 'Missing search button'),
         'chats': find(lambda i: i.get('AXUniqueId') == 'home-tab-chats', 'Missing Chats'),
+        'today': find(lambda i: i.get('AXUniqueId') == 'home-tab-today', 'Missing Today'),
         'schedules': find(lambda i: i.get('AXUniqueId') == 'home-tab-schedules', 'Missing Schedules'),
         'settings': find(lambda i: i.get('AXUniqueId') == 'home-tab-settings', 'Missing settings'),
         'create': find(lambda i: i.get('AXUniqueId') == 'home-create', 'Missing new session'),
@@ -53,12 +54,12 @@ def panel_chrome(ui):
     assert workspace['x'] + workspace['width'] <= search['x'] < view['x'], ('Capsule, search, then the view menu', workspace, search, view)
     assert view['x'] + view['width'] <= panel['x'] + panel['width'] + .5, (view, panel)
     assert workspace['height'] <= 52, ('The capsule is one line: logo and name', workspace)
-    chats, schedules = chrome['chats']['frame'], chrome['schedules']['frame']
-    for item in (chats, schedules, settings, create):
+    chats, today, schedules = chrome['chats']['frame'], chrome['today']['frame'], chrome['schedules']['frame']
+    for item in (chats, today, schedules, settings, create):
         assert item['y'] > bottom - 110, ('Destinations, Settings and New Session sit at the bottom', item, panel)
         assert item['width'] >= 36 and item['height'] >= 36
-    assert chats['x'] < panel['x'] + 40 and chats['x'] < schedules['x'] < settings['x'] < create['x'], \
-        ('Chats, Schedules and Settings lead the bottom bar as on the iPhone tab bar', chats, schedules, settings, create)
+    assert chats['x'] < panel['x'] + 40 and chats['x'] < today['x'] < schedules['x'] < settings['x'] < create['x'], \
+        ('Chats, Today, Schedules and Settings lead the bottom bar as on the iPhone tab bar', chats, today, schedules, settings, create)
     assert create['x'] > panel['x'] + panel['width'] - 100, ('New Session trails the bottom bar', create, panel)
     assert create['x'] + create['width'] <= panel['x'] + panel['width'], ('New Session stays inside the column', create, panel)
     assert not any(i.get('AXLabel') == catalog.system('hideSidebar') and view['x'] - 10 < i['frame']['x'] < panel['x'] + panel['width']

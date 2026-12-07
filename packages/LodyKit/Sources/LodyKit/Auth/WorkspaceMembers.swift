@@ -31,6 +31,7 @@ import Foundation
   }
 
   static func load(userId: String, workspaceId: String, receive: @escaping @MainActor ([String: WorkspaceMember]) -> Void) async {
+    guard !LanInvite.isWorkspace(workspaceId) else { return }
     let generation = LocalStore.shared.generation
     func ownsScope() -> Bool {
       let account = AuthSession.shared.snapshot.account

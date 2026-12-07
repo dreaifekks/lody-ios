@@ -5,6 +5,13 @@
   "license": "AGPL-3.0-only (fractional index: MIT, see its header)",
   "files": [
     {
+      "path": "today-outline.ts",
+      "upstream": "packages/shared/src/today-outline.ts",
+      "commit": "f898702e2135bad5b5e86acf64c1b51fd37bdf71",
+      "sha256": "6a632979fde103ddb121346d593ec083677c8794fbc29918fe4972ec94f45f0d",
+      "adapt": []
+    },
+    {
       "path": "pinned-sections.ts",
       "upstream": "packages/shared/src/pinned-sections.ts",
       "sha256": "bb16421317f3f79ede294ce4f378b5cbd836a12ff328636f48411010bf4d898f",

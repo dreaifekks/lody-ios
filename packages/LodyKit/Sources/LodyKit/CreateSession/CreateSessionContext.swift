@@ -68,8 +68,6 @@ struct CreatePanel: Equatable {
   var branch: CreatePicker?
   var note = ""
   var noteWarning = false
-  /// The note reads "Tap to retry": tapping it reads the creation options again.
-  var noteRetry = false
 }
 
 enum CreateSessionContext {
@@ -128,10 +126,6 @@ enum CreateSessionContext {
     } else if !form.deferUnresolved, let message = page.unavailableMessage {
       panel.note = message
       panel.noteWarning = true
-      panel.noteRetry = page.retriesOptions
-    } else if page.failed {
-      panel.note = text("create.machineConfig.retry")
-      panel.noteRetry = true
     }
     return panel
   }
@@ -263,20 +257,20 @@ enum CreateSessionContext {
         options: page.agents.map { CreateOption(id: $0.key, title: $0.name, glyph: agentGlyph($0.cliType, $0.agentType), selected: $0.key == page.agentKey) }))
     }
     guard let capability = page.capability else { return rows }
-    let selectedModel = CreateLogic.selectedModelId(capability, page.choice)
-    let selectedEffort = CreateLogic.selectedEffort(capability, page.choice)
+    let selectedModelId = CreateLogic.selectedModelOptionId(capability, page.choice)
+    let chosenEffort = CreateLogic.chosenEffort(capability, page.choice)
     if !capability.models.isEmpty {
-      let current = capability.models.first { $0.id == selectedModel }
+      let current = capability.models.first { $0.id == selectedModelId }
       rows.append(CreatePicker(
         id: "model", glyph: .symbol("cpu"), title: CreateModelOptions.modelTitle(capability, page.choice), placeholder: current == nil,
-        options: capability.models.map { CreateOption(id: $0.id, title: $0.name, selected: $0.id == selectedModel) },
+        options: capability.models.map { CreateOption(id: $0.id, title: $0.name, selected: $0.id == selectedModelId) },
         searchPlaceholder: text("create.context.searchModels")))
     }
-    let efforts = CreateLogic.effortsFor(capability, modelId: selectedModel)
+    let efforts = CreateLogic.effortsFor(capability, modelId: CreateLogic.chosenModelId(capability, page.choice))
     if !efforts.isEmpty {
       rows.append(CreatePicker(
-        id: "effort", glyph: .symbol("brain"), title: CreateModelOptions.effortTitle(capability, page.choice), placeholder: selectedEffort == nil,
-        options: efforts.map { CreateOption(id: $0, title: $0, selected: $0 == selectedEffort) }))
+        id: "effort", glyph: .symbol("brain"), title: CreateModelOptions.effortTitle(capability, page.choice), placeholder: chosenEffort == nil,
+        options: efforts.map { CreateOption(id: $0, title: $0, selected: $0 == chosenEffort) }))
     }
     if let permission = CreateLogic.permissionMode(capability, page.choice), !permission.options.isEmpty {
       let current = permission.options.first { $0.id == permission.value }
@@ -355,7 +349,6 @@ final class CreatePanelState: ObservableObject {
   @Published var openInSheet: String?
   var onPick: (String, String) -> Void = { _, _ in }
   var onWorktree: (Bool) -> Void = { _ in }
-  var onRetry: () -> Void = {}
   var onCollapsedHeight: ((CGFloat) -> Void)?
   var onOpenChange: ((Bool) -> Void)?
 }
@@ -421,16 +414,8 @@ struct CreateContextPanel: View {
     .onAppear { if collapsedHeight > 0 { state.onCollapsedHeight?(collapsedHeight) } }
   }
 
-  @ViewBuilder
   private var noteRow: some View {
-    if state.panel.noteRetry {
-      Button { state.onRetry() } label: {
-        note.frame(minHeight: 44, alignment: .leading).contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
-    } else {
-      note
-    }
+    note
   }
 
   private var note: some View {

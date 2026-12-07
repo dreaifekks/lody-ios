@@ -123,13 +123,11 @@ if 'devices-pad' not in str(ui.output):
     assert 'keep this draft' in draft.lower() and 'with edits' in draft.lower(), 'Typing did not edit the creation draft'
     seed('ui-device-options-error', False)
     presence(['ui', 'mini'])
-    # Cross the removed retry interval. A creation page reads once, even after a failure;
-    # changing the backing fixture must not silently replace the current form.
-    time.sleep(6)
-    send_enabled(False)
-    assert not any(i.get('AXLabel') == 'Fixture Agent' for i in ui.state()), 'Creation unexpectedly polled options'
+    # Transient creation read failures recover automatically without a manual retry prompt
+    # while keeping the user's edited draft and attachments intact.
+    send_enabled(True)
     draft_intact(draft)
-    capture_creation('create-no-polling')
+    capture_creation('create-auto-recovered')
     tap_label(catalog.text('accessibility.closeSheet', title=catalog.text('create.title')))
 
     presence([])

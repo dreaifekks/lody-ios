@@ -30,5 +30,6 @@ export const DiagnosticEvent = z
   .object({
     stage: z.string().min(1),
     stream: z.string().min(1),
+    code: z.string().min(1).optional(),
   })
   .meta({ id: 'DiagnosticEvent' });

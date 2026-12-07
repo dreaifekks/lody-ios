@@ -265,83 +265,155 @@ final class ConversationActivities {
     let list = SessionPublished.state()
     let workspace = list.workspace
     let isLAN = LanInvite.isWorkspace(list.workspaceId)
-    let enabled = Self.supported && LodyPreferences.liveActivitiesEnabled
-      && workspace?.resolvedMode == .plaintext && !list.userId.isEmpty
-      && ActivityAuthorizationInfo().areActivitiesEnabled
-    let id = Self.activityId(workspaceId: list.workspaceId, userId: list.userId)
-    var existing: Activity<Attributes>?
-    var endedMatching: [Activity<Attributes>] = []
-    for activity in Activity<Attributes>.activities {
-      let live = Self.isLive(activity.activityState)
-      if enabled, activity.attributes.activityId == id {
-        if live, existing == nil {
-          existing = activity
-        } else if live {
-          if isLAN { stopTrackingLan(nativeId: activity.id) }
-          await activity.end(nil, dismissalPolicy: .immediate)
+    let activities = Activity<Attributes>.activities
+    let activitiesById = Dictionary(uniqueKeysWithValues: activities.map { ($0.id, $0) })
+    let context = ConversationActivityPolicy.ReconcileContext(
+      supported: Self.supported,
+      preferenceEnabled: LodyPreferences.liveActivitiesEnabled,
+      systemAuthorized: ActivityAuthorizationInfo().areActivitiesEnabled,
+      userId: list.userId,
+      workspaceId: list.workspaceId,
+      workspaceMode: Self.policyWorkspaceMode(workspace?.resolvedMode),
+      // Wait for a live LAN catalog before updating or ending a Hub-pushed activity;
+      // a stale cached disk catalog must not tear down active work on launch.
+      loading: list.loading || (isLAN && !list.connected)
+    )
+    let descriptors = activities.map { activity in
+      ConversationActivityPolicy.ExistingActivity(
+        id: activity.id,
+        activityId: activity.attributes.activityId,
+        workspaceId: activity.attributes.workspaceId,
+        lifecycle: Self.policyLifecycle(activity.activityState),
+        workspaceMode: Self.policyWorkspaceMode(WorkspaceModePins.shared.mode(activity.attributes.workspaceId))
+      )
+    }
+
+    switch ConversationActivityPolicy.planExisting(descriptors, context: context) {
+    case .disabled(let endIds), .deferReconcile(let endIds):
+      cancelHeartbeat()
+      for id in endIds {
+        stopTrackingLan(nativeId: id)
+        await activitiesById[id]?.end(nil, dismissalPolicy: .immediate)
+        if pending { return }
+      }
+      return
+    case .ready(let keepId, let endIds, let endedSummaryIds):
+      for id in endIds {
+        stopTrackingLan(nativeId: id)
+        await activitiesById[id]?.end(nil, dismissalPolicy: .immediate)
+        if pending { return }
+      }
+      guard let workspace else {
+        cancelHeartbeat()
+        return
+      }
+      let existing = keepId.flatMap { activitiesById[$0] }
+      let nowDate = Date()
+      let nowMs = nowDate.timeIntervalSince1970 * 1000
+      var state = Self.summary(list, now: nowMs)
+      scheduleLanHeartbeat(list: list, isLAN: isLAN, now: nowMs)
+      let activeCount = state.statusCounts.running + state.statusCounts.permission + state.statusCounts.question
+      switch ConversationActivityPolicy.endStrategy(
+        activeCount: activeCount,
+        hasItems: !state.items.isEmpty,
+        hasActiveActivity: existing != nil
+      ) {
+      case .dismissImmediately:
+        workStarts.removeAll()
+        if let existing {
+          stopTrackingLan(nativeId: existing.id)
+          await existing.end(nil, dismissalPolicy: .immediate)
+        }
+        for id in endedSummaryIds {
+          stopTrackingLan(nativeId: id)
+          await activitiesById[id]?.end(nil, dismissalPolicy: .immediate)
+        }
+        return
+      case .keepCompletedSummary:
+        workStarts.removeAll()
+        // Keep the completed/unread summary visible on the Lock Screen via `.default` dismissal
+        // while ending the active Dynamic Island session when no work is actively running.
+        if let existing {
+          stopTrackingLan(nativeId: existing.id)
+          await existing.end(ActivityContent(state: state, staleDate: nil), dismissalPolicy: .default)
+        }
+        for id in endedSummaryIds {
+          stopTrackingLan(nativeId: id)
+          await activitiesById[id]?.end(nil, dismissalPolicy: .immediate)
+        }
+        return
+      case .preserveEndedSummary:
+        workStarts.removeAll()
+        return
+      case .none:
+        for id in endedSummaryIds {
+          stopTrackingLan(nativeId: id)
+          await activitiesById[id]?.end(nil, dismissalPolicy: .immediate)
           if pending { return }
-        } else if activity.activityState == .ended {
-          endedMatching.append(activity)
+        }
+      }
+
+      if isLAN {
+        pinWorkStarts(&state)
+        if let existing {
+          state = Self.carryingRemoteDetail(state, from: existing.content.state)
+          pinWorkStarts(&state)
+        }
+      }
+      let staleInterval = isLAN ? Self.lanStaleInterval : Attributes.defaultStaleInterval
+      let content = ActivityContent(
+        state: state,
+        staleDate: nowDate.addingTimeInterval(staleInterval)
+      )
+      if let existing {
+        let isStale = existing.activityState == .stale
+        let needsUpdate = Self.needsLocalUpdate(existing: existing.content.state, next: state, isStale: isStale, isLAN: isLAN)
+          || ConversationActivityPolicy.needsStaleRefresh(staleDate: existing.content.staleDate, now: nowDate)
+        if needsUpdate {
+          await existing.update(content)
         }
       } else {
-        stopTrackingLan(nativeId: activity.id)
-        await activity.end(nil, dismissalPolicy: .immediate)
-        if pending { return }
+        let id = context.expectedActivityId
+        let slug = isLAN ? LanInvite.workspaceSlug : workspace.slug
+        let attributes = Attributes(
+          activityId: id,
+          workspaceId: workspace.id,
+          workspaceSlug: slug,
+          workspaceName: workspace.name,
+          onesignal: .create(activityId: id)
+        )
+        do {
+          let created = try Activity.request(attributes: attributes, content: content, pushType: .token)
+          if isLAN {
+            if let invite = lanInvite { observeLan(created, invite: invite) }
+          } else {
+            PushNotifications.shared.registerLiveActivity(created)
+          }
+        } catch {
+          DiagnosticsStore.shared.record("notification", "activity_start_failed")
+        }
       }
     }
-    guard enabled, let workspace, !list.loading else {
-      cancelHeartbeat()
-      return
-    }
-    // Wait for a live LAN catalog before updating or ending a Hub-pushed activity;
-    // a stale cached disk catalog must not tear down active work on launch.
-    if isLAN, !list.connected {
-      cancelHeartbeat()
-      return
-    }
+  }
 
-    let nowDate = Date()
-    let nowMs = nowDate.timeIntervalSince1970 * 1000
-    var state = Self.summary(list, now: nowMs)
-    scheduleLanHeartbeat(list: list, isLAN: isLAN, now: nowMs)
+  private static func policyWorkspaceMode(_ mode: WorkspaceContentMode?) -> ConversationActivityPolicy.WorkspaceMode {
+    switch mode {
+    case .plaintext:
+      return .plaintext
+    case .e2ee:
+      return .e2ee
+    case .unknown, .none:
+      return .unknown
+    }
+  }
 
-    guard !state.items.isEmpty else {
-      workStarts.removeAll()
-      if let existing {
-        if isLAN { stopTrackingLan(nativeId: existing.id) }
-        await existing.end(nil, dismissalPolicy: .immediate)
-      }
-      return
-    }
-    if isLAN {
-      pinWorkStarts(&state)
-      if let existing {
-        state = Self.carryingRemoteDetail(state, from: existing.content.state)
-        pinWorkStarts(&state)
-      }
-    }
-    let staleInterval = isLAN ? Self.lanStaleInterval : Self.cloudStaleInterval
-    let content = ActivityContent(state: state, staleDate: nowDate.addingTimeInterval(staleInterval))
-    if let existing {
-      let isStale = existing.activityState == .stale
-      if Self.needsLocalUpdate(existing: existing.content.state, next: state, isStale: isStale, isLAN: isLAN) {
-        await existing.update(content)
-      }
-    } else {
-      for ended in endedMatching {
-        await ended.end(nil, dismissalPolicy: .immediate)
-        if pending { return }
-      }
-      let slug = isLAN ? LanInvite.workspaceSlug : workspace.slug
-      let attributes = Attributes(activityId: id, workspaceId: workspace.id, workspaceSlug: slug,
-                                  workspaceName: workspace.name, onesignal: .create(activityId: id))
-      do {
-        let started = try Activity.request(attributes: attributes, content: content, pushType: .token)
-        if let invite = lanInvite { observeLan(started, invite: invite) }
-      } catch {
-        DiagnosticsStore.shared.record("notification", "activity_start_failed")
-      }
-    }
+  private static func policyLifecycle(_ state: ActivityState) -> ConversationActivityPolicy.ActivityLifecycle {
+    if state == .active { return .active }
+    if state == .stale { return .stale }
+    if state == .ended { return .ended }
+    if state == .dismissed { return .dismissed }
+    // Preserve newer pre-active states (e.g. `.pending` on iOS 26+) without breaking older SDKs.
+    return .active
   }
 
   static func isLanHeartbeatFresh(_ lastRunningSeen: Double?, now: Double) -> Bool {
@@ -491,7 +563,7 @@ final class ConversationActivities {
       return $0.1.id < $1.1.id
     }
     let items = rows.prefix(4).map { _, session, status in
-      let kind = normalizedAgentKind(session)
+      let kind = LodyAgentIcon.liveActivityLogoKind(for: normalizedAgentKind(session))
       let machine = isLAN && multiMachine ? list.catalog.machineNames[session.machineId] : nil
       let startedAt = isLAN ? lanStartedAt(session: session, status: status) : nil
       let updatedAtLabel = isLAN ? "" : LodyRelativeTime.compact(session.activityAt, now: now)

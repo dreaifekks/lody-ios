@@ -169,3 +169,91 @@ test('catalog keeps changed-file counts for zero-line, mixed and legacy workspac
   assert.deepEqual(read({ add: 3, del: 1 }).diff, { add: 3, del: 1 });
   assert.equal(read({ add: 0, del: 0 }).diff, undefined);
 });
+
+test('linked PRs follow Web: unlinked associations hide, lifecycle registers win, unconfirmed links list with their reason', async () => {
+  const { projectRows } =
+    await import('../../../../packages/cloud-runtime/src/protocol/catalog.ts');
+  const a = 'https://github.com/acme/api/pull/1',
+    b = 'https://github.com/Acme/Web/pull/7',
+    c = 'https://github.com/acme/api/pull/3';
+  const session = (fields) =>
+    projectRows(
+      [
+        { key: ['e', 'session-s1'], value: true },
+        {
+          key: ['m', 'session-s1'],
+          value: {
+            id: 's1',
+            machineId: 'm1',
+            pullRequests: [
+              { url: a, status: 'open' },
+              { url: b, status: 'open' },
+            ],
+          },
+        },
+        ...Object.entries(fields).map(([field, value]) => ({
+          key: ['m', 'session-s1', field],
+          value,
+        })),
+      ],
+      'meta',
+    ).sessions[0];
+
+  const plain = session({});
+  assert.deepEqual(
+    plain.pullRequests.map((pr) => pr.number),
+    [1, 7],
+  );
+  assert.equal(plain.pullRequestLinks, undefined);
+
+  const linked = session({
+    // An unlink hides the association before the machine drops it; the key is case-folded.
+    [`prLink:${b.toLowerCase()}`]: { k: 'u', o: 'u', t: 5 },
+    // The machine's live read is newer than the association's status.
+    'prLifecycle:machine:https://github.com/acme/api/pull/1': {
+      s: 'merged',
+      u: 20,
+    },
+    'prLifecycle:webhook:https://github.com/acme/api/pull/1': {
+      s: 'closed',
+      u: 10,
+    },
+    // Linked but not associated: checking, then unreadable once the check is newer.
+    [`prLink:${c}`]: { k: 'l', o: 'a', t: 3 },
+    'prLink:https://github.com/acme/api/pull/9': { k: 'l', o: 's', t: 4 },
+    'prLinkCheck:https://github.com/acme/api/pull/9': { r: 'u', t: 4 },
+    'prLink:https://gitlab.com/acme/api/-/merge_requests/2': {
+      k: 'l',
+      o: 'a',
+      t: 1,
+    },
+    // An association's own link record never lists twice.
+    [`prLink:${a}`]: { k: 'l', o: 's', t: 2 },
+  });
+  assert.deepEqual(
+    linked.pullRequests.map((pr) => [pr.number, pr.status]),
+    [[1, 'merged']],
+  );
+  assert.deepEqual(linked.pullRequestLinks, [
+    {
+      url: 'https://gitlab.com/acme/api/-/merge_requests/2',
+      reason: 'unsupported',
+    },
+    { url: c, repository: 'acme/api', number: 3, reason: 'checking' },
+    {
+      url: 'https://github.com/acme/api/pull/9',
+      repository: 'acme/api',
+      number: 9,
+      reason: 'unreadable',
+    },
+  ]);
+
+  // A later link of the same URL wins over the unlink.
+  const relinked = session({
+    [`prLink:${b.toLowerCase()}`]: { k: 'l', o: 'u', t: 6 },
+  });
+  assert.deepEqual(
+    relinked.pullRequests.map((pr) => pr.number),
+    [1, 7],
+  );
+});

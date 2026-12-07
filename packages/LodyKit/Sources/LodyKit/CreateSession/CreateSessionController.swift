@@ -17,11 +17,16 @@ final class CreateSessionController: UIViewController, UIGestureRecognizerDelega
   }
   var loadCachedOptions: (() async -> CreationOptions?)?
   var loadOptions: (() async throws -> CreationOptions)?
+  var loadCachedRoles: (() async -> [RuntimeContract.AgentRoleItem]?)?
   /// The workspace's Agent Roles; the run config shows no Role row until they are listed.
   var loadRoles: (() async throws -> [RuntimeContract.AgentRoleItem])?
+  var loadMcpCatalog: (() async throws -> RuntimeContract.McpCatalogResult)?
   var loadProjectGroups: (() async throws -> [RuntimeContract.ProjectGroupItem])?
   private var groupsTask: Task<Void, Never>?
-  private var rolesTask: Task<Void, Never>?
+  private(set) var rolesTask: Task<Void, Never>?
+  private(set) var rolesLoaded = false
+  private(set) var mcpTask: Task<Void, Never>?
+  private(set) var mcpLoaded = false
   var loadRepositories: (() async throws -> [CreateProject])?
   var loadCachedBranches: ((_ repo: String) async -> CreateBranches?)?
   var loadBranches: ((_ repo: String, _ page: Int) async throws -> CreateBranches)?
@@ -36,9 +41,17 @@ final class CreateSessionController: UIViewController, UIGestureRecognizerDelega
   var showMessage: ((String, LodyToastKind) -> Void)?
   var restoreDraft: ((Int) -> Void)?
   var presentSheet: ((UIViewController, Bool) -> Void)?
+  var onBeforeRetry: (() -> Void)?
+  var retryDelays: [Duration] = [.seconds(1), .seconds(2), .seconds(4), .seconds(8)]
   private(set) var sending = false
   /// Pushed full screen: lead with a back button instead of the sheet's close button.
   var pushed = false
+  /// A host's own name for the page (Today's Convert to Task) in place of New session.
+  var headerTitle: String?
+  /// Where the page was opened from, shown under the title.
+  var headerSubtitle: String?
+  /// A row pinned under the navigation bar, above the computer and project lines.
+  var topAccessory: UIView?
   private var restoreToken = 0
 
   let composer: ChatComposerView
@@ -53,6 +66,9 @@ final class CreateSessionController: UIViewController, UIGestureRecognizerDelega
   private lazy var contextBottom = context.view.bottomAnchor.constraint(equalTo: host.bottomAnchor, constant: -64)
   private var collapsedContextHeight: CGFloat = 0
   private var optionsTask: Task<Void, Never>?
+  private var optionsLoadGeneration = 0
+  private var optionsRetryTask: Task<Void, Never>?
+  private var optionsRetryAttempt = 0
   private var composingConstraints: [NSLayoutConstraint] = []
   private var searchingConstraints: [NSLayoutConstraint] = []
 #if !LODY_SHARE_EXTENSION
@@ -61,6 +77,10 @@ final class CreateSessionController: UIViewController, UIGestureRecognizerDelega
   isolated deinit {
     branchTask?.cancel()
     optionsTask?.cancel()
+    optionsRetryTask?.cancel()
+    rolesTask?.cancel()
+    mcpTask?.cancel()
+    groupsTask?.cancel()
 #if !LODY_SHARE_EXTENSION
     if let catalogObserver { NotificationCenter.default.removeObserver(catalogObserver) }
 #endif
@@ -77,10 +97,14 @@ final class CreateSessionController: UIViewController, UIGestureRecognizerDelega
 
   override func viewDidLoad() {
     super.viewDidLoad()
-    title = String(localized: "create.title", bundle: .lody)
+    let pageTitle = headerTitle ?? String(localized: "create.title", bundle: .lody)
+    title = pageTitle
+    if let headerSubtitle {
+      if #available(iOS 26.0, *) { navigationItem.subtitle = headerSubtitle } else { navigationItem.prompt = headerSubtitle }
+    }
     navigationItem.backButtonDisplayMode = .minimal
     let close = UIButton(type: .close)
-    close.accessibilityLabel = String.localizedStringWithFormat(String(localized: "accessibility.closeSheet", bundle: .lody), String(describing: String(localized: "create.title", bundle: .lody)))
+    close.accessibilityLabel = String.localizedStringWithFormat(String(localized: "accessibility.closeSheet", bundle: .lody), pageTitle)
     close.addAction(UIAction { [weak self] _ in self?.onCancel?() }, for: .primaryActionTriggered)
     close.frame = CGRect(x: 0, y: 0, width: 30, height: 30)
     if pushed {
@@ -97,7 +121,6 @@ final class CreateSessionController: UIViewController, UIGestureRecognizerDelega
     dismissKeyboard.delegate = self
     view.addGestureRecognizer(dismissKeyboard)
     panelState.onPick = { [weak self] id, option in self?.optionPicked(id, option) }
-    panelState.onRetry = { [weak self] in self?.load() }
     panelState.onWorktree = { [weak self] on in
       guard let self, !self.sending else { return }
       self.form.current.worktree = on
@@ -112,6 +135,11 @@ final class CreateSessionController: UIViewController, UIGestureRecognizerDelega
       self?.updateComposerReservedHeight()
     }
     composer.onRunConfig = { [weak self] in self?.presentRunConfig() }
+    composer.onMcpSelectionChange = { [weak self] ids in
+      guard let self, !self.sending else { return }
+      self.form.setSelectedMcpIds(ids)
+      self.renderComposer()
+    }
     composer.onBeginEditing = { [weak self] in
       guard let self else { return }
       if self.panelState.open != nil { self.panelState.open = nil }
@@ -155,11 +183,22 @@ final class CreateSessionController: UIViewController, UIGestureRecognizerDelega
       // rides up with inline typing; dragging the grabber lets the composer glide directly over it.
       context.view.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
       context.view.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
-      context.view.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
       signedOutLabel.centerYAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerYAnchor),
       signedOutLabel.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: LodyLayout.screenPaddingX * 2),
       signedOutLabel.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -LodyLayout.screenPaddingX * 2),
     ])
+    if let topAccessory {
+      topAccessory.translatesAutoresizingMaskIntoConstraints = false
+      view.addSubview(topAccessory)
+      NSLayoutConstraint.activate([
+        topAccessory.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+        topAccessory.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: LodyLayout.screenPaddingX),
+        topAccessory.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -LodyLayout.screenPaddingX),
+        context.view.topAnchor.constraint(equalTo: topAccessory.bottomAnchor),
+      ])
+    } else {
+      context.view.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor).isActive = true
+    }
     NSLayoutConstraint.activate(composingConstraints)
     composer.fullScreenContainer = view
     composer.allowsFullScreen = true
@@ -176,7 +215,18 @@ final class CreateSessionController: UIViewController, UIGestureRecognizerDelega
     load()
     fetchBranches()
     loadAgentRoles()
+    loadMcp()
     loadGroups()
+  }
+
+  override func viewDidAppear(_ animated: Bool) {
+    super.viewDidAppear(animated)
+    if form.current.failed && optionsTask == nil {
+      onBeforeRetry?()
+      load(background: true)
+      if !rolesLoaded { loadAgentRoles() }
+      if !mcpLoaded { loadMcp() }
+    }
   }
 
   override func viewDidLayoutSubviews() {
@@ -213,7 +263,9 @@ final class CreateSessionController: UIViewController, UIGestureRecognizerDelega
     if panelState.open != nil {
       composer.inlineTopReservedHeight = nil
     } else if collapsedContextHeight > 0 {
-      composer.inlineTopReservedHeight = collapsedContextHeight
+      // Inline typing stops below the accessory row as well as the collapsed context lines.
+      let accessory = topAccessory?.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).height ?? 0
+      composer.inlineTopReservedHeight = collapsedContextHeight + accessory
     } else {
       composer.inlineTopReservedHeight = nil
     }
@@ -234,6 +286,7 @@ final class CreateSessionController: UIViewController, UIGestureRecognizerDelega
     let signedOut = form.signedOut
     signedOutLabel.isHidden = !signedOut
     context.view.isHidden = signedOut
+    topAccessory?.isHidden = signedOut
     if !signedOut {
       let panel = CreateSessionContext.panel(form)
       if panelState.panel != panel { panelState.panel = panel }
@@ -349,12 +402,14 @@ final class CreateSessionController: UIViewController, UIGestureRecognizerDelega
     let page = form.current
     let capability = page.capability
     let fast = CreateLogic.fastMode(capability, page.choice)
+    let chosenModel = CreateLogic.chosenModelId(capability, page.choice)
+    let chosenEffort = CreateLogic.chosenEffort(capability, page.choice)
     var options: [String: Any] = [
-      "modelId": page.choice.modelId ?? "", "effort": page.choice.effort ?? "",
-      "displayModelId": CreateLogic.resolvedModelId(capability, modelId: page.choice.modelId) ?? "",
+      "modelId": chosenModel ?? "", "effort": chosenEffort ?? "",
+      "displayModelId": CreateLogic.resolvedModelId(capability, page.choice) ?? "",
       "displayEffort": CreateLogic.resolvedEffort(capability, page.choice) ?? "",
       "models": (capability?.models ?? []).map { ["id": $0.id, "title": $0.name] },
-      "efforts": CreateLogic.effortsFor(capability, modelId: page.choice.modelId).map { ["id": $0, "title": $0] },
+      "efforts": CreateLogic.effortsFor(capability, modelId: chosenModel).map { ["id": $0, "title": $0] },
     ]
     if let permission = CreateLogic.permissionMode(capability, page.choice) {
       options["permissionId"] = permission.value ?? ""
@@ -368,6 +423,16 @@ final class CreateSessionController: UIViewController, UIGestureRecognizerDelega
       options["roleName"] = role.role.name
     }
     composer.setComposerOptions(Self.json(options))
+    if let catalog = form.mcpCatalog, !catalog.servers.isEmpty {
+      composer.mcpState = ChatComposerMcpState(
+        servers: catalog.servers,
+        selectedIds: form.selectedMcpIds,
+        existingSession: false,
+        disabled: sending
+      )
+    } else {
+      composer.mcpState = nil
+    }
     var state: [String: Any] = [
       "editable": true, "canSend": form.canSend, "sending": sending, "notice": form.notice,
       "reconnect": false, "placeholder": placeholder,
@@ -418,17 +483,28 @@ final class CreateSessionController: UIViewController, UIGestureRecognizerDelega
     onSelection?(form)
   }
 
-  /// The last options read failed; the host reads again when the runtime comes back.
+  /// The last options read failed or presence was unknown; auto-retry and host events recover it.
   var optionsFailed: Bool { form.current.failed }
 
-  func load(background: Bool = false) {
+  func load(background: Bool = false, resetRetry: Bool = true) {
     guard !sending else { return }
+    optionsRetryTask?.cancel()
+    optionsRetryTask = nil
+    if resetRetry { optionsRetryAttempt = 0 }
     if !background {
       form.current.loading = true
+      form.current.failed = false
       render()
     }
     optionsTask?.cancel()
+    optionsLoadGeneration += 1
+    let generation = optionsLoadGeneration
     optionsTask = Task { [weak self] in
+      defer {
+        if let self, self.optionsLoadGeneration == generation {
+          self.optionsTask = nil
+        }
+      }
       do {
         if let self, self.form.current.options == nil, let cached = await self.loadCachedOptions?() {
           guard !Task.isCancelled else { return }
@@ -437,6 +513,13 @@ final class CreateSessionController: UIViewController, UIGestureRecognizerDelega
         }
         guard let options = try await self?.loadOptions?() else { return }
         guard let self, !Task.isCancelled else { return }
+        if options.availability == "unknown" {
+          self.form.failOptions()
+          self.changed(prefs: false)
+          self.scheduleOptionsRetry()
+          return
+        }
+        self.optionsRetryAttempt = 0
         self.form.applyOptions(options)
         self.changed(prefs: false)
       } catch is CancellationError {
@@ -445,7 +528,24 @@ final class CreateSessionController: UIViewController, UIGestureRecognizerDelega
         guard let self, !Task.isCancelled else { return }
         self.form.failOptions()
         self.changed(prefs: false)
+        self.scheduleOptionsRetry()
       }
+    }
+  }
+
+  private func scheduleOptionsRetry() {
+    guard !sending, !form.signedOut, !form.deferUnresolved, loadOptions != nil,
+          optionsRetryAttempt < retryDelays.count else { return }
+    let delay = retryDelays[optionsRetryAttempt]
+    optionsRetryAttempt += 1
+    optionsRetryTask?.cancel()
+    optionsRetryTask = Task { [weak self] in
+      do { try await Task.sleep(for: delay) } catch { return }
+      guard let self, !Task.isCancelled, !self.sending, self.isViewLoaded, self.view.window != nil else { return }
+      self.onBeforeRetry?()
+      self.load(background: true, resetRetry: false)
+      if !self.rolesLoaded { self.loadAgentRoles() }
+      if !self.mcpLoaded { self.loadMcp() }
     }
   }
 
@@ -459,13 +559,35 @@ final class CreateSessionController: UIViewController, UIGestureRecognizerDelega
     }
   }
 
-  /// Roles are read once per page; a failure simply leaves the Role row out.
-  private func loadAgentRoles() {
+  /// Restores cached Roles for immediate display, then reads live Roles; a failure retains any
+  /// cached list and remains retryable when the runtime catches up or emits `agentRolesChanged`.
+  func loadAgentRoles() {
+    guard !sending else { return }
     rolesTask?.cancel()
     rolesTask = Task { [weak self] in
+      if let self, self.form.roles == nil, let cached = await self.loadCachedRoles?() {
+        guard !Task.isCancelled else { return }
+        if self.form.roles == nil {
+          self.form.roles = cached
+          self.render()
+        }
+      }
       guard let roles = try? await self?.loadRoles?(), let self, !Task.isCancelled else { return }
+      self.rolesLoaded = true
       self.form.roles = roles
       self.render()
+    }
+  }
+
+  /// Reads the workspace's MCP server catalog and project defaults; a failure keeps the last list.
+  func loadMcp() {
+    guard !sending, let loadMcpCatalog else { return }
+    mcpTask?.cancel()
+    mcpTask = Task { [weak self] in
+      guard let catalog = try? await loadMcpCatalog(), let self, !Task.isCancelled else { return }
+      self.mcpLoaded = true
+      self.form.mcpCatalog = catalog
+      self.renderComposer()
     }
   }
 

@@ -91,7 +91,9 @@ extension LodyChatView {
         self.decoding = false
         switch decoded {
         case .success(let entries): self.receiveEntries(entries, animate: input.animate, epoch: epoch)
-        case .failure: self.displayError = String(localized: "native.chat.error.transcript", bundle: .lody)
+        case .failure(let error):
+          self.recordTranscriptDecodeError(error)
+          self.displayError = String(localized: "native.chat.error.transcript", bundle: .lody)
         }
         self.scheduleUpdate()
       }
@@ -217,16 +219,7 @@ extension LodyChatView {
       .baselineOffset: (lineHeight - font.lineHeight) / 2,
     ])
     if row.kind == "user" {
-      let body = ChatUserMentions.decorate(text, references: row.references, repository: mentionRepository, traits: traitCollection)
-      guard let author = row.delegatedAuthor else { return body }
-      let result = NSMutableAttributedString(string: author + "\n", attributes: [
-        .font: UIFont.dynamic(of: 13, compatibleWith: traitCollection),
-        .foregroundColor: UIColor.secondaryLabel,
-        FileMarkdownView.searchExcluded: true,
-        .paragraphStyle: paragraph,
-      ])
-      result.append(body)
-      return result
+      return ChatUserMentions.decorate(text, references: row.references, repository: mentionRepository, traits: traitCollection)
     }
     return text
   }
@@ -236,7 +229,69 @@ extension LodyChatView {
       overlay.slot = .idle
       return
     }
-    overlay.slot = ChatOverlay.slot(connection: composer.connection, historySyncLabel: composer.historySyncLabel)
+    overlay.slot = ChatOverlay.slot(connection: composer.connection, liveStatus: liveStatusLabel)
+  }
+
+  func updateComposerQueue(suppressedHandoffIDs: Set<String> = []) {
+    let unconfirmedQueuedID: String?
+    if let pendingSend,
+       pendingSend.failed == true || (["unknown", "uploaded"].contains(pendingSend.phase ?? "") && pendingSend.guide != true) {
+      unconfirmedQueuedID = pendingSend.id
+    } else {
+      unconfirmedQueuedID = nil
+    }
+    var queue: [ChatQueuedDraft]
+    if hasAuthoritativeQueue || !queuedItems.isEmpty {
+      queue = queuedItems.map { item in
+        ChatQueuedDraft(
+          cid: item.cid,
+          id: item.id,
+          text: item.task,
+          displayText: item.displayText,
+          editText: item.editText,
+          quotes: item.quotes,
+          keptAttachments: item.attachments,
+          canSteer: item.canSteer,
+          attachments: item.attachments.map(\.displayName),
+          userId: item.userId,
+          userName: item.userName,
+          timestamp: item.timestamp,
+          paused: item.paused,
+          isEditing: item.isEditing,
+          editingStartedAt: item.editingStartedAt,
+          steering: item.steering,
+          isPendingLocal: false,
+          runConfig: item.runConfig
+        )
+      }
+    } else {
+      queue = transcript.entries.filter(\.isQueued).map { entry in
+        ChatQueuedDraft(
+          id: entry.id,
+          text: entry.items.compactMap { $0.type == "text" ? $0.text : nil }.joined(separator: "\n"),
+          canSteer: entry.canSteer != false,
+          attachments: entry.items.compactMap { $0.image?.fileName ?? $0.file?.fileName }
+        )
+      }
+    }
+    if let unconfirmedQueuedID {
+      queue.removeAll { $0.id == unconfirmedQueuedID }
+    }
+    if let pendingSend, pendingSend.queue == true, unconfirmedQueuedID == nil,
+       !transcript.entries.contains(where: { $0.id == pendingSend.id }),
+       !queue.contains(where: { $0.id == pendingSend.id }) {
+      queue.append(ChatQueuedDraft(
+        id: pendingSend.id,
+        text: pendingSend.displayText ?? pendingSend.text,
+        canSteer: false,
+        attachments: pendingSend.attachments.map(\.name),
+        isPendingLocal: true
+      ))
+    }
+    if !suppressedQueueKeys.isEmpty {
+      queue.removeAll { suppressedQueueKeys.contains($0.cid) || suppressedQueueKeys.contains($0.id) }
+    }
+    composer.setQueue(queue, suppressedHandoffIDs: suppressedHandoffIDs.union(suppressedQueueKeys))
   }
 
   func applyRows() {
@@ -251,28 +306,11 @@ extension LodyChatView {
     let previousOffset = collection.contentOffset.y
     let previousHistoryStart = historyStartID
     if composerHasAcknowledgedSend, let pendingSend,
-       transcript.entries.contains(where: { $0.id == pendingSend.id }),
+       transcript.entries.contains(where: { $0.id == pendingSend.id && !$0.isQueued }),
        pendingSend.rows(entries: transcript.entries).isEmpty {
       self.pendingSend = nil
     }
-    var queue = transcript.entries.filter(\.isQueued).map { entry in
-      ChatQueuedDraft(
-        id: entry.id,
-        text: entry.items.compactMap { $0.type == "text" ? $0.text : nil }.joined(separator: "\n"),
-        canSteer: entry.canSteer != false,
-        attachments: entry.items.compactMap { $0.image?.fileName ?? $0.file?.fileName }
-      )
-    }
-    if let pendingSend, pendingSend.queue == true, pendingSend.failed != true,
-       !transcript.entries.contains(where: { $0.id == pendingSend.id }) {
-      queue.append(ChatQueuedDraft(
-        id: pendingSend.id,
-        text: pendingSend.displayText ?? pendingSend.text,
-        canSteer: false,
-        attachments: pendingSend.attachments.map(\.name)
-      ))
-    }
-    composer.setQueue(queue)
+    updateComposerQueue()
     let now = Date().timeIntervalSince1970 * 1000
     transcript.expandedWork = expandedWork
     transcript.expandedThoughts = expandedThoughts
@@ -338,6 +376,25 @@ extension LodyChatView {
         }
       }
     }
+    if processEntryID.isEmpty, let liveStatusLabel, !liveStatusLabel.isEmpty {
+      if let index = projected.lastIndex(where: { $0.kind == "duration" && $0.running }) {
+        if projected[index].detail.isEmpty {
+          projected[index].detail = liveStatusLabel
+        }
+      } else if let pendingSend,
+                let index = projected.lastIndex(where: { $0.id == pendingSend.id + ":delivery" && $0.kind == "delivery" }),
+                pendingSend.failed != true, pendingSend.phase != "unknown" {
+        projected[index].text = liveStatusLabel
+      } else if !projected.isEmpty {
+        projected.append(ChatRow(
+          id: "__live_status__:duration",
+          entryID: "__live_status__",
+          kind: "duration",
+          text: liveStatusLabel,
+          running: true
+        ))
+      }
+    }
     for index in projected.indices where projected[index].kind == "attachments" {
       let entry = projected[index].entryID
       if projected[index].attachments.contains(where: { $0.localURI != nil }) {
@@ -380,6 +437,21 @@ extension LodyChatView {
     deliveryExits = deliveryExits.filter { id, _ in projected.contains { $0.id == id } }
     let signedInUser = AuthSession.shared.snapshot.account?.user
     for index in projected.indices where !projected[index].author.isEmpty {
+      if let agentAuthor = projected[index].agentAuthor {
+        projected[index].authorName = agentAuthor.displayName
+        projected[index].authorImage = ""
+        if !agentAuthor.sessionId.isEmpty,
+           agentAuthor.sessionId != operationCurrentID,
+           let rawTitle = operationTitles[agentAuthor.sessionId]
+        {
+          projected[index].authorSourceNavigable = true
+          projected[index].authorSourceTitle = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+          projected[index].authorSourceNavigable = false
+          projected[index].authorSourceTitle = ""
+        }
+        continue
+      }
       let author = projected[index].author
       let memberID = author == ChatAuthors.unknownSender ? signedInUser?.id : author
       if let memberID, let member = members[memberID] {
@@ -390,6 +462,13 @@ extension LodyChatView {
         projected[index].authorImage = user.image ?? ""
       }
     }
+    workDurationBaselines = Dictionary(
+      projected.compactMap { row -> (String, (projectedAt: Double, durationMs: Int))? in
+        guard row.kind == "duration", row.running, let ms = row.workDurationMs else { return nil }
+        return (row.id, (projectedAt: now, durationMs: ms))
+      },
+      uniquingKeysWith: { _, last in last }
+    )
     updateWorkDurationTimer(rows: projected)
     let entryIDsToRetain = Set(projected.map(\.entryID))
     expandedMessages.formIntersection(entryIDsToRetain)
@@ -423,9 +502,11 @@ extension LodyChatView {
       else if following { anchoredUserID = delivered.id }
     }
     let completing = previousLive != nil && liveEntryID == nil
-    // A stale running reply can complete together with an entire newer history.
-    // Only fold in place when it is still the tail; bulk sync keeps the viewport anchor.
-    let folding = completing && deferredRows[previousLive ?? ""] == nil && processEntryID.isEmpty && window != nil && projected.last?.entryID == previousLive
+    // A stale running reply can complete together with an entire newer history or
+    // initial bulk sync. Only fold in place for a live completion at the tail.
+    let folding = completing && hasPositionedContent && !insertingHistory && catchingUpEntries.isEmpty
+      && deferredRows[previousLive ?? ""] == nil && processEntryID.isEmpty && window != nil
+      && projected.last?.entryID == previousLive
     let toggled = toggleAnchor.flatMap { id in projected.contains { $0.id == id } ? id : nil }
     toggleAnchor = nil
     let anchorID = toggled ?? (folding && following
@@ -437,6 +518,7 @@ extension LodyChatView {
     }
     guard Set(projected.map(\.id)).count == projected.count else {
       applying = false
+      recordDuplicateRowError(in: projected)
       displayError = String(localized: "native.chat.error.transcript", bundle: .lody)
       return
     }
@@ -461,7 +543,8 @@ extension LodyChatView {
     }
     self.liveEntryID = liveEntryID
     let previous = rows
-    if !deferredRows.isEmpty, dataSource.snapshot().itemIdentifiers == projected.map(\.id),
+    let previousSnapshot = dataSource.snapshot()
+    if !deferredRows.isEmpty, previousSnapshot.itemIdentifiers == projected.map(\.id),
        projected.allSatisfy({ previous[$0.id] == $0 }) {
       appliedSnapshotEpoch = max(appliedSnapshotEpoch, commitEpoch)
       applying = false
@@ -474,6 +557,7 @@ extension LodyChatView {
     for (id, height) in deliveryExits where rowHeights[id] == nil {
       rowHeights[id] = (height, 0, transcriptItemWidth)
     }
+    retiringRows = previous
     rows = Dictionary(projected.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
     let settlingDelivery = hasPositionedContent && window != nil && !insertingHistory && catchingUpEntries.isEmpty
       && previous.values.contains { row in row.kind == "delivery" && rows[row.id] == nil && entryIDsToRetain.contains(row.entryID) }
@@ -501,8 +585,22 @@ extension LodyChatView {
         snapshot.appendItems(entryRows.map(\.id), toSection: id)
       }
     }
-    snapshot.reconfigureItems(projected.filter { previous[$0.id] != nil && previous[$0.id] != $0 }.map(\.id))
-    empty.isHidden = !tabClosed && !projected.isEmpty
+    let previousIDs = Set(previousSnapshot.itemIdentifiers)
+    var toReload: [String] = []
+    var toReconfigure: [String] = []
+    for row in projected {
+      guard previousIDs.contains(row.id), let old = previous[row.id], old != row else { continue }
+      let changedCellKind = Self.cellKind(for: old) != Self.cellKind(for: row)
+      let changedSection = previousSnapshot.sectionIdentifier(containingItem: row.id) != snapshot.sectionIdentifier(containingItem: row.id)
+      if changedCellKind || changedSection {
+        toReload.append(row.id)
+      } else {
+        toReconfigure.append(row.id)
+      }
+    }
+    if !toReload.isEmpty { snapshot.reloadItems(toReload) }
+    if !toReconfigure.isEmpty { snapshot.reconfigureItems(toReconfigure) }
+    empty.isHidden = displayError != nil || (!tabClosed && !projected.isEmpty)
     let updateLayout = { [self] in
       // Queue/attachment removal changes the composer's intrinsic height and
       // therefore the scroll inset used to calculate the flight destination.
@@ -529,6 +627,7 @@ extension LodyChatView {
         self.streamPerformanceProbe?.commit(milliseconds: (CACurrentMediaTime() - commitStart) * 1000)
         self.appliedSnapshotEpoch = max(self.appliedSnapshotEpoch, commitEpoch)
         self.applying = false
+        self.retiringRows.removeAll()
         self.scrollToEditedMessage()
         self.scrollToTargetTurn()
         self.catchingUpEntries.removeAll()
@@ -578,8 +677,43 @@ extension LodyChatView {
     }
   }
 
-  private func updateWorkDurationTimer(rows: [ChatRow]) {
-    let needsTimer = window != nil && ChatWorkDuration.needsTimer(rows)
+  private func recordTranscriptDecodeError(_ error: Error) {
+    let code: String
+    if let decoding = error as? DecodingError {
+      switch decoding {
+      case .typeMismatch: code = "decode_type_mismatch"
+      case .keyNotFound: code = "decode_key_not_found"
+      case .valueNotFound: code = "decode_value_not_found"
+      case .dataCorrupted: code = "decode_data_corrupted"
+      @unknown default: code = "decode_unknown"
+      }
+    } else if (error as NSError).domain == "LodyChat" {
+      code = (error as NSError).code == 2 ? "duplicate_item_id" : "duplicate_entry_id"
+    } else {
+      code = "decode_unknown"
+    }
+    var fields = ["syncCode": code]
+    if !imageSession.isEmpty { fields["session"] = DiagnosticsStore.correlation(imageSession) }
+    DiagnosticsStore.shared.record("session-sync", "transcript_decode_failed", fields: fields)
+  }
+
+  private func recordDuplicateRowError(in projected: [ChatRow]) {
+    var seen: Set<String> = []
+    let duplicateKind = projected.first { !seen.insert($0.id).inserted }?.kind ?? "other"
+    let normalizedKind = duplicateKind
+      .lowercased()
+      .map { ($0.isASCII && ($0.isLetter || $0.isNumber)) ? String($0) : "_" }
+      .joined()
+    let syncCode = DiagnosticsStore.syncCode("duplicate_row_" + normalizedKind) ?? "duplicate_row_other"
+    var fields = ["syncCode": syncCode, "count": String(projected.count)]
+    if !imageSession.isEmpty { fields["session"] = DiagnosticsStore.correlation(imageSession) }
+    DiagnosticsStore.shared.record("session-sync", "transcript_duplicate_row", fields: fields)
+  }
+
+  func updateWorkDurationTimer(rows: [ChatRow]) {
+    let needsTimer = window != nil
+      && UIApplication.shared.applicationState == .active
+      && ChatWorkDuration.needsTimer(rows)
     guard needsTimer else {
       workDurationTimer?.invalidate()
       workDurationTimer = nil
@@ -587,10 +721,50 @@ extension LodyChatView {
     }
     guard workDurationTimer == nil else { return }
     let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
-      MainActor.assumeIsolated { self?.applyRows() }
+      MainActor.assumeIsolated { self?.tickWorkDuration() }
     }
+    timer.tolerance = 0.1
     workDurationTimer = timer
     RunLoop.main.add(timer, forMode: .common)
+  }
+
+  @discardableResult
+  func tickWorkDuration(now: Double = Date().timeIntervalSince1970 * 1000) -> Bool {
+    guard window != nil, !applying else { return false }
+    let runningIDs = rows.values
+      .filter { $0.kind == "duration" && $0.running && $0.workDurationMs != nil }
+      .map(\.id)
+    guard !runningIDs.isEmpty else {
+      workDurationTimer?.invalidate()
+      workDurationTimer = nil
+      return false
+    }
+    var updatedAny = false
+    for id in runningIDs {
+      guard var row = rows[id] else { continue }
+      let baseline: (projectedAt: Double, durationMs: Int)
+      if let existing = workDurationBaselines[id] {
+        baseline = existing
+      } else {
+        let fallback = (projectedAt: now, durationMs: row.workDurationMs ?? 0)
+        workDurationBaselines[id] = fallback
+        baseline = fallback
+      }
+      let nextMs = max(0, baseline.durationMs + Int(max(0, now - baseline.projectedAt)))
+      let nextText = ChatWorkDuration.title(nextMs, running: true)
+      let textChanged = row.text != nextText
+      row.workDurationMs = nextMs
+      row.text = nextText
+      rows[id] = row
+      if textChanged {
+        updatedAny = true
+        if let indexPath = dataSource?.indexPath(for: id),
+           let cell = collection.cellForItem(at: indexPath) as? ChatCell {
+          cell.updateDuration(row)
+        }
+      }
+    }
+    return updatedAny
   }
 }
 

@@ -68,6 +68,7 @@ struct CreateDraftRecord {
       ("creation", Self.string(Self.object(creation))),
     ]
     if let role = draft.agentRoleId { sendFields.append(("agentRoleId", Self.string(role))) }
+    if let mcpServerIds = draft.mcpServerIds { sendFields.append(("mcpServerIds", Self.raw(mcpServerIds))) }
     if let shown {
       sendFields.append(("displayText", Self.string(shown)))
       if let references = payload["references"] as? [Any] { sendFields.append(("references", Self.raw(references))) }

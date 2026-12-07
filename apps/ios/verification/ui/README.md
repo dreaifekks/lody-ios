@@ -53,7 +53,7 @@ these actions after its offline send, failure and reply scenarios.
 | `core-home` / `core-send`               | The corresponding halves of core                                                                                                                        |
 | `pages` batch                           | Home/workspaces, creation/model memory, project/branch/history/directory, activity, notifications, diagnostics and preferences (including the app icon) |
 | `send` batch                            | Text send, queued/guide/interrupt turns, rounds, scroll behavior, session tools, permissions, editing, sharing, agent errors and native diffs/files     |
-| `settings-workspace` / `settings` batch | Agents, prompt shortcuts, project visibility, GitHub, usage and agent roles                                                                             |
+| `settings-workspace` / `settings` batch | Agents, prompt shortcuts, project visibility, GitHub, usage, agent roles and workspace members                                                          |
 | Individual iPad cases                   | Adaptive split, creation, chrome, sidebar, devices, search, deletion and wide panels                                                                    |
 | `toast`                                 | Archive/restore completion, archive failure, warning and copy notifications: localized accessibility labels, rendered glyph colors and dismissal        |
 

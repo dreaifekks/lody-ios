@@ -288,10 +288,8 @@ for (const failure of ['rejected', 'lost-ack', 'thrown']) {
       );
       assert.deepEqual(
         before.getMap('humanInputReceipts').toJSON(),
-        {
-          [id]: { userId: args.userId },
-        },
-        'the retired replica contained the local write',
+        {},
+        'staging keeps unacknowledged receipts out of the live replica',
       );
       assert.deepEqual(
         fixture.runtime.sessionDoc('s1').getMap('humanInputReceipts').toJSON(),

@@ -8,6 +8,7 @@ enum StatusViewPreview {
   private static var pendingMove: StatusViewLayout?
   private static var initialIds: [String] = []
   private static var archivedIds: Set<String> = []
+  private static var snapshotNow = 0.0
   private static let hour = 3_600_000.0
 
   static func matches(_ workspaceId: String) -> Bool {
@@ -16,6 +17,7 @@ enum StatusViewPreview {
 
   static func reset() {
     let now = LodyRelativeTime.now()
+    snapshotNow = now
     func row(_ id: String, _ tier: StatusViewRow.Tier, until: Double? = nil) -> StatusViewRow {
       let woken = id == "focus-woken" || (id == "ui-design" && LodyUIVerify.has("--ui-review-status-woken-tab"))
       return StatusViewRow(id: id, tier: tier, activityAt: now - hour, unread: woken,
@@ -44,7 +46,8 @@ enum StatusViewPreview {
   }
 
   static func project(into catalog: inout SessionCatalog) {
-    catalog.statusView = .init(mine: layout, team: layout, nowMs: LodyRelativeTime.now())
+    let now = snapshotNow > 0 ? snapshotNow : LodyRelativeTime.now()
+    catalog.statusView = .init(mine: layout, team: layout, nowMs: now)
     catalog.pinSections = layout.pinned.compactMap { section in
       guard let id = section.sectionId, let name = section.name else { return nil }
       return .init(id: id, name: name, orderKey: nil)
@@ -65,7 +68,7 @@ enum StatusViewPreview {
     }
     if LodyUIVerify.has("--ui-review-status-pending") {
       catalog.sessions.append(.init(id: "pending-new", title: "pending-new", userId: "ui-home",
-        lastMessageAt: LodyRelativeTime.now(), pending: true))
+        lastMessageAt: now, pending: true))
     }
   }
 
@@ -172,6 +175,7 @@ enum StatusViewPreview {
   }
 
   private static func publish() {
+    snapshotNow = LodyRelativeTime.now()
     NotificationCenter.default.post(name: .lodySessionCatalogPreviewDidChange, object: nil)
   }
 }

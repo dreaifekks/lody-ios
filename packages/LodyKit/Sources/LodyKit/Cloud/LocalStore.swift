@@ -9,6 +9,7 @@ final class LocalStore: @unchecked Sendable {
   private let url: URL
   private let generationLock = NSLock()
   private var currentGeneration = 0
+  private(set) var proseIndexMutationCount = 0
 
   var generation: Int { generationLock.withLock { currentGeneration } }
 
@@ -22,8 +23,11 @@ final class LocalStore: @unchecked Sendable {
     try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
     do {
       guard sqlite3_open(url.path, &db) == SQLITE_OK else { throw failure() }
+      // WAL + NORMAL avoids full rollback-journal fsyncs stalling serial store writes (e.g. outbox behind catalog).
+      _ = sqlite3_exec(db, "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;", nil, nil, nil)
       try execute("CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
       try execute("CREATE TABLE IF NOT EXISTS session_prose (user_id TEXT NOT NULL, workspace_id TEXT NOT NULL, session_id TEXT NOT NULL, entry_id TEXT NOT NULL, item_id TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY (user_id, workspace_id, session_id, entry_id, item_id))")
+      try execute("CREATE TABLE IF NOT EXISTS today_docs (user_id TEXT NOT NULL, workspace_id TEXT NOT NULL, owner_user_id TEXT NOT NULL, date TEXT NOT NULL, snapshot BLOB NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY (user_id, workspace_id, owner_user_id, date))")
     } catch {
       sqlite3_close(db); db = nil
       throw error
@@ -82,9 +86,52 @@ final class LocalStore: @unchecked Sendable {
     guard key.hasPrefix("session:"),
       let scope = try? JSONSerialization.jsonObject(with: Data(key.dropFirst(8).utf8)) as? [String],
       scope.count == 3, scope.allSatisfy({ !$0.isEmpty }) else { return }
-    try execute("DELETE FROM session_prose WHERE user_id = ? AND workspace_id = ? AND session_id = ?", scope)
-    for item in SessionProse.extract(value) {
-      try execute("INSERT OR REPLACE INTO session_prose VALUES (?, ?, ?, ?, ?, ?)", scope + [item.entryID, item.itemID, item.text])
+    let extracted = SessionProse.extract(value)
+    let existing = try readProseItems(scope: scope)
+    guard existing != extracted else { return }
+    let rowsToInsert: ArraySlice<SessionProse.Item>
+    if !existing.isEmpty && extracted.starts(with: existing) {
+      rowsToInsert = extracted[existing.count...]
+    } else {
+      if !existing.isEmpty {
+        try execute("DELETE FROM session_prose WHERE user_id = ? AND workspace_id = ? AND session_id = ?", scope)
+      }
+      rowsToInsert = extracted[...]
+    }
+    proseIndexMutationCount += 1
+    guard !rowsToInsert.isEmpty else { return }
+    try insertProseItems(rowsToInsert, scope: scope)
+  }
+
+  private func readProseItems(scope: [String]) throws -> [SessionProse.Item] {
+    let statement = try prepare(
+      "SELECT entry_id, item_id, text FROM session_prose WHERE user_id = ? AND workspace_id = ? AND session_id = ? ORDER BY rowid",
+      scope
+    )
+    defer { sqlite3_finalize(statement) }
+    var items: [SessionProse.Item] = []
+    while true {
+      let status = sqlite3_step(statement)
+      if status == SQLITE_DONE { break }
+      guard status == SQLITE_ROW else { throw failure() }
+      let entryID = sqlite3_column_text(statement, 0).map { String(cString: $0) } ?? ""
+      let itemID = sqlite3_column_text(statement, 1).map { String(cString: $0) } ?? ""
+      let text = sqlite3_column_text(statement, 2).map { String(cString: $0) } ?? ""
+      items.append(SessionProse.Item(entryID: entryID, itemID: itemID, text: text))
+    }
+    return items
+  }
+
+  private func insertProseItems(_ items: ArraySlice<SessionProse.Item>, scope: [String]) throws {
+    let statement = try prepare("INSERT OR REPLACE INTO session_prose VALUES (?, ?, ?, ?, ?, ?)", scope)
+    defer { sqlite3_finalize(statement) }
+    let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+    for item in items {
+      sqlite3_reset(statement)
+      sqlite3_bind_text(statement, 4, item.entryID, -1, transient)
+      sqlite3_bind_text(statement, 5, item.itemID, -1, transient)
+      sqlite3_bind_text(statement, 6, item.text, -1, transient)
+      guard sqlite3_step(statement) == SQLITE_DONE else { throw failure() }
     }
   }
 
@@ -143,10 +190,10 @@ final class LocalStore: @unchecked Sendable {
     }
     return ["projectIds": projectIDs, "sessions": hits.map { ["id": $0.key, "snippet": $0.value] }]
   }
-  func writeSession(_ session: String, userId: String, workspace: String, id: String) throws {
+  func writeSession(_ session: String, userId: String, workspace: String, id: String, generation expected: Int? = nil) throws {
     let data = try JSONSerialization.data(withJSONObject: [userId, workspace, id], options: [.withoutEscapingSlashes])
     guard let suffix = String(data: data, encoding: .utf8) else { return }
-    try write("session:" + suffix, session)
+    try write("session:" + suffix, session, generation: expected)
   }
   func startup() throws -> [String: String] {
     let started = ProcessInfo.processInfo.systemUptime
@@ -165,12 +212,82 @@ final class LocalStore: @unchecked Sendable {
     let workspace = (workspaces.first { $0["id"] as? String == selected } ?? workspaces.first)?["id"] as? String ?? ""
     return ["account": account, "workspace": workspace, "catalog": try read("catalog:\(id):\(workspace)") ?? "null"]
   }
+  func readTodaySnapshot(accountUserId: String, workspaceId: String, ownerUserId: String, date: String) throws -> Data? {
+    guard WorkspaceModePins.shared.mode(workspaceId) == .plaintext,
+          !accountUserId.isEmpty, !workspaceId.isEmpty, !ownerUserId.isEmpty, !date.isEmpty else { return nil }
+    try open()
+    let statement = try prepare(
+      "SELECT snapshot FROM today_docs WHERE user_id = ? AND workspace_id = ? AND owner_user_id = ? AND date = ?",
+      [accountUserId, workspaceId, ownerUserId, date]
+    )
+    defer { sqlite3_finalize(statement) }
+    let result = sqlite3_step(statement)
+    if result == SQLITE_DONE { return nil }
+    guard result == SQLITE_ROW else { throw failure() }
+    guard let bytes = sqlite3_column_blob(statement, 0) else { return nil }
+    let count = Int(sqlite3_column_bytes(statement, 0))
+    return count > 0 ? Data(bytes: bytes, count: count) : nil
+  }
+
+  func writeTodaySnapshot(
+    _ snapshot: Data,
+    accountUserId: String,
+    workspaceId: String,
+    ownerUserId: String,
+    date: String,
+    generation expected: Int?
+  ) throws {
+    guard expected.map({ $0 == generation }) ?? true else { return }
+    guard WorkspaceModePins.shared.mode(workspaceId) == .plaintext,
+          !accountUserId.isEmpty, !workspaceId.isEmpty, !ownerUserId.isEmpty, !date.isEmpty,
+          snapshot.count <= 8 * 1024 * 1024 else { return }
+    try open()
+    let sql = """
+      INSERT INTO today_docs (user_id, workspace_id, owner_user_id, date, snapshot, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(user_id, workspace_id, owner_user_id, date)
+      DO UPDATE SET snapshot = excluded.snapshot, updated_at = excluded.updated_at
+      """
+    var statement: OpaquePointer?
+    guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else { throw failure() }
+    defer { sqlite3_finalize(statement) }
+    let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+    for (index, value) in [accountUserId, workspaceId, ownerUserId, date].enumerated() {
+      sqlite3_bind_text(statement, Int32(index + 1), value, -1, transient)
+    }
+    _ = snapshot.withUnsafeBytes { buffer in
+      sqlite3_bind_blob(statement, 5, buffer.baseAddress, Int32(snapshot.count), transient)
+    }
+    sqlite3_bind_double(statement, 6, Date().timeIntervalSince1970)
+    guard sqlite3_step(statement) == SQLITE_DONE else { throw failure() }
+  }
+
+  func listCachedTodayDates(accountUserId: String, workspaceId: String, ownerUserId: String) throws -> [String] {
+    guard WorkspaceModePins.shared.mode(workspaceId) == .plaintext,
+          !accountUserId.isEmpty, !workspaceId.isEmpty, !ownerUserId.isEmpty else { return [] }
+    try open()
+    let statement = try prepare(
+      "SELECT date FROM today_docs WHERE user_id = ? AND workspace_id = ? AND owner_user_id = ? ORDER BY date DESC",
+      [accountUserId, workspaceId, ownerUserId]
+    )
+    defer { sqlite3_finalize(statement) }
+    var dates: [String] = []
+    while true {
+      let status = sqlite3_step(statement)
+      if status == SQLITE_DONE { break }
+      guard status == SQLITE_ROW, let text = sqlite3_column_text(statement, 0) else { throw failure() }
+      dates.append(String(cString: text))
+    }
+    return dates
+  }
+
   func clear() throws {
     generationLock.withLock { currentGeneration += 1 }
     try open()
     try transaction {
       try execute("DELETE FROM cache")
       try execute("DELETE FROM session_prose")
+      try execute("DELETE FROM today_docs")
     }
     MarkdownPlainText.clearCache()
   }

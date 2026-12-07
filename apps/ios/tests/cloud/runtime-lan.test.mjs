@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { Flock } from '@loro-dev/flock-wasm/base64';
 import { LoroDoc } from 'loro-crdt/base64';
@@ -29,12 +30,14 @@ async function harness(
     bootstraps = [],
     appends = [],
     replies = new Map();
+  let closed = false;
   const snapshot = meta.exportFile();
   globalThis.__lanRuntimeClient = class {
     constructor({ url }) {
       this.stream = decodeURIComponent(url).split('/ds/lody/')[1];
     }
     async bootstrap() {
+      if (closed) return new Promise(() => {});
       bootstraps.push(this.stream);
       let body = snapshot;
       if (this.stream.includes(':s:'))
@@ -50,6 +53,7 @@ async function harness(
       });
     }
     async readOnce(request) {
+      if (closed) return new Promise(() => {});
       const item = { ...request, stream: this.stream };
       reads.push(item);
       if (this.stream.endsWith(':meta') && onRead)
@@ -108,6 +112,20 @@ async function harness(
               kind: 'import-statement',
             }),
           );
+          b.onResolve({ filter: /^@loro-dev\/flock-wasm$/ }, () =>
+            b.resolve('@loro-dev/flock-wasm/base64', {
+              resolveDir: process.cwd(),
+              kind: 'import-statement',
+            }),
+          );
+          b.onResolve({ filter: /\.\/workspace-repo(\.ts)?$/ }, () => ({
+            path: 'workspace-repo',
+            namespace: 'workspace-repo-stub',
+          }));
+          b.onLoad({ filter: /.*/, namespace: 'workspace-repo-stub' }, () => ({
+            contents:
+              'export class WorkspaceRepoStorageError extends Error {}; export const workspaceRepoErrorCode = () => "unknown"; export const isWorkspaceRepoAvailable = () => false; export const isStreamNotFoundError = () => false; export const isWorkspaceRepoStorageError = () => false; export const openWorkspaceRepo = async () => { throw new Error("stub"); };',
+          }));
           b.onResolve({ filter: /^\.\/server-clock\.ts$/ }, () => ({
             path: 'clock',
             namespace: 'clock-fixture',
@@ -129,8 +147,8 @@ async function harness(
             namespace: 'fixture',
           }));
           b.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({
-            contents:
-              'export const StreamsClient = globalThis.__lanRuntimeClient;',
+            contents: `export * from ${JSON.stringify(fileURLToPath(import.meta.resolve('@loro-dev/streams-client')))}; export const StreamsClient = globalThis.__lanRuntimeClient;`,
+            resolveDir: '/',
           }));
         },
       },
@@ -138,9 +156,6 @@ async function harness(
   });
   const previousBroadcastChannel = globalThis.BroadcastChannel;
   globalThis.BroadcastChannel = undefined;
-  t?.after(() => {
-    globalThis.BroadcastChannel = previousBroadcastChannel;
-  });
   await import(
     `data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text + `\n// ${crypto.randomUUID()}`).toString('base64')}`
   );
@@ -153,6 +168,15 @@ async function harness(
     receive({ v: 1, gen: 1, kind: 'request', id, method, payload });
     return result;
   };
+  t?.after(async () => {
+    closed = true;
+    await call('start', {
+      workspaceId: 'closed',
+      userId: 'local:hub',
+      active: false,
+    }).catch(() => {});
+    globalThis.BroadcastChannel = previousBroadcastChannel;
+  });
   await call('hello', { protocol: 1, gen: 1 });
   await call('start', { workspaceId: 'w', userId: 'local:hub', active: false });
   await until(() => events.some((e) => e.method === 'synced'));
@@ -322,14 +346,14 @@ test('typed confirmation repairs a seen turn pointer only after ACK and appends 
   await f.call('ensureSession', { sessionId: 's' });
   const first = f.call('confirmSessionTurn', { sessionId: 's', id: 't' });
   await until(() => pending.length === 1);
+  // While the first pointer append is unacknowledged, live meta still lacks the
+  // pointer, so a second confirmation also queues a pointer append.
   const second = f.call('confirmSessionTurn', { sessionId: 's', id: 't' });
-  await until(() => pending.length === 2);
-  // A second confirmation still appends while the first pointer is unacknowledged.
-  pending.splice(0).forEach((resolve) => resolve(ok({})));
-  assert.deepEqual((await first).payload, {
-    state: 'seen',
-    delivery: 'uploaded',
-  });
+  await settle();
+  pending.shift()(failure('timeout'));
+  assert.equal((await first).kind, 'error');
+  await until(() => pending.length === 1);
+  pending.shift()(ok({}));
   assert.deepEqual((await second).payload, {
     state: 'seen',
     delivery: 'uploaded',

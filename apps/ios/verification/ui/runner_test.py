@@ -426,6 +426,51 @@ class CaptureTest(unittest.TestCase):
             self.assertEqual(calls['count'], 3)
             self.assertTrue(ui._axe_ready)
 
+    def test_axe_retries_called_process_error_with_dead_session_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ui = UI('UDID', directory)
+            ui._axe_ready = True
+            calls = {'count': 0}
+
+            def check_output(*_args, **_kwargs):
+                calls['count'] += 1
+                if calls['count'] == 1:
+                    raise subprocess.CalledProcessError(
+                        1, 'axe', output='Error: Timed out creating the simulator remote automation session',
+                    )
+                return '[]'
+
+            with (
+                patch('subprocess.check_output', check_output),
+                patch('driver.time.sleep'),
+                patch('driver.restart_accessibility') as restart,
+            ):
+                self.assertEqual(ui.state(), [])
+            self.assertEqual(calls['count'], 2)
+            restart.assert_called_once_with('UDID')
+
+    def test_capture_reuse_state_avoids_duplicate_describe_until_action(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ui = UI('UDID', directory)
+            describe_calls = {'count': 0}
+
+            def axe(*args, **_kwargs):
+                if args and args[0] == 'describe-ui':
+                    describe_calls['count'] += 1
+                    return '[{"AXUniqueId": "ready"}]'
+                return 'ok'
+
+            with patch.object(ui, 'screenshot'), patch.object(ui, 'axe', wraps=ui.axe):
+                with patch('driver.subprocess.check_output', side_effect=lambda cmd, **_kw: axe(*cmd[1:-2])):
+                    self.assertEqual(ui.state(), [{'AXUniqueId': 'ready'}])
+                    self.assertEqual(describe_calls['count'], 1)
+                    items = ui.capture('snap', reuse_state=True)
+                    self.assertEqual(items, [{'AXUniqueId': 'ready'}])
+                    self.assertEqual(describe_calls['count'], 1)
+                    ui.axe('tap', '-x', '10', '-y', '10')
+                    ui.capture('snap2', reuse_state=True)
+                    self.assertEqual(describe_calls['count'], 2)
+
 
 class CatalogTest(unittest.TestCase):
     def test_workspace_switch_includes_live_device_summary(self):

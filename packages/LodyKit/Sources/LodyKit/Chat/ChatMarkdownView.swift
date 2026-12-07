@@ -53,6 +53,8 @@ final class ChatMarkdownView: UIView {
   private var theme: MarkdownTheme?
   private var measuredWidth: CGFloat = 0
   private(set) var measuredHeight: CGFloat = 0
+  private var shineEnabled = false
+  private var displayActive = true
   var isAnimating: Bool {
     window != nil && !UIAccessibility.isReduceMotionEnabled && blocks.contains {
       $0.label.isFading || $0.view.layer.animation(forKey: "stream-block") != nil
@@ -71,7 +73,14 @@ final class ChatMarkdownView: UIView {
   var tailFrame: CGRect? { blocks.last?.view.frame }
 
   func setShine(_ on: Bool) {
+    shineEnabled = on
     for block in blocks { block.label.setShine(on) }
+  }
+
+  func setDisplayActive(_ active: Bool) {
+    guard displayActive != active else { return }
+    displayActive = active
+    for block in blocks { block.label.setDisplayActive(active) }
   }
 
   func update(_ sources: [ChatMarkdownBlock], theme: MarkdownTheme, streaming: Bool, width: CGFloat, animateChanges: Bool = true) {
@@ -93,6 +102,8 @@ final class ChatMarkdownView: UIView {
           else { self?.onLink?(link) }
         }
         block.view.trackedScrollView = trackedScrollView
+        block.label.setDisplayActive(displayActive)
+        block.label.setShine(shineEnabled)
         blocks.append(block)
         addSubview(block.view)
       }

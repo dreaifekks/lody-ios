@@ -1,5 +1,6 @@
 import CoreText
 import Litext
+import LodyCore
 import MarkdownParser
 import MarkdownView
 import UIKit
@@ -24,23 +25,7 @@ final class FileMarkdownView: MarkdownTextView {
     let ruby = MarkdownRuby.blocks(source.blocks)
     let rendered = streaming ? ruby : MarkdownMermaid.blocks(ruby)
     let linked = linkify ? linkified(rendered) : rendered
-    let blocks = linked.rewrite { (node: MarkdownInlineNode) -> [MarkdownInlineNode] in
-      if case let .image(source, _) = node { return [.text(imageMarker + source)] }
-      if case let .html(source) = node { return [.text(htmlMarker + source)] }
-      // Inline code that is exactly one Markdown file path reads as a file link, as on Web.
-      if case let .code(code) = node, let path = ChatFileLink.markdownCode(code) {
-        return [.link(destination: path, children: [.text(marker + path), .text(code)])]
-      }
-      guard case let .link(destination, children) = node else { return [node] }
-      // Children are rewritten first: an inline-code path inside an authored link stays its label.
-      let label = children.flatMap { child -> [MarkdownInlineNode] in
-        if case let .link(_, inner) = child, inner.count == 2, case let .text(tag) = inner[0], tag.hasPrefix(marker),
-          case let .text(code) = inner[1] { return [.code(code)] }
-        return [child]
-      }
-      guard ChatFileLink(destination) != nil else { return [.link(destination: destination, children: label)] }
-      return [.link(destination: destination, children: [.text(marker + destination)] + label)]
-    }
+    let blocks = rewriteBlocks(linked)
     return MarkdownContent(blocks: blocks, rendered: source.rendered, highlightMaps: source.highlightMaps, locale: source.locale)
   }
 
@@ -72,6 +57,289 @@ final class FileMarkdownView: MarkdownTextView {
       default: return [block]
       }
     }
+  }
+
+  private static func rewriteBlocks(_ blocks: [MarkdownBlockNode]) -> [MarkdownBlockNode] {
+    blocks.map { block in
+      switch block {
+      case .blockquote(let children):
+        return .blockquote(children: rewriteBlocks(children))
+      case .bulletedList(let isTight, let items):
+        return .bulletedList(isTight: isTight, items: items.map { RawListItem(children: rewriteBlocks($0.children)) })
+      case .numberedList(let isTight, let start, let items):
+        return .numberedList(isTight: isTight, start: start, items: items.map { RawListItem(children: rewriteBlocks($0.children)) })
+      case .taskList(let isTight, let items):
+        return .taskList(isTight: isTight, items: items.map {
+          RawTaskListItem(isCompleted: $0.isCompleted, children: rewriteBlocks($0.children))
+        })
+      case .codeBlock:
+        return block
+      case .paragraph(let content):
+        return .paragraph(content: rewriteInlines(content, insideLink: false, depth: 0))
+      case .heading(let level, let content):
+        return .heading(level: level, content: rewriteInlines(content, insideLink: false, depth: 0))
+      case .table(let alignments, let rows):
+        return .table(columnAlignments: alignments, rows: rows.map { row in
+          RawTableRow(cells: row.cells.map { RawTableCell(content: rewriteInlines($0.content, insideLink: false, depth: 0)) })
+        })
+      case .thematicBreak:
+        return block
+      }
+    }
+  }
+
+  private static func rewriteInlines(_ nodes: [MarkdownInlineNode], insideLink: Bool, depth: Int) -> [MarkdownInlineNode] {
+    var result: [MarkdownInlineNode] = []
+    result.reserveCapacity(nodes.count)
+    var index = 0
+    while index < nodes.count {
+      let node = nodes[index]
+      switch node {
+      case .text, .softBreak, .lineBreak, .math:
+        result.append(node)
+      case .image(let source, _):
+        result.append(.text(imageMarker + source))
+      case .html(let source):
+        result.append(.text(htmlMarker + source))
+      case .emphasis(let children):
+        result.append(.emphasis(children: rewriteInlines(children, insideLink: insideLink, depth: depth)))
+      case .strong(let children):
+        result.append(.strong(children: rewriteInlines(children, insideLink: insideLink, depth: depth)))
+      case .strikethrough(let children):
+        result.append(.strikethrough(children: rewriteInlines(children, insideLink: insideLink, depth: depth)))
+      case .code(let code):
+        if insideLink {
+          result.append(.code(code))
+        } else if let path = ChatFileLink.markdownCode(code) {
+          // Inline code that is exactly one Markdown file path reads as a file link, as on Web.
+          result.append(.link(destination: path, children: [.text(marker + path), .text(code)]))
+        } else if let url = ChatWebLink.inlineCodeURL(code) {
+          result.append(.link(destination: url, children: [.code(code)]))
+        } else {
+          result.append(.code(code))
+        }
+      case .link(let destination, let children):
+        if insideLink {
+          result.append(contentsOf: rewriteInlines(children, insideLink: true, depth: depth))
+        } else if children.count == 1, case let .text(label) = children[0],
+                  ChatWebLink.isBareAutolink(destination: destination, label: label) {
+          let nextText: String?
+          if index + 1 < nodes.count, case let .text(value) = nodes[index + 1] {
+            nextText = value
+          } else {
+            nextText = nil
+          }
+          let handled = rewriteBareAutolink(destination: destination, label: label, nextText: nextText, depth: depth)
+          result.append(contentsOf: handled.nodes)
+          if let remainingNext = handled.remainingNextText {
+            index += 1
+            if !remainingNext.isEmpty {
+              result.append(.text(remainingNext))
+            }
+          }
+        } else {
+          let rewrittenChildren = rewriteInlines(children, insideLink: true, depth: depth)
+          if ChatFileLink(destination) != nil {
+            result.append(.link(destination: destination, children: [.text(marker + destination)] + rewrittenChildren))
+          } else {
+            result.append(.link(destination: destination, children: rewrittenChildren))
+          }
+        }
+      }
+      index += 1
+    }
+    return result
+  }
+
+  private struct BareAutolinkRewrite {
+    let nodes: [MarkdownInlineNode]
+    /// Non-nil when the immediately following `.text` sibling was partially or fully consumed.
+    let remainingNextText: String?
+  }
+
+  private static func rewriteBareAutolink(
+    destination: String,
+    label: String,
+    nextText: String?,
+    depth: Int
+  ) -> BareAutolinkRewrite {
+    if depth < 32, let split = ChatWebLink.splitBareAutolink(destination: destination, label: label) {
+      let leading: MarkdownInlineNode
+      if ChatWebLink.isLoopbackURL(split.destination) {
+        leading = .text(split.label)
+      } else {
+        leading = .link(destination: split.destination, children: [.text(split.label)])
+      }
+
+      if let nextText,
+         let merged = mergeClosingDelimiters(trailing: split.trailing, nextText: nextText) {
+        let reparsed = parseInlineSuffix(merged.combined)
+        if reparsed.contains(where: isFormattedInlineNode) {
+          let rewrittenSuffix = rewriteInlines(reparsed, insideLink: false, depth: depth + 1)
+          return BareAutolinkRewrite(nodes: [leading] + rewrittenSuffix, remainingNextText: merged.remainder)
+        }
+      }
+
+      let suffixNodes: [MarkdownInlineNode]
+      if needsInlineSuffixReparse(split.trailing) {
+        let parsed = parseInlineSuffix(split.trailing)
+        suffixNodes = rewriteInlines(parsed, insideLink: false, depth: depth + 1)
+      } else {
+        suffixNodes = [.text(split.trailing)]
+      }
+      return BareAutolinkRewrite(nodes: [leading] + suffixNodes, remainingNextText: nil)
+    }
+
+    if ChatWebLink.isLoopbackURL(destination) {
+      return BareAutolinkRewrite(nodes: [.text(label)], remainingNextText: nil)
+    }
+    return BareAutolinkRewrite(nodes: [.link(destination: destination, children: [.text(label)])], remainingNextText: nil)
+  }
+
+  private static func needsInlineSuffixReparse(_ value: String) -> Bool {
+    if value.contains("://") || value.lowercased().contains("www.") { return true }
+    for character in value {
+      switch character {
+      case "*", "_", "~", "`", "[", "<", "\\": return true
+      default: continue
+      }
+    }
+    return false
+  }
+
+  private static func isFormattedInlineNode(_ node: MarkdownInlineNode) -> Bool {
+    switch node {
+    case .strong, .emphasis, .strikethrough, .code, .link: return true
+    default: return false
+    }
+  }
+
+  private static func parseInlineSuffix(_ source: String) -> [MarkdownInlineNode] {
+    guard !source.isEmpty else { return [] }
+    guard !source.contains(where: \.isNewline) else { return [.text(source)] }
+    let parsed = MarkdownParser().parse(source)
+    guard parsed.mathContext.isEmpty,
+          parsed.document.count == 1,
+          case let .paragraph(children) = parsed.document[0] else {
+      return [.text(source)]
+    }
+    let cleaned = children.filter { node in
+      if case let .text(text) = node { return !text.isEmpty }
+      return true
+    }
+    return cleaned.isEmpty ? [.text(source)] : cleaned
+  }
+
+  /// Recover inline delimiters (`**`, `*`, `~~`, `~`, `__`, `_`, backticks) that `cmark-gfm`
+  /// split across an autolink boundary by consuming only through the matching closer in `nextText`.
+  private static func mergeClosingDelimiters(
+    trailing: String,
+    nextText: String
+  ) -> (combined: String, remainder: String)? {
+    let expectedClosers = unclosedInlineDelimiters(in: trailing)
+    guard !expectedClosers.isEmpty, !nextText.isEmpty else { return nil }
+    var cursor = nextText.startIndex
+    for delimiter in expectedClosers.reversed() {
+      guard nextText[cursor...].hasPrefix(delimiter) else {
+        return nil
+      }
+      cursor = nextText.index(cursor, offsetBy: delimiter.count)
+    }
+    return (trailing + nextText[..<cursor], String(nextText[cursor...]))
+  }
+
+  private static func unclosedInlineDelimiters(in value: String) -> [String] {
+    var stack: [String] = []
+    var index = value.startIndex
+    while index < value.endIndex {
+      let current = value[index]
+      if current == "\\" {
+        let escaped = value.index(after: index)
+        index = escaped < value.endIndex ? value.index(after: escaped) : escaped
+        continue
+      }
+      if current == "`" {
+        var runEnd = index
+        while runEnd < value.endIndex && value[runEnd] == "`" {
+          runEnd = value.index(after: runEnd)
+        }
+        let ticks = String(value[index..<runEnd])
+        if let close = findExactBacktickRun(ticks, in: value, from: runEnd) {
+          index = close.upperBound
+          continue
+        }
+        return [ticks]
+      }
+      if current == "*" || current == "~" || current == "_" {
+        var runEnd = index
+        while runEnd < value.endIndex && value[runEnd] == current {
+          runEnd = value.index(after: runEnd)
+        }
+        let count = value.distance(from: index, to: runEnd)
+        if current == "_" {
+          let precededByWord = index > value.startIndex && isWordCharacter(value[value.index(before: index)])
+          let followedByWord = runEnd < value.endIndex && isWordCharacter(value[runEnd])
+          if precededByWord && followedByWord {
+            index = runEnd
+            continue
+          }
+        }
+        if current == "~" {
+          if count == 1 || count == 2 {
+            toggleDelimiter(String(repeating: "~", count: count), in: &stack)
+          }
+        } else {
+          var remaining = count
+          while remaining >= 2 {
+            toggleDelimiter(String(repeating: current, count: 2), in: &stack)
+            remaining -= 2
+          }
+          if remaining == 1 {
+            toggleDelimiter(String(current), in: &stack)
+          }
+        }
+        index = runEnd
+        continue
+      }
+      index = value.index(after: index)
+    }
+    return stack
+  }
+
+  private static func toggleDelimiter(_ token: String, in stack: inout [String]) {
+    if stack.last == token {
+      stack.removeLast()
+    } else {
+      stack.append(token)
+    }
+  }
+
+  private static func isWordCharacter(_ character: Character) -> Bool {
+    character.isLetter || character.isNumber
+  }
+
+  private static func findExactBacktickRun(
+    _ ticks: String,
+    in value: String,
+    from start: String.Index
+  ) -> Range<String.Index>? {
+    let targetLength = ticks.count
+    var index = start
+    while index < value.endIndex {
+      if value[index] == "`" {
+        var end = index
+        while end < value.endIndex && value[end] == "`" {
+          end = value.index(after: end)
+        }
+        if value.distance(from: index, to: end) == targetLength {
+          return index..<end
+        }
+        index = end
+      } else {
+        index = value.index(after: index)
+      }
+    }
+    return nil
   }
 
   override func layoutSubviews() {
@@ -165,20 +433,43 @@ final class FileMarkdownView: MarkdownTextView {
         }]
       }
       guard case let .link(href, children) = node else { return [] }
-      let target = ChatFileLink(href)
-      let label = children.collect { child -> [String] in
-        switch child {
-        case .text(let text) where !text.hasPrefix(Self.marker): return [text]
-        case .code(let text): return [text]
-        default: return []
-        }
-      }.joined()
-      let fallback = target.map { ($0.path as NSString).lastPathComponent } ?? href
-      return [UIAccessibilityCustomAction(name: label.isEmpty ? fallback : label) { [weak self] _ in
+      let label = Self.visibleLinkLabel(children)
+      let name: String
+      if let target = ChatFileLink(href) {
+        name = label.isEmpty ? (target.path as NSString).lastPathComponent : label
+      } else if ChatWebLink.openableURL(href) != nil || SessionLink(href) != nil || AppLink.parse(href) != nil {
+        name = label.isEmpty ? href : label
+      } else {
+        return []
+      }
+      return [UIAccessibilityCustomAction(name: name) { [weak self] _ in
         self?.linkHandler?(.string(href), NSRange(location: 0, length: 0), .zero)
         return true
       }]
     }
+  }
+
+  private static func visibleLinkLabel(_ children: [MarkdownInlineNode]) -> String {
+    children.collect { child -> [String] in
+      switch child {
+      case .text(let text):
+        if text.hasPrefix(Self.marker) || text.hasPrefix(Self.imageMarker) || text.hasPrefix(Self.htmlMarker) {
+          return []
+        }
+        if let ruby = MarkdownRuby.decode(text) {
+          return [ruby.base]
+        }
+        return [text]
+      case .code(let text):
+        return [text]
+      case .softBreak, .lineBreak:
+        return [" "]
+      case .math(let content, _):
+        return [content]
+      default:
+        return []
+      }
+    }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
 }

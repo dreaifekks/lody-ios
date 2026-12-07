@@ -20,16 +20,18 @@ struct SessionRuntimeEvent: Sendable {
 
 struct SessionFeedState: Equatable, Sendable {
   var status = "syncing"
+  var liveStatus: SessionLiveStatus?
   var revision = -1
   var overflow = false
   var sendReady = false
   var controlReady = false
   var entriesJSON = "[]"
+  var queuedMessages: [QueuedMessageItem] = []
   var billableTurnCount: Int?
   var historyHasMore = false
   var historyLoading = false
-  var historySync: RoostHistorySync?
   var composerJSON: String?
+  var composerTurnKey: String?
   var usageJSON: String?
   var preview: SessionBrowserPreview?
   var transcript = SessionTranscriptFacts()
@@ -77,6 +79,7 @@ final class SessionFeed {
   private var awaitingSnapshot = true
   private var reportedStatus = ""
   private var unwatch: (@MainActor () -> Void)?
+  private var starting = false
   private var token = 0
   private static let parsing = DispatchQueue(label: "ai.lody.mobile.session-feed", qos: .userInitiated)
 
@@ -87,17 +90,20 @@ final class SessionFeed {
     self.service = service
   }
 
-  var watching: Bool { unwatch != nil }
+  var watching: Bool { unwatch != nil || starting }
   var generation: Int { cursor.generation }
 
   func start() {
-    guard unwatch == nil, !userId.isEmpty, !workspaceId.isEmpty else { return }
+    guard !watching, !userId.isEmpty, !workspaceId.isEmpty else { return }
+    starting = true
+    defer { starting = false }
     token += 1
     cursor = (-1, -1)
     received = false
     awaitingSnapshot = true
     state = SessionFeedState()
     changed?()
+    guard starting else { return }
     let token = token
     let (cached, userId, workspaceId, sessionId) = (service.cached, userId, workspaceId, sessionId)
     LocalStore.queue.async {
@@ -113,10 +119,16 @@ final class SessionFeed {
         }
       }
     }
-    unwatch = service.watch(sessionId) { [weak self] event in self?.receive(event) }
+    let stop = service.watch(sessionId) { [weak self] event in self?.receive(event) }
+    if starting {
+      unwatch = stop
+    } else {
+      stop()
+    }
   }
 
   func finish() {
+    starting = false
     token += 1
     unwatch?()
     unwatch = nil
@@ -127,7 +139,6 @@ final class SessionFeed {
     awaitingSnapshot = true
     state.sendReady = false
     state.controlReady = false
-    state.historySync = nil
     changed?()
     service.reconnect(sessionId)
   }
@@ -149,7 +160,6 @@ final class SessionFeed {
             self.state.status = phase
             self.state.sendReady = false
             self.state.controlReady = false
-            self.state.historySync = nil
             self.state.isLiveUpdate = false
             self.awaitingSnapshot = true
             self.changed?()
@@ -173,7 +183,6 @@ final class SessionFeed {
       state.status = "offline"
       state.sendReady = false
       state.controlReady = false
-      state.historySync = nil
       state.isLiveUpdate = false
       awaitingSnapshot = true
       changed?()
@@ -183,7 +192,6 @@ final class SessionFeed {
       state.overflow = true
       state.sendReady = false
       state.controlReady = false
-      state.historySync = nil
       state.isLiveUpdate = false
       awaitingSnapshot = true
       changed?()
@@ -200,9 +208,11 @@ final class SessionFeed {
       received = true
       awaitingSnapshot = !live
       state = SessionFeedState(
-        status: envelope.status, revision: revision, sendReady: sendReady, controlReady: controlReady, entriesJSON: envelope.entriesJSON,
+        status: envelope.status, liveStatus: envelope.liveStatus, revision: revision, sendReady: sendReady, controlReady: controlReady,
+        entriesJSON: envelope.entriesJSON, queuedMessages: envelope.queuedMessages,
         billableTurnCount: envelope.billableTurnCount, historyHasMore: envelope.historyHasMore,
-        historyLoading: envelope.historyLoading, historySync: envelope.historySync, composerJSON: envelope.composerJSON,
+        historyLoading: envelope.historyLoading, composerJSON: envelope.composerJSON,
+        composerTurnKey: envelope.composerTurnKey,
         usageJSON: envelope.usageJSON, preview: envelope.preview, transcript: envelope.transcript
       )
       state.isLiveUpdate = isLiveUpdate
@@ -210,7 +220,7 @@ final class SessionFeed {
       state.isLiveUpdate = false
       awaitingSnapshot = true
       state.status = envelope.status
-      state.historySync = envelope.historySync
+      state.liveStatus = envelope.liveStatus
       state.sendReady = false
       state.controlReady = false
     }

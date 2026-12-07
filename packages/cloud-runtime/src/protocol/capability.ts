@@ -222,9 +222,27 @@ export function withFastMode(
   };
 }
 
-// Match OSS resolvePermissionModeFace: explicit permissions, config-option
-// modes on registry/custom agents, legacy modes, then generic mode fallback.
-// Interaction mode is a separate control.
+// Match @lody/shared BUILTIN_DEFAULT_MODE_IDS and resolvePermissionModeFace:
+// explicit permissions, config-option modes on registry/custom agents, legacy modes,
+// then a generic mode selector. Interaction mode is a separate control.
+const BUILTIN_DEFAULT_MODE_IDS: Record<string, string> = {
+  antigravity: 'default',
+  kimi: 'auto',
+  grok: 'default',
+  claude: 'auto',
+  codex: 'agent-auto-review',
+  deepseek: 'workspace-write',
+};
+
+export function builtinDefaultModeId(
+  cliType?: string,
+  agentType?: string,
+): string | undefined {
+  return cliType === 'builtin' && agentType
+    ? BUILTIN_DEFAULT_MODE_IDS[agentType]
+    : undefined;
+}
+
 export function permissionModeFor(
   capability: Capability | undefined,
   choice: ModelChoice,
@@ -239,49 +257,70 @@ export function permissionModeFor(
   );
   const selectors =
     resolvedOptions?.filter((item) => item.type === 'select') ?? [];
-  let option = selectors.find(
+  const explicitOption = selectors.find(
     (item) => item.id === 'permission_mode' || item.category === '_permission',
   );
-  if (!option && isConfigOptionDriven) {
-    option = selectors.find(
-      (item) =>
-        item.category === 'mode' &&
-        item.id !== 'interaction_mode' &&
-        !isThoughtLevel(item),
-    );
-  }
-  const modes = capability?.legacyModes ?? capability?.modes ?? [];
-  if (!option && modes.length) {
-    return {
-      options: modes,
-      value: choice.modeId
-        ? migrateLegacyAntigravityModeId(choice.modeId)
-        : undefined,
-      configId: undefined,
-    };
-  }
-  option ??= selectors.find(
+  const modeOption = selectors.find(
     (item) =>
       item.category === 'mode' &&
       item.id !== 'interaction_mode' &&
       !isThoughtLevel(item),
   );
+  const builtinDefault = builtinDefaultModeId(
+    capability?.cliType,
+    capability?.agentType,
+  );
+  const modes = capability?.legacyModes ?? capability?.modes ?? [];
+  if (
+    !explicitOption &&
+    !(isConfigOptionDriven && modeOption) &&
+    modes.length
+  ) {
+    const validMode = (candidate: unknown): string | undefined => {
+      if (typeof candidate !== 'string') return undefined;
+      const migrated = migrateLegacyAntigravityModeId(candidate);
+      return modes.some((item) => item.id === migrated) ? migrated : undefined;
+    };
+    const value =
+      validMode(choice.modeId) ??
+      (modeOption
+        ? validMode(choice.configOptionValues?.[modeOption.id])
+        : undefined) ??
+      validMode(builtinDefault) ??
+      validMode(modeOption?.currentValue);
+    return {
+      options: modes,
+      value,
+      configId: undefined,
+    };
+  }
+  const option = explicitOption ?? modeOption;
   if (!option?.options.length) return undefined;
   const rawSelected = choice.configOptionValues?.[option.id];
-  const fallbackMode =
-    isConfigOptionDriven &&
-    rawSelected === undefined &&
-    typeof choice.modeId === 'string'
-      ? choice.modeId
-      : undefined;
-  const rawCandidate = rawSelected ?? fallbackMode;
   const selected =
-    option.id === 'mode' && typeof rawCandidate === 'string'
-      ? migrateLegacyAntigravityModeId(rawCandidate)
-      : rawCandidate;
+    option.id === 'mode' && typeof rawSelected === 'string'
+      ? migrateLegacyAntigravityModeId(rawSelected)
+      : rawSelected;
+  const migratedModeId =
+    typeof choice.modeId === 'string'
+      ? option.id === 'mode'
+        ? migrateLegacyAntigravityModeId(choice.modeId)
+        : choice.modeId
+      : undefined;
+  const fallbackModeId =
+    !explicitOption && validConfigValue(option, migratedModeId)
+      ? migratedModeId
+      : undefined;
+  const fallbackBuiltin = validConfigValue(option, builtinDefault)
+    ? builtinDefault
+    : undefined;
   const value = validConfigValue(option, selected)
     ? selected
-    : option.currentValue;
+    : (fallbackModeId ??
+      fallbackBuiltin ??
+      (validConfigValue(option, option.currentValue)
+        ? option.currentValue
+        : undefined));
   return {
     options: option.options,
     value: typeof value === 'string' ? value : undefined,

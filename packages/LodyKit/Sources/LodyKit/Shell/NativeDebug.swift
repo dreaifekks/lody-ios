@@ -20,6 +20,8 @@ enum NativeDebug {
       root = ChatListPreviewController()
     } else if LodyUIVerify.has("--ui-review-mentions") {
       root = SessionPreviewController(scenario: "mentions")
+    } else if LodyUIVerify.has("--ui-review-queue") {
+      root = SessionPreviewController(scenario: "queue")
     } else if LodyUIVerify.has("--ui-review-usage") || LodyUIVerify.has("--ui-review-usage-popup") {
       root = SessionPreviewController(scenario: LodyUIVerify.has("--ui-review-usage-popup") ? "usage-popup" : "usage")
     } else if let review = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--ui-review-bar=") }) {
@@ -69,6 +71,10 @@ enum NativeDebug {
       ScheduleFixture.shared.control(String(scenario.dropFirst("schedule-fixture-".count)))
       return
     }
+    if scenario.hasPrefix("home-fixture-state-") {
+      NativeHomeFixture.setVerificationState(String(scenario.dropFirst("home-fixture-state-".count)))
+      return
+    }
     if scenario.hasPrefix("toast-") {
       guard LodyUIVerify.enabled, let presenter = LodyShell.shared.presenter else { return }
       LodyToastOverlay.shared.dismiss()
@@ -103,6 +109,43 @@ enum NativeDebug {
       let alert = UIAlertController(title: "Layout verification", message: nil, preferredStyle: .alert)
       alert.addAction(UIAlertAction(title: "OK", style: .default))
       LodyShell.shared.presenter?.present(alert, animated: true)
+      return
+    }
+    if scenario == "rename-session-preview" || scenario == "rename-session-offline-preview" {
+      guard let presenter = LodyShell.shared.presenter else { return }
+      let offline = scenario == "rename-session-offline-preview"
+      let session = SessionItem(
+        id: "preview-rename",
+        title: "Refactor title regeneration flow",
+        archived: false,
+        machineId: "preview-mac"
+      )
+      let presence = SettingsMachinePresence(
+        state: "live",
+        onlineMachineIds: offline ? [] : ["preview-mac"]
+      )
+      let catalog = SessionCatalog(
+        sessions: [session],
+        machineIds: ["preview-mac"],
+        machineNames: ["preview-mac": "MacBook Pro"],
+        machineCapabilities: ["preview-mac": ["sessionTitleRegeneration": 1]]
+      )
+      let state = SessionListState(
+        userId: "preview-user",
+        workspaceId: "preview-workspace",
+        presence: presence,
+        catalog: catalog
+      )
+      let source = SessionSource(changes: [], read: { state }, write: { _, _, _ in })
+      let sheet = RenameSessionSheetController(
+        session: session,
+        workspaceId: state.workspaceId,
+        source: source,
+        generateTitle: { _ in .ready(.init(title: "AI title regeneration across all clients")) },
+        cancelGenerate: { _ in },
+        onSave: { _ in }
+      )
+      presenter.present(sheet, animated: false)
       return
     }
     if scenario == "home-file-preview" {
@@ -157,6 +200,10 @@ enum NativeDebug {
       }
       content = page
     }
+    if ["today-preview", "today-move-preview", "today-e2ee-preview"].contains(scenario) {
+      LodyShell.shared.pushRootNative(content, title: String(localized: "today.title", bundle: .lody))
+      return
+    }
     if scenario.hasPrefix("session-preview-bar-") || scenario.hasPrefix("session-preview-usage") || scenario.hasPrefix("session-preview-cards-") {
       LodyShell.shared.pushRootNative(content, title: "")
       return
@@ -200,6 +247,8 @@ final class NativeDebugController: UIViewController {
       ("queued-message-behavior-preview", String(localized: "debug.native.queued.message.behavior.verification", bundle: .lody), "arrow.uturn.forward"),
       ("model-memory", "Model memory verification", "brain"),
       ("create-parity", "Create parity verification", "square.on.square"),
+      ("today-preview", "Today outline notes", "note.text"),
+      ("today-e2ee-preview", "Today encrypted lock", "lock.shield"),
     ]),
     ("chat", String(localized: "debug.native.chat.and.input", bundle: .lody), [
       ("answer-folding", "Answer Folding", "bubble.left"),
@@ -320,6 +369,8 @@ enum NativeHomeFixture {
   private static var selected = "ui-home"
   private static var rejectedDelete = false
   private static var syncPreview = false
+  private static var connectedPreview = true
+  private static var extraWorkspaces: [[String: Any]] = []
 
   static func prepare() throws {
     let url = Bundle.main.url(forResource: "DebugHome", withExtension: "json")!
@@ -372,6 +423,8 @@ enum NativeHomeFixture {
     }
     selected = "ui-home"; rejectedDelete = false
     syncPreview = LodyUIVerify.has("--ui-verify-home-syncing")
+    connectedPreview = true
+    extraWorkspaces = []
     if LodyUIVerify.has("--ui-verify-home-sync-cycle") {
       Task {
         try? await Task.sleep(for: .seconds(3))
@@ -381,6 +434,8 @@ enum NativeHomeFixture {
       }
     }
     UserDefaults.standard.removeObject(forKey: "inboxProjectSort")
+    TodayPinnedPreferences.resetForTesting()
+    TodayHomeFixture.shared.reset()
     // Reset offline Home to its default folds, even after a failed interaction check.
     UserDefaults.standard.removeObject(forKey: "homeFoldedOpeners")
     UserDefaults.standard.removeObject(forKey: "homeCollapsedGroups")
@@ -483,12 +538,44 @@ enum NativeHomeFixture {
     return result
   }
 
+  static func setVerificationState(_ mode: String) {
+    guard LodyUIVerify.enabled, active else { return }
+    switch mode {
+    case "syncing":
+      extraWorkspaces = []
+      selected = "ui-home"
+      syncPreview = true
+      connectedPreview = false
+      presence = ["state": "live", "onlineMachineIds": []]
+    case "unknown":
+      extraWorkspaces = [["id": "ui-unknown-mode", "name": "Unconfirmed Workspace"]]
+      selected = "ui-unknown-mode"
+      syncPreview = true
+      connectedPreview = false
+      presence = ["state": "unknown", "onlineMachineIds": []]
+    case "e2ee":
+      extraWorkspaces = [["id": "ui-e2ee-mode", "name": "Encrypted Workspace", "contentMode": "e2ee"]]
+      selected = "ui-e2ee-mode"
+      syncPreview = false
+      connectedPreview = false
+      presence = ["state": "unknown", "onlineMachineIds": []]
+    default:
+      extraWorkspaces = []
+      selected = "ui-home"
+      syncPreview = false
+      connectedPreview = true
+      presence = ["state": "live", "onlineMachineIds": ["ui", "mini"]]
+    }
+    publish()
+  }
+
   private static func publish() {
     let catalogs = ["ui-home": catalog, "ui-states": statesCatalog, "lw_home-machine": catalog]
     let empty: [String: Any] = ["projects": [], "sessions": [], "machineIds": []]
-    let payload: [String: Any] = ["account": ["user": ["id": "ui-home", "name": "UI Preview", "email": "preview@example.test"], "workspaces": workspaces],
+    let payload: [String: Any] = ["account": ["user": ["id": "ui-home", "name": "UI Preview", "email": "preview@example.test"], "workspaces": workspaces + extraWorkspaces],
       "workspaceId": selected, "catalog": catalogs[selected] ?? empty,
       "loading": syncPreview,
+      "connected": connectedPreview,
       "presence": ["workspaceId": selected, "presence": presence]]
     let json = String(decoding: try! JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
     SettingsPreview.set(json)

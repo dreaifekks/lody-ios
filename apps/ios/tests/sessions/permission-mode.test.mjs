@@ -94,4 +94,24 @@ test('a config selector projected into the model picker is not a legacy mode', (
   const next = withPermissionMode(capability, choice, 'auto');
   assert.equal(next.configOptionValues.approval, 'auto');
   assert.equal(next.modeId, 'plan');
+  assert.equal(
+    permissionModeFor(capability, { modeId: 'auto' }).value,
+    'auto',
+    'a turn modeId resolves against a category=mode selector when legacyModes is empty',
+  );
+  assert.equal(
+    permissionModeFor(
+      {
+        cliType: 'builtin',
+        agentType: 'claude',
+        modes: [
+          { id: 'default', name: 'Manual' },
+          { id: 'auto', name: 'Auto' },
+        ],
+      },
+      {},
+    ).value,
+    'auto',
+    'legacy modes fall back to Lody builtin default mode when unset',
+  );
 });

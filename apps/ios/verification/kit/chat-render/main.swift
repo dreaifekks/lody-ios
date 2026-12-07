@@ -1197,3 +1197,68 @@ relationStrip.configure([.init(id: "failed", title: "Failed target", detail: "Sa
 relationStrip.layoutIfNeeded()
 precondition(relationStrip.contents[0].glyph.kind == .failed && relationStrip.contents[0].statusLabel.text == "")
 precondition(relationStrip.contents[0].detailLabel.text == "Saved error detail" && relationStrip.buttons[0].accessibilityLabel?.contains("Failed") == true)
+
+let delegatedJSON = """
+[{"id":"delegated-turn","role":"user","status":"seen","finished":true,"timestamp":"2026-10-05T12:04:00Z","userId":"user-human-principal",
+"author":{"kind":"agent","sessionId":"source-session","turnId":"source-turn","cliType":"builtin","agentType":"claude","name":"Claude Code",
+"role":{"id":"planner","revision":2,"name":"G3 Planner","emoji":""},
+"model":{"id":"claude-opus-4-6","displayName":"Claude Opus 4.6","source":"runtime"},
+"reasoningEffort":"high","fastMode":true,"planMode":false},
+"items":[{"itemId":"body","type":"text","text":"Stage 2 planner report."}]}]
+"""
+let delegatedEntries = try JSONDecoder().decode([ChatEntry].self, from: Data(delegatedJSON.utf8))
+let delegatedRows = ChatTranscript(entries: delegatedEntries).rows()
+precondition(delegatedRows.count == 1)
+var delegatedRow = delegatedRows[0]
+precondition(delegatedRow.agentAuthor?.displayName == "G3 Planner" && delegatedRow.authorName == "G3 Planner", "Role name takes precedence over Agent Config name")
+precondition(delegatedRow.agentAuthor?.resolvedEmoji == "\u{1FABC}", "Role without custom emoji uses default Role emoji")
+delegatedRow.authorSourceNavigable = true
+delegatedRow.authorSourceTitle = "Coordinate PR #789 fix"
+
+let authorHost = UIView(frame: CGRect(x: 0, y: 0, width: 358, height: 120))
+window.addSubview(authorHost)
+let authorHeader = ChatAuthorHeader()
+authorHeader.install(in: authorHost)
+let spokenDelegated = authorHeader.apply(delegatedRow)
+authorHeader.layout(width: 358, top: 6)
+precondition(spokenDelegated?.contains("G3 Planner") == true && spokenDelegated?.contains("user-human-principal") == false)
+precondition(authorHeader.avatar.isHidden && !authorHeader.agentAvatarButton.isHidden, "Delegated turn uses Agent/Role avatar button, not human photo")
+precondition(authorHeader.currentAgentVisual == .emoji("\u{1FABC}") && authorHeader.agentGlyphLabel.text == "\u{1FABC}")
+precondition(!authorHeader.sourceButton.isHidden && authorHeader.sourceButton.accessibilityLabel?.contains("Coordinate PR #789 fix") == true)
+precondition(authorHeader.mark.frame.maxX <= authorHeader.timeLabel.frame.minX && authorHeader.timeLabel.frame.maxX <= authorHeader.sourceButton.frame.minX)
+precondition(authorHeader.sourceButton.frame.maxX <= authorHeader.separatorLabel.frame.minX && authorHeader.separatorLabel.frame.maxX <= authorHeader.label.frame.minX)
+precondition(authorHeader.label.frame.maxX <= authorHeader.agentAvatarButton.frame.minX)
+
+var inspectedAuthor: ChatMessageAuthor?
+var openedSourceSession = ""
+authorHeader.onInspectAuthor = { author, _ in inspectedAuthor = author }
+authorHeader.onOpenSourceSession = { id in openedSourceSession = id }
+let avatarEdgePoint = authorHeader.agentAvatarButton.convert(CGPoint(x: authorHeader.agentAvatarButton.frame.midX, y: authorHeader.agentAvatarButton.frame.minY - 3), from: authorHost)
+precondition(authorHeader.agentAvatarButton.point(inside: avatarEdgePoint, with: nil), "36pt Agent avatar expands to a 44pt touch target")
+authorHeader.agentAvatarButton.sendActions(for: .touchUpInside)
+authorHeader.sourceButton.sendActions(for: .touchUpInside)
+precondition(inspectedAuthor?.sessionId == "source-session" && openedSourceSession == "source-session")
+
+let brandAuthor = ChatMessageAuthor(kind: "agent", sessionId: "s", turnId: "t", cliType: "builtin", agentType: "claude", brandId: "deepseek", name: "DeepSeek Claude")
+precondition(ChatAuthorVisual.resolve(for: brandAuthor) == .asset("lody-agent-deepseek", fallbackInitial: "D"))
+let customAuthor = ChatMessageAuthor(kind: "agent", sessionId: "s", turnId: "t", cliType: "custom", agentType: "custom-1", name: "My Runner")
+precondition(ChatAuthorVisual.resolve(for: customAuthor) == .terminal)
+let unknownProviderAuthor = ChatMessageAuthor(kind: "agent", sessionId: "s", turnId: "t", name: "Planner Bot", model: .init(id: "claude-opus-4-6", name: nil, displayName: "claude-opus-4-6", source: "configured"))
+precondition(ChatAuthorVisual.resolve(for: unknownProviderAuthor) == .initial("P"), "Missing provider metadata falls back to Agent initial without guessing from model")
+
+var popoverOpenedSource = ""
+let popover = ChatMessageAuthorPopoverController(author: delegatedRow.agentAuthor!, canOpenSource: true) { id in popoverOpenedSource = id }
+popover.loadViewIfNeeded()
+popover.view.frame = CGRect(x: 0, y: 0, width: 260, height: 260)
+popover.view.layoutIfNeeded()
+@MainActor func allSubviews(_ root: UIView) -> [UIView] { [root] + root.subviews.flatMap(allSubviews) }
+let popoverLabels = allSubviews(popover.view).compactMap { $0 as? UILabel }
+precondition(popoverLabels.contains { $0.accessibilityIdentifier == "message-author-title" && $0.text == "G3 Planner" })
+precondition(popoverLabels.contains { $0.accessibilityIdentifier == "message-author-agent-name" && $0.text == "Claude Code" })
+precondition(popoverLabels.contains { $0.accessibilityIdentifier == "message-author-model" && $0.text?.contains("Claude Opus 4.6") == true })
+precondition(popoverLabels.contains { $0.accessibilityIdentifier == "message-author-reasoning" && $0.text?.contains("high") == true })
+let sourcePopoverButton = allSubviews(popover.view).compactMap { $0 as? UIButton }.first { $0.accessibilityIdentifier == "message-author-open-source" }
+precondition(sourcePopoverButton != nil)
+sourcePopoverButton?.sendActions(for: .touchUpInside)
+precondition(popoverOpenedSource == "source-session")
+print("Agent message author: Role/Config header, 44pt avatar & source link targets, fallback initial and sender popover passed")

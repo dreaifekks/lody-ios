@@ -1,3 +1,4 @@
+import LodyCore
 import UIKit
 
 @MainActor
@@ -186,6 +187,30 @@ final class LodyShell {
       HomeController.current?.reset()
       navigation.popToRootViewController(animated: false)
       HomeController.current?.openSession(id)
+    }
+    if navigation.presentedViewController != nil { navigation.dismiss(animated: true, completion: open) }
+    else { open() }
+  }
+
+  func openDraftTabFromExternal(_ draft: SessionItem, choice: ModelChoice? = nil) {
+    guard let navigation else { preconditionFailure("Application navigation has not started") }
+    let open = {
+      HomeController.current?.reset()
+      navigation.popToRootViewController(animated: false)
+      HomeController.current?.openDraftTab(draft, choice: choice)
+    }
+    if navigation.presentedViewController != nil { navigation.dismiss(animated: true, completion: open) }
+    else { open() }
+  }
+
+  func openTodayFromExternal(ownerUserId: String, anchorDate: String) {
+    guard let navigation else { preconditionFailure("Application navigation has not started") }
+    let open = {
+      if HomeController.current?.isShowingPinnedToday != true {
+        HomeController.current?.reset()
+      }
+      navigation.popToRootViewController(animated: false)
+      HomeController.current?.openToday(ownerUserId: ownerUserId, anchorDate: anchorDate)
     }
     if navigation.presentedViewController != nil { navigation.dismiss(animated: true, completion: open) }
     else { open() }

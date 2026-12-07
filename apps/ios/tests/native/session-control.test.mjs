@@ -299,3 +299,285 @@ test('interrupting a non-head queued message fails without changing its display 
     fixture.close();
   }
 });
+
+test('queuedMessages projects cid, attachments, quotes, paused, editing lock and frozen run config', async () => {
+  const fixture = await openTestSession();
+  try {
+    fixture.server.getList('history').push({
+      id: 'active-reply',
+      role: 'assistant',
+      finished: false,
+      items: [],
+    });
+    fixture.server.commit();
+    await fixture.pushUpdate();
+    const sent = await fixture.runtime.sendTurn({
+      ...send,
+      text: 'Check this',
+      modelId: 'gpt-5',
+      modeId: 'plan',
+      reasoningEffort: 'high',
+      quotes: [{ id: 'q1', text: 'quoted snippet', comment: 'looks good' }],
+      attachmentBlocks: [
+        {
+          type: 'file',
+          fileId: 'file-1',
+          fileName: 'spec.md',
+          mimeType: 'text/markdown',
+          sizeBytes: 42,
+          transport: 'r2',
+          sha256: 'abc',
+          textPreview: true,
+          uploadedAt: 1,
+        },
+      ],
+    });
+    assert.equal(sent.state, 'queued');
+    const projection = fixture.runtime.projectSession(fixture.server, 'live');
+    assert.equal(projection.queuedMessages?.length, 1);
+    const row = projection.queuedMessages[0];
+    assert.ok(row.cid.startsWith('cid:'));
+    assert.equal(row.id, sent.id);
+    assert.equal(row.editText, 'Check this');
+    assert.equal(row.quotes?.length, 1);
+    assert.equal(row.quotes[0].text, 'quoted snippet');
+    assert.equal(row.quotes[0].comment, 'looks good');
+    assert.equal(row.attachments.length, 1);
+    assert.equal(row.attachments[0].editId, 'kept:0');
+    assert.equal(row.attachments[0].fileName, 'spec.md');
+    assert.equal(row.runConfig?.modelId, 'gpt-5');
+    assert.equal(row.runConfig?.modeId, 'plan');
+    assert.equal(row.runConfig?.effort, 'high');
+    assert.equal(row.canSteer, true);
+  } finally {
+    fixture.close();
+  }
+});
+
+test('manageMessageQueue supports reorder, lock/unlock, in-place save, remove, and idle/paused send', async () => {
+  let failAppend = false;
+  const dispatched = [];
+  const fixture = await openTestSession({
+    failAppend: () => failAppend,
+    onRpc: async (request) => {
+      if (request.method === 'session/dispatch-turn') {
+        dispatched.push(request.params);
+        return { result: { accepted: true } };
+      }
+      return { result: { success: true } };
+    },
+  });
+  try {
+    fixture.server.getList('history').push({
+      id: 'active-reply',
+      role: 'assistant',
+      finished: false,
+      items: [],
+    });
+    fixture.server.commit();
+    await fixture.pushUpdate();
+    const first = await fixture.runtime.sendTurn({
+      ...send,
+      text: 'First task',
+      modelId: 'model-a',
+      attachmentBlocks: [
+        {
+          type: 'file',
+          fileId: 'file-a',
+          fileName: 'a.txt',
+          mimeType: 'text/plain',
+          sizeBytes: 10,
+          transport: 'r2',
+          sha256: 'sha-a',
+          textPreview: true,
+          uploadedAt: 1,
+        },
+      ],
+    });
+    const second = await fixture.runtime.sendTurn({
+      ...send,
+      text: 'Second task',
+      modelId: 'model-b',
+    });
+    const third = await fixture.runtime.sendTurn({
+      ...send,
+      text: 'Third task',
+      modelId: 'model-c',
+    });
+
+    const initial = fixture.runtime.projectSession(
+      fixture.server,
+      'live',
+    ).queuedMessages;
+    assert.deepEqual(
+      initial.map((item) => item.id),
+      [first.id, second.id, third.id],
+    );
+    const cidsById = Object.fromEntries(
+      initial.map((item) => [item.id, item.cid]),
+    );
+
+    // Reorder: move third to top -> [third, first, second], preserving LoroMap $cids.
+    const reordered = await fixture.runtime.manageMessageQueue({
+      action: 'reorder',
+      sessionId: 's1',
+      orderedIds: [cidsById[third.id], cidsById[first.id], cidsById[second.id]],
+    });
+    assert.equal(reordered.state, 'ok');
+    const afterReorder = fixture.runtime.projectSession(
+      fixture.server,
+      'live',
+    ).queuedMessages;
+    assert.deepEqual(
+      afterReorder.map((item) => item.id),
+      [third.id, first.id, second.id],
+    );
+    assert.equal(afterReorder[0].cid, cidsById[third.id]);
+    assert.equal(afterReorder[1].cid, cidsById[first.id]);
+
+    // Lock and unlock first item.
+    const locked = await fixture.runtime.manageMessageQueue({
+      action: 'lock',
+      sessionId: 's1',
+      itemId: cidsById[first.id],
+    });
+    assert.equal(locked.state, 'ok');
+    const afterLock = fixture.runtime.projectSession(
+      fixture.server,
+      'live',
+    ).queuedMessages;
+    const lockedRow = afterLock.find((item) => item.id === first.id);
+    assert.equal(lockedRow.isEditing, true);
+    assert.equal(typeof lockedRow.editingStartedAt, 'number');
+    assert.equal(lockedRow.canSteer, false);
+
+    const unlocked = await fixture.runtime.manageMessageQueue({
+      action: 'unlock',
+      sessionId: 's1',
+      itemId: cidsById[first.id],
+    });
+    assert.equal(unlocked.state, 'ok');
+    const afterUnlock = fixture.runtime.projectSession(
+      fixture.server,
+      'live',
+    ).queuedMessages;
+    const unlockedRow = afterUnlock.find((item) => item.id === first.id);
+    assert.equal(unlockedRow.isEditing, undefined);
+    assert.equal(unlockedRow.editingStartedAt, undefined);
+
+    // Save edited content in place (keeping position & $cid, dropping original attachment, updating config).
+    await fixture.runtime.manageMessageQueue({
+      action: 'lock',
+      sessionId: 's1',
+      itemId: cidsById[first.id],
+    });
+    const emptySave = await fixture.runtime.manageMessageQueue({
+      action: 'save',
+      sessionId: 's1',
+      itemId: cidsById[first.id],
+      userId: 'u2',
+      text: '   ',
+      retainedIds: [],
+    });
+    assert.equal(emptySave.state, 'rejected');
+    assert.equal(emptySave.reason, 'empty_message');
+
+    const saved = await fixture.runtime.manageMessageQueue({
+      action: 'save',
+      sessionId: 's1',
+      itemId: cidsById[first.id],
+      userId: 'u2',
+      userName: 'Alice',
+      text: 'Updated first task',
+      retainedIds: [],
+      configChanged: true,
+      modelId: 'model-x',
+      modeId: 'code',
+    });
+    assert.equal(saved.state, 'ok');
+    const afterSave = fixture.runtime.projectSession(
+      fixture.server,
+      'live',
+    ).queuedMessages;
+    assert.deepEqual(
+      afterSave.map((item) => item.id),
+      [third.id, first.id, second.id],
+    );
+    const savedRow = afterSave[1];
+    assert.equal(savedRow.cid, cidsById[first.id]);
+    assert.equal(savedRow.task, 'Updated first task');
+    assert.equal(savedRow.userId, 'u2');
+    assert.equal(savedRow.userName, 'Alice');
+    assert.equal(savedRow.isEditing, undefined);
+    assert.equal(savedRow.attachments.length, 0);
+    assert.equal(savedRow.runConfig?.modelId, 'model-x');
+    assert.equal(savedRow.runConfig?.modeId, 'code');
+
+    // Failed append leaves live replica untouched.
+    failAppend = true;
+    const failedRemove = await fixture.runtime.manageMessageQueue({
+      action: 'remove',
+      sessionId: 's1',
+      itemId: cidsById[second.id],
+    });
+    assert.equal(failedRemove.state, 'unknown');
+    assert.equal(
+      fixture.runtime.projectSession(fixture.server, 'live').queuedMessages
+        .length,
+      3,
+    );
+    failAppend = false;
+
+    // Remove second item, then removing again returns gone.
+    const removed = await fixture.runtime.manageMessageQueue({
+      action: 'remove',
+      sessionId: 's1',
+      itemId: cidsById[second.id],
+    });
+    assert.equal(removed.state, 'ok');
+    const removedAgain = await fixture.runtime.manageMessageQueue({
+      action: 'remove',
+      sessionId: 's1',
+      itemId: cidsById[second.id],
+    });
+    assert.equal(removedAgain.state, 'gone');
+    assert.deepEqual(
+      fixture.runtime
+        .projectSession(fixture.server, 'live')
+        .queuedMessages.map((i) => i.id),
+      [third.id, first.id],
+    );
+
+    // Mark third item paused and send it explicitly while idle.
+    const mq = fixture.server.getMovableList('mq');
+    mq.get(0).set('paused', true);
+    fixture.server.getList('history').delete(0, 1);
+    fixture.server.getList('history').push({
+      id: 'active-reply',
+      role: 'assistant',
+      finished: true,
+      items: [],
+    });
+    fixture.server.commit();
+    await fixture.pushUpdate();
+
+    const sentPaused = await fixture.runtime.manageMessageQueue({
+      action: 'send',
+      sessionId: 's1',
+      machineId: 'm1',
+      itemId: cidsById[third.id],
+      userId: 'u1',
+    });
+    assert.equal(sentPaused.state, 'ok');
+    assert.equal(dispatched.length, 1);
+    assert.equal(dispatched[0].userTurnId, `queue-resend:${third.id}`);
+    assert.deepEqual(
+      fixture.runtime
+        .projectSession(fixture.server, 'live')
+        .queuedMessages.map((i) => i.id),
+      [first.id],
+    );
+  } finally {
+    fixture.close();
+  }
+});

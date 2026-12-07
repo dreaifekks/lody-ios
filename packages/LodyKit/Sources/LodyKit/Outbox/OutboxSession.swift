@@ -1,4 +1,5 @@
 import Foundation
+import LodyCore
 import UIKit
 
 final class OutboxPublished: @unchecked Sendable {
@@ -170,6 +171,13 @@ final class OutboxSession {
       sendSessionTurn: { [weak self] payload in
         guard let runtime = self?.runtime else { throw OutboxError.scopeExpired }
         return try await withCheckedThrowingContinuation { runtime.sendTurn(payload, sink: .continuation($0)) }
+      },
+      reconcilePendingInput: { [weak self] sessionId, inputId in
+        guard let runtime = self?.runtime else { throw OutboxError.scopeExpired }
+        let result = try await runtime.workspaceCall(RuntimeContract.Calls.RetryPendingInput.self) { _, _ in
+          RuntimeContract.ForgetPendingInputParams(sessionId: sessionId, inputId: inputId)
+        }
+        return result.state
       },
       releaseReserve: { [weak self] id in self?.runtime?.releaseReserve(id) },
       alert: { [weak self] title, message in self?.alert(title, message) },

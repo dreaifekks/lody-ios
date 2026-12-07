@@ -14,6 +14,7 @@ import sys
 DEVICE_TYPES = {
     'iphone': 'com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro',
     # iOS 18 runtimes, used to check the deployment-target floor, predate the iPhone 17.
+    'iphone-se': 'com.apple.CoreSimulator.SimDeviceType.iPhone-SE-3rd-generation',
     'iphone-16': 'com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro',
     'watch': 'com.apple.CoreSimulator.SimDeviceType.Apple-Watch-Series-9-45mm',
     'watch-small': 'com.apple.CoreSimulator.SimDeviceType.Apple-Watch-SE-3-40mm',
@@ -49,6 +50,19 @@ def run_simctl(*command, check=True, timeout=120):
         text=True,
         timeout=timeout,
     )
+
+
+def run_simulator_test(udid, *arguments, timeout=300, env=None):
+    command = ['xcrun', 'simctl', 'spawn', udid, *arguments]
+    result = subprocess.run(command, stderr=subprocess.PIPE, text=True, timeout=timeout, env=env)
+    if result.stderr:
+        sys.stderr.write(result.stderr)
+    if result.returncode and 'Process spawn via launchd failed because device is not booted.' in result.stderr:
+        print(f'Simulator {udid} stopped before the test launched. Booting and retrying once.', file=sys.stderr, flush=True)
+        run_simctl('bootstatus', udid, '-b', timeout=300)
+        subprocess.run(command, check=True, timeout=timeout, env=env)
+    else:
+        result.check_returncode()
 
 
 class SimulatorPool:

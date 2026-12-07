@@ -3,11 +3,12 @@ import UIKit
 
 /// iPhone Home's top-level destinations. iPad keeps the split view and does not show tabs.
 enum HomeTab: CaseIterable, Sendable {
-  case chats, schedules, settings
+  case chats, today, schedules, settings
 
   var icon: LodyIcon {
     switch self {
     case .chats: .sessions
+    case .today: .calendarDays
     case .schedules: .clock
     case .settings: .settings
     }
@@ -16,6 +17,7 @@ enum HomeTab: CaseIterable, Sendable {
   var title: String {
     switch self {
     case .chats: String(localized: "home.tab.chats", bundle: .lody)
+    case .today: String(localized: "today.title", bundle: .lody)
     case .schedules: String(localized: "schedules.title", bundle: .lody)
     case .settings: String(localized: "tabs.settings", bundle: .lody)
     }
@@ -28,13 +30,6 @@ final class HomeTabsController: UITabBarController, UITabBarControllerDelegate {
   var onSelect: (HomeTab) -> Void = { _ in }
   var onCreate: () -> Void = {}
   var onDebug: () -> Void = {}
-  var canCreate = false {
-    didSet {
-      guard canCreate != oldValue else { return }
-      floatingCreate?.isEnabled = canCreate
-      if #available(iOS 27.0, *) { tab(forIdentifier: Self.createID)?.isEnabled = canCreate }
-    }
-  }
   private static let createID = "home-new-session"
   /// On systems without prominent tabs the create action floats above the tab bar's trailing edge instead of taking a tab.
   private lazy var floatingCreate: UIButton? = Self.makeFloatingCreate()
@@ -49,7 +44,6 @@ final class HomeTabsController: UITabBarController, UITabBarControllerDelegate {
     configuration.cornerStyle = .capsule
     let button = UIButton(configuration: configuration)
     button.accessibilityIdentifier = createID
-    button.isEnabled = false
     button.layer.shadowColor = UIColor.black.cgColor
     button.layer.shadowOpacity = 0.18
     button.layer.shadowRadius = 8
@@ -68,8 +62,7 @@ final class HomeTabsController: UITabBarController, UITabBarControllerDelegate {
     tabBar.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(longPressed(_:))))
     if let floatingCreate {
       floatingCreate.addAction(UIAction { [weak self] _ in
-        guard let self, self.canCreate else { return }
-        self.onCreate()
+        self?.onCreate()
       }, for: .primaryActionTriggered)
       floatingCreate.translatesAutoresizingMaskIntoConstraints = false
       view.addSubview(floatingCreate)
@@ -104,10 +97,12 @@ final class HomeTabsController: UITabBarController, UITabBarControllerDelegate {
     if #available(iOS 18.0, *) {
       if tabs.isEmpty { installTabs(navigations) }
     } else if viewControllers == nil {
-      // Classic tab bar items carry the same titles, icons and identifiers.
+      // Classic tab bar items show only icons while keeping VoiceOver labels and identifiers.
       for (index, (destination, controller)) in navigations.enumerated() {
-        let item = UITabBarItem(title: destination.title, image: destination.icon.uiImage, tag: index)
+        let item = UITabBarItem(title: "", image: destination.icon.uiImage, tag: index)
+        item.imageInsets = UIEdgeInsets(top: 6, left: 0, bottom: -6, right: 0)
         item.accessibilityIdentifier = "home-tab-\(destination)"
+        item.accessibilityLabel = destination.title
         controller.tabBarItem = item
       }
       viewControllers = navigations.map(\.1)
@@ -124,9 +119,10 @@ final class HomeTabsController: UITabBarController, UITabBarControllerDelegate {
   @available(iOS 18.0, *)
   private func installTabs(_ navigations: [(HomeTab, UINavigationController)]) {
     var built = navigations.map { destination, controller in
-      let tab = UITab(title: destination.title, image: destination.icon.uiImage,
+      let tab = UITab(title: "", image: destination.icon.uiImage,
         identifier: "home-tab-\(destination)") { _ in controller }
       tab.accessibilityIdentifier = tab.identifier
+      tab.accessibilityLabel = destination.title
       return tab
     }
     if #available(iOS 27.0, *) {
@@ -137,7 +133,6 @@ final class HomeTabsController: UITabBarController, UITabBarControllerDelegate {
     }
     tabs = built
     if #available(iOS 27.0, *) {
-      tab(forIdentifier: Self.createID)?.isEnabled = canCreate
       prominentTabIdentifier = Self.createID
     }
   }
@@ -162,7 +157,7 @@ final class HomeTabsController: UITabBarController, UITabBarControllerDelegate {
 
   @available(iOS 18.0, *)
   func tabBarController(_ tabBarController: UITabBarController, shouldSelectTab tab: UITab) -> Bool {
-    if tab.identifier == Self.createID { if canCreate { onCreate() }; return false }
+    if tab.identifier == Self.createID { onCreate(); return false }
     return true
   }
 
@@ -212,7 +207,21 @@ final class HomeCompactNavigation: UINavigationController, UINavigationControlle
   }
 
   func navigationController(_ navigationController: UINavigationController, willShow viewController: UIViewController, animated: Bool) {
-    let page = (viewController as? UINavigationController)?.topViewController ?? viewController
-    setNavigationBarHidden(viewController is HomeTabsController || (page as? LodyPageController)?.ownsHeader == true, animated: animated)
+    var current: UIViewController? = viewController
+    var hostsNestedNavigation = false
+    while let candidate = current {
+      if let host = candidate as? LodyNestedNavigationHost {
+        hostsNestedNavigation = true
+        current = host.hostedNavigation.topViewController
+      } else if let nav = candidate as? UINavigationController {
+        current = nav.topViewController
+      } else {
+        break
+      }
+    }
+    let hideBar = viewController is HomeTabsController
+      || hostsNestedNavigation
+      || (current as? LodyPageController)?.ownsHeader == true
+    setNavigationBarHidden(hideBar, animated: animated)
   }
 }

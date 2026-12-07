@@ -11,9 +11,15 @@ struct SessionSendEnvironment {
   var serverCreated: @MainActor (_ sessionId: String) -> Bool
   var foreground: @MainActor (_ sessionId: String, _ active: Bool) -> Void
   var control: SessionControl.Request
+  var manageQueue: @MainActor (_ payload: String) async throws -> String = { payload in
+    guard let runtime = DataRuntime.current else { throw OutboxError.scopeExpired }
+    return try await withCheckedThrowingContinuation { runtime.manageMessageQueue(payload, sink: .continuation($0)) }
+  }
   var composer: SessionComposerService
   var retryInput: @MainActor (String, String, String, String) async throws -> RuntimeContract.RetryPendingInputResultState = { workspace, user, sessionId, inputId in
     guard let runtime = DataRuntime.current, runtime.workspace == workspace, runtime.userId == user else { throw OutboxError.scopeExpired }
+    _ = try await withCheckedThrowingContinuation { runtime.ensureSession(sessionId, sink: .continuation($0)) }
+    guard runtime.workspace == workspace, runtime.userId == user else { throw OutboxError.scopeExpired }
     let result = try await runtime.workspaceCall(RuntimeContract.Calls.RetryPendingInput.self) { _, _ in
       RuntimeContract.ForgetPendingInputParams(sessionId: sessionId, inputId: inputId)
     }
@@ -85,12 +91,16 @@ extension SessionController {
         self.submitDraftTab(body)
         return
       }
-      self.sender?.submit(body, choice: self.composerModel.sendChoice, role: self.composerModel.sendRole)
+      self.sender?.submit(
+        body,
+        choice: self.composerModel.sendChoice,
+        role: self.composerModel.sendRole,
+        mcpServerIds: self.composerModel.sendMcpServerIds
+      )
     }
     chat.onRetrySend = { [weak self] body in
       if body["pendingActions"] as? Bool == true { self?.presentPendingActions(body["id"] as? String) }
       else if body["forget"] as? Bool == true { self?.confirmForgetPendingInput(body["id"] as? String) }
-      else if body["retryPending"] as? Bool == true, let id = body["id"] as? String { self?.retryPendingInput(id) }
       else if let id = body["id"] as? String { self?.sender?.retry(id) }
     }
     chat.onComposerOptionChange = { [weak self] body in self?.composerModel.change(body) }
@@ -100,14 +110,38 @@ extension SessionController {
     // At rest one line (+, prompt, agent mark ⌄, Send); the card opens while editing.
     chat.composer.restsCollapsed = true
     chat.composer.onRunConfig = { [weak self] in self?.presentRunConfig() }
+    chat.composer.onMcpSelectionChange = { [weak self] ids in self?.composerModel.setSelectedMcpIds(ids) }
     // Quotes need the conversation's computer to advertise `messageQuotes` (web gate).
     chat.composer.quotesSupported = { [weak self] in self?.supportsMessageQuotes == true }
     chat.onStop = { [weak self] _ in self?.controlTurn("stop") }
     chat.onSteer = { [weak self] body in self?.controlTurn("steer", messageId: body["id"] as? String) }
+    chat.onQueueAction = { [weak self] action in self?.handleQueueAction(action) }
+    chat.onQueueEditSave = { [weak self] payload in self?.saveQueueEdit(payload) }
+    chat.onQueueEditCancel = { [weak self] cid in self?.cancelQueueEdit(cid: cid) }
   }
 
   /// A computer that catches up, comes online or a runtime that becomes ready changes the
   /// creation options; the composer reads them again while its last read was incomplete.
+  func observeAgentRoles() -> NSObjectProtocol {
+    NotificationCenter.default.addObserver(forName: .lodyRolesChanged, object: nil, queue: .main) { [weak self] note in
+      let eventScope = note.userInfo?["scopeKey"] as? String
+      MainActor.assumeIsolated {
+        guard let self, eventScope == self.source.state.key else { return }
+        self.composerModel.rolesChanged()
+      }
+    }
+  }
+
+  func observeMcpCatalog() -> NSObjectProtocol {
+    NotificationCenter.default.addObserver(forName: .lodyMcpCatalogChanged, object: nil, queue: .main) { [weak self] note in
+      let eventScope = note.userInfo?["scopeKey"] as? String
+      MainActor.assumeIsolated {
+        guard let self, eventScope == self.source.state.key else { return }
+        self.composerModel.mcpCatalogChanged()
+      }
+    }
+  }
+
   func observeCreationOptions() -> NSObjectProtocol {
     NotificationCenter.default.addObserver(forName: .lodyDataRuntimeEvent, object: nil, queue: .main) { [weak self] note in
       let optionsChanged = note.userInfo?["creationOptionsChanged"] as? Bool == true
@@ -115,10 +149,14 @@ extension SessionController {
       guard optionsChanged || live else { return }
       MainActor.assumeIsolated {
         guard let self, DataRuntime.current?.workspace == self.source.state.workspaceId else { return }
+        self.pendingRoleRefresh = self.pendingRoleRefresh || optionsChanged
         self.optionsRefresh?.cancel()
         self.optionsRefresh = Task { [weak self] in
           do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
-          self?.composerModel.optionsChanged()
+          guard let self else { return }
+          let refreshRoles = self.pendingRoleRefresh
+          self.pendingRoleRefresh = false
+          self.composerModel.optionsChanged(refreshRoles: refreshRoles)
         }
       }
     }
@@ -140,6 +178,9 @@ extension SessionController {
         switch result {
         case .settled: try await self.sender?.discardPending(id)
         case .accepted: try await self.sender?.confirmPending(id)
+        case .queued: try await self.sender?.markQueued(id)
+        case .notSaved: try await self.sender?.markNotSaved(id)
+        case .terminal: try await self.sender?.markTerminal(id)
         case .pending: break
         }
       } catch {
@@ -195,7 +236,7 @@ extension SessionController {
     }
   }
 
-  private func controlTurn(_ action: String, messageId: String? = nil) {
+  func controlTurn(_ action: String, messageId: String? = nil) {
     guard let session = source.state.catalog.session(sessionId), let state = feed?.state else { return }
     control.act(
       action, messageId: messageId, session: session, transcript: state.transcript, live: state.controlReady,
@@ -205,6 +246,10 @@ extension SessionController {
 
   func renderComposer() {
     guard isViewLoaded, let session = activeSession else { return }
+    if !isDraftTab, sender?.record?.creation == nil {
+      if let feed, !feed.watching { feed.start() }
+      if mentions == nil { renderMentions(source.state, session) }
+    }
     renderComposer(session, feed?.state ?? SessionFeedState())
   }
 
@@ -256,8 +301,11 @@ extension SessionController {
       creationFields["agentRoleId"] = role.id
       creationFields["agentRoleRevision"] = role.revision
     }
-    send["choice"] = .object(composerModel.sendChoice)
+    send["choice"] = .object(composerModel.explicitSendChoice)
     send["agentRoleId"] = composerModel.sendRole
+    if let mcpServerIds = composerModel.sendMcpServerIds {
+      send["mcpServerIds"] = .array(mcpServerIds.map(OutboxValue.string))
+    }
     send["creation"] = .string(Self.json(creationFields))
     send["phase"] = .string("waiting")
     let record = OutboxRecord(session: sessionValue, send: send)
@@ -275,12 +323,14 @@ extension SessionController {
     composerModel.hydrate(
       pending: sender?.record, ready: sender?.ready == true,
       snapshot: feed.composerJSON.flatMap { CreateJSON.decode(ModelChoice.self, $0) },
-      role: Self.composerRole(feed.composerJSON)
+      role: Self.composerRole(feed.composerJSON),
+      mcpServerIds: Self.composerMcpIds(feed.composerJSON),
+      turnKey: feed.composerTurnKey
     )
     let project = state.catalog.projects.first { $0.id == session.projectId }
     // A multi-repository project's session reads workspace-wide options, as a plain chat.
     let optionsProject = project?.id.hasPrefix(CreateSessionSelection.groupPrefix) == true ? nil : project?.id
-    composerModel.load(workspaceId: state.workspaceId, projectId: optionsProject, session: session)
+    composerModel.load(workspaceId: state.workspaceId, projectId: optionsProject, session: session, isDraftTab: isDraftTab)
     let billable = feed.sendReady ? feed.billableTurnCount : nil
     composerModel.watchTier(workspaceId: state.workspaceId, userId: state.userId, watch: (billable ?? 0) >= 25)
     let locked = SessionQuota.locked(count: billable, tier: composerModel.tier)
@@ -306,6 +356,7 @@ extension SessionController {
     var composer: [String: Any] = [
       "editable": !session.archived && !deleting && !locked,
       "canSend": (draft ? draftReady : sender?.canSend == true) && !deleting && !locked && !planDecision.pending && !errorRetry.pending,
+      "canMutateQueue": !session.archived && !deleting && !locked && (feed.sendReady || feed.controlReady) && !queueEditState.busy,
       "sending": sender?.sending == true,
       "running": control.running || sender?.awaitingReply == true,
       "canStop": control.canStop, "stopping": control.stopping, "controlling": control.controlling,
@@ -318,13 +369,14 @@ extension SessionController {
       "connection": draft ? "" : connection(feed),
       "placeholder": placeholder(session, locked: locked),
     ]
-    if let historySync = feed.historySync { composer["historySyncLabel"] = historySync.label }
     let busy = control.running || sender?.awaitingReply == true || sender?.sending == true || OutboxDispatcher.busy.contains(session.status)
     composer["actionBar"] = draft ? [:] : actionBarState(session, busy: busy)
     composer["usage"] = sessionUsage(session, feed: feed)
     adjustComposer(&composer)
     apply("composer", Self.json(composer), chat.setComposerState)
+    chat.setLiveStatusLabel(draft ? nil : SessionLiveStatusLabel.text(for: feed.liveStatus))
     apply("options", composerModel.optionsJSON, chat.setComposerOptions)
+    chat.composer.mcpState = composerModel.mcpState(disabled: session.archived || deleting || locked || sender?.sending == true)
     if let sheet = runConfigSheet {
       let rows = composerModel.runConfig
       if rows.isEmpty || session.archived || deleting {
@@ -413,6 +465,14 @@ extension SessionController {
     return value is NSNull ? .some(nil) : nil
   }
 
+  /// The conversation's persisted MCP server selection from the runtime's composer projection.
+  static func composerMcpIds(_ json: String?) -> [String]? {
+    guard let data = json?.data(using: .utf8),
+          let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let ids = object["mcpServerIds"] as? [String] else { return nil }
+    return ids
+  }
+
   /// Web's mobile run-config sheet from the composer chip, the same sheet as a new chat.
   func presentRunConfig() {
     guard presentedViewController == nil, runConfigSheet?.isActive != true else { return }
@@ -448,42 +508,5 @@ extension SessionController {
     )
     alert.addAction(UIAlertAction(title: String(localized: "common.ok", bundle: .lody), style: .default))
     present(alert, animated: true)
-  }
-}
-
-private extension RoostHistorySync {
-  var label: String {
-    let source = switch self.source {
-    case .machine: String(localized: "native.chat.historySync.machine", bundle: .lody)
-    case .streams: String(localized: "native.chat.historySync.streams", bundle: .lody)
-    }
-    let detail: String? = switch phase {
-    case .idle, .ready: nil
-    case .checking: String(localized: "native.chat.historySync.checking", bundle: .lody)
-    case .pending: String(localized: "native.chat.historySync.pending", bundle: .lody)
-    case .ownerRequired:
-      String(localized: "native.chat.historySync.ownerRequired", bundle: .lody)
-    case .syncing: String(localized: "native.chat.historySync.syncing", bundle: .lody)
-    case .retrying where httpStatus == 403:
-      String(localized: "native.chat.historySync.unconfirmed", bundle: .lody)
-    case .retrying:
-      if let httpStatus {
-        String(format: String(localized: "native.chat.historySync.retryingHttp", bundle: .lody), httpStatus)
-      } else {
-        String(localized: "native.chat.historySync.retrying", bundle: .lody)
-      }
-    case .refused where httpStatus == 401 || httpStatus == 403:
-      String(localized: "native.chat.historySync.denied", bundle: .lody)
-    case .refused:
-      if let httpStatus {
-        String(format: String(localized: "native.chat.historySync.refused", bundle: .lody), httpStatus)
-      } else {
-        String(localized: "native.chat.historySync.unavailable", bundle: .lody)
-      }
-    }
-    let previous = newerVersionPending && self.source == .streams
-      ? String(localized: "native.chat.historySync.previous", bundle: .lody)
-      : nil
-    return [source, previous, detail].compactMap { $0 }.joined(separator: "\n")
   }
 }

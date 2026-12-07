@@ -131,6 +131,11 @@
       "result": "ForkSessionResult",
       "timeoutMs": 130000
     },
+    "generateSessionTitle": {
+      "params": "GenerateSessionTitleParams",
+      "result": "GenerateSessionTitleResult",
+      "timeoutMs": 70000
+    },
     "hello": {
       "params": "HelloParams",
       "result": "HelloResult",
@@ -176,9 +181,24 @@
       "result": "MachineStatusResult",
       "timeoutMs": 15000
     },
+    "manageMessageQueue": {
+      "params": "ManageMessageQueueParams",
+      "result": "ManageMessageQueueResult",
+      "timeoutMs": 90000
+    },
     "markSessionRead": {
       "params": "MarkSessionReadParams",
       "result": "Empty",
+      "timeoutMs": 45000
+    },
+    "markSessionUnread": {
+      "params": "MarkSessionUnreadParams",
+      "result": "Empty",
+      "timeoutMs": 45000
+    },
+    "mcpCatalog": {
+      "params": "McpCatalogParams",
+      "result": "McpCatalogResult",
       "timeoutMs": 45000
     },
     "mentionCatalog": {
@@ -245,7 +265,7 @@
     "retryPendingInput": {
       "params": "ForgetPendingInputParams",
       "result": "RetryPendingInputResult",
-      "timeoutMs": 30000
+      "timeoutMs": 60000
     },
     "scheduleCommand": {
       "params": "ScheduleCommandParams",
@@ -265,7 +285,12 @@
     "sendTurn": {
       "params": "SendTurnParams",
       "result": "SendTurnResult",
-      "timeoutMs": 45000
+      "timeoutMs": 90000
+    },
+    "sessionLiveStatus": {
+      "params": "SessionLiveStatusParams",
+      "result": "SessionLiveStatusResult",
+      "timeoutMs": 15000
     },
     "sessionPreview": {
       "params": "SessionPreviewParams",
@@ -308,9 +333,54 @@
       "result": "StatusViewCommandResult",
       "timeoutMs": 45000
     },
+    "todayAppendSession": {
+      "params": "TodayAppendSessionParams",
+      "result": "TodayAppendSessionResult",
+      "timeoutMs": 30000
+    },
+    "todayCloseAll": {
+      "params": "Empty",
+      "result": "Empty",
+      "timeoutMs": 10000
+    },
+    "todayClosePage": {
+      "params": "TodayClosePageParams",
+      "result": "Empty",
+      "timeoutMs": 10000
+    },
+    "todayCommand": {
+      "params": "TodayCommandParams",
+      "result": "TodayCommandResult",
+      "timeoutMs": 15000
+    },
+    "todayExtract": {
+      "params": "TodayExtractParams",
+      "result": "TodayExtractResult",
+      "timeoutMs": 15000
+    },
+    "todayGetSubtree": {
+      "params": "TodayGetSubtreeParams",
+      "result": "TodaySubtreePayload",
+      "timeoutMs": 15000
+    },
+    "todayListDates": {
+      "params": "TodayListDatesParams",
+      "result": "TodayListDatesResult",
+      "timeoutMs": 15000
+    },
+    "todayOpenPage": {
+      "params": "TodayOpenPageParams",
+      "result": "TodayPageSnapshotPayload",
+      "timeoutMs": 30000
+    },
     "turnDiff": {
       "params": "TurnDiffParams",
       "result": "DiffResult",
+      "timeoutMs": 45000
+    },
+    "unlinkPullRequest": {
+      "params": "UnlinkPullRequestParams",
+      "result": "Empty",
       "timeoutMs": 45000
     },
     "workspaceChanges": {
@@ -326,6 +396,11 @@
       "timeoutMs": 35000
     },
     "grant": { "params": "Empty", "result": "Grant", "timeoutMs": 30000 },
+    "repoStorage": {
+      "params": "RepoStorageParams",
+      "result": "RepoStorageResult",
+      "timeoutMs": 15000
+    },
     "shareRequest": {
       "params": "ShareRequestParams",
       "result": "ShareRequestResult",
@@ -342,13 +417,16 @@
     "creationOptionsChanged": "Empty",
     "diagnostic": "DiagnosticEvent",
     "machinePresence": "MachinePresence",
+    "mcpCatalogChanged": "Empty",
     "session": "SessionEvent",
     "sessionCache": "SessionCacheEvent",
     "sessionSubscriptions": "SessionSubscriptionsEvent",
     "sessionTrace": "SessionTraceEvent",
     "shareProgress": "ShareProgressEvent",
     "synced": "SyncedEvent",
-    "syncError": "SyncErrorEvent"
+    "syncError": "SyncErrorEvent",
+    "todayDatesChanged": "TodayDatesChangedEvent",
+    "todayPageUpdated": "TodayPageSnapshotPayload"
   },
   "envelope": {
     "oneOf": [
@@ -1129,6 +1207,19 @@
                 "agentConfigId": { "type": "string", "minLength": 1 }
               },
               "required": ["machineId", "agentConfigId"]
+            },
+            "targetChanges": {
+              "maxItems": 64,
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "fromMachineId": { "type": "string", "minLength": 1 },
+                  "machineId": { "type": "string", "minLength": 1 },
+                  "agentConfigId": { "type": "string", "minLength": 1 }
+                },
+                "required": ["fromMachineId", "machineId", "agentConfigId"]
+              }
             }
           },
           "required": [
@@ -1690,6 +1781,7 @@
         "preferRoost": { "type": "boolean" },
         "title": { "type": "string" },
         "branch": { "type": "string" },
+        "useWorktree": { "type": "boolean" },
         "agentRoleId": { "type": "string", "minLength": 1 },
         "agentRoleRevision": {
           "type": "integer",
@@ -1716,6 +1808,17 @@
         "billingEntitlement"
       ]
     },
+    "CreateSessionRejectReason": {
+      "type": "string",
+      "enum": [
+        "workspace_payment_required",
+        "free_session_limit_reached",
+        "free_session_turn_limit_reached",
+        "metadata_not_ready",
+        "machine_not_ready",
+        "connection_switched"
+      ]
+    },
     "CreateSessionResult": {
       "oneOf": [
         {
@@ -1738,15 +1841,7 @@
           "type": "object",
           "properties": {
             "state": { "type": "string", "const": "rejected" },
-            "reason": {
-              "type": "string",
-              "enum": [
-                "workspace_payment_required",
-                "free_session_limit_reached",
-                "free_session_turn_limit_reached",
-                "metadata_not_ready"
-              ]
-            }
+            "reason": { "$ref": "CreateSessionRejectReason" }
           },
           "required": ["state"]
         }
@@ -1869,7 +1964,8 @@
       "type": "object",
       "properties": {
         "stage": { "type": "string", "minLength": 1 },
-        "stream": { "type": "string", "minLength": 1 }
+        "stream": { "type": "string", "minLength": 1 },
+        "code": { "type": "string", "minLength": 1 }
       },
       "required": ["stage", "stream"]
     },
@@ -2232,6 +2328,66 @@
         }
       },
       "required": ["state"]
+    },
+    "GenerateSessionTitleErrorCode": {
+      "type": "string",
+      "enum": [
+        "session_not_found",
+        "session_archived",
+        "machine_access_denied",
+        "empty_history",
+        "provider_unavailable",
+        "generation_failed",
+        "timeout",
+        "cancelled",
+        "unsupported",
+        "internal_error"
+      ]
+    },
+    "GenerateSessionTitleParams": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "action": { "type": "string", "const": "generate" },
+            "workspaceId": { "type": "string", "minLength": 1 },
+            "sessionId": { "type": "string", "minLength": 1 },
+            "requestId": { "type": "string", "minLength": 1, "maxLength": 128 }
+          },
+          "required": ["action", "workspaceId", "sessionId"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": { "type": "string", "const": "cancel" },
+            "workspaceId": { "type": "string", "minLength": 1 },
+            "sessionId": { "type": "string", "minLength": 1 },
+            "requestId": { "type": "string", "minLength": 1, "maxLength": 128 }
+          },
+          "required": ["action", "workspaceId", "sessionId", "requestId"]
+        }
+      ]
+    },
+    "GenerateSessionTitleResult": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "state": { "type": "string", "const": "ready" },
+            "title": { "type": "string", "minLength": 1 }
+          },
+          "required": ["state", "title"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": { "type": "string", "const": "failed" },
+            "code": { "$ref": "GenerateSessionTitleErrorCode" },
+            "message": { "type": "string" }
+          },
+          "required": ["state", "code"]
+        }
+      ]
     },
     "GitHubMentionsParams": {
       "type": "object",
@@ -2778,14 +2934,159 @@
         "ms": { "type": "number" }
       }
     },
+    "ManageMessageQueueParams": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "action": { "type": "string", "const": "remove" },
+            "sessionId": { "type": "string", "minLength": 1 },
+            "itemId": { "type": "string", "minLength": 1 }
+          },
+          "required": ["action", "sessionId", "itemId"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": { "type": "string", "const": "reorder" },
+            "sessionId": { "type": "string", "minLength": 1 },
+            "orderedIds": {
+              "minItems": 1,
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            }
+          },
+          "required": ["action", "sessionId", "orderedIds"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": { "type": "string", "const": "lock" },
+            "sessionId": { "type": "string", "minLength": 1 },
+            "itemId": { "type": "string", "minLength": 1 }
+          },
+          "required": ["action", "sessionId", "itemId"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": { "type": "string", "const": "unlock" },
+            "sessionId": { "type": "string", "minLength": 1 },
+            "itemId": { "type": "string", "minLength": 1 }
+          },
+          "required": ["action", "sessionId", "itemId"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": { "type": "string", "const": "save" },
+            "sessionId": { "type": "string", "minLength": 1 },
+            "itemId": { "type": "string", "minLength": 1 },
+            "userId": { "type": "string", "minLength": 1 },
+            "userName": { "type": "string" },
+            "text": { "type": "string" },
+            "quotes": {
+              "type": "array",
+              "items": { "$ref": "MessageQuoteInput" }
+            },
+            "retainedIds": { "type": "array", "items": { "type": "string" } },
+            "attachmentBlocks": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "propertyNames": { "type": "string" },
+                "additionalProperties": {}
+              }
+            },
+            "configChanged": { "type": "boolean" },
+            "modelId": { "$ref": "ClearableString" },
+            "modeId": { "type": "string" },
+            "reasoningEffort": { "$ref": "ClearableString" },
+            "reasoningEffortConfigId": { "type": "string" },
+            "configOptionValues": {
+              "type": "object",
+              "propertyNames": { "type": "string" },
+              "additionalProperties": {}
+            },
+            "agentRoleId": { "$ref": "ClearableString" }
+          },
+          "required": ["action", "sessionId", "itemId", "userId", "text"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": { "type": "string", "const": "send" },
+            "sessionId": { "type": "string", "minLength": 1 },
+            "machineId": { "type": "string", "minLength": 1 },
+            "itemId": { "type": "string", "minLength": 1 },
+            "userId": { "type": "string", "minLength": 1 },
+            "userName": { "type": "string" }
+          },
+          "required": ["action", "sessionId", "machineId", "itemId", "userId"]
+        }
+      ]
+    },
+    "ManageMessageQueueResult": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "type": "string",
+          "enum": ["ok", "gone", "rejected", "unknown"]
+        },
+        "reason": { "type": "string" }
+      },
+      "required": ["state"]
+    },
     "MarkSessionReadParams": {
       "type": "object",
       "properties": {
         "workspaceId": { "type": "string", "minLength": 1 },
         "sessionId": { "type": "string", "minLength": 1 },
-        "lastReadAt": { "type": "number" }
+        "lastReadAt": { "type": "number" },
+        "seenFailedUserMsgId": { "type": "string", "minLength": 1 }
       },
-      "required": ["workspaceId", "sessionId", "lastReadAt"]
+      "required": ["workspaceId", "sessionId"]
+    },
+    "MarkSessionUnreadParams": {
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1 },
+        "sessionId": { "type": "string", "minLength": 1 }
+      },
+      "required": ["workspaceId", "sessionId"]
+    },
+    "McpCatalogParams": {
+      "type": "object",
+      "properties": { "workspaceId": { "type": "string", "minLength": 1 } },
+      "required": ["workspaceId"]
+    },
+    "McpCatalogResult": {
+      "type": "object",
+      "properties": {
+        "servers": { "type": "array", "items": { "$ref": "McpServerItem" } },
+        "projectDefaults": {
+          "type": "object",
+          "propertyNames": { "type": "string" },
+          "additionalProperties": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        },
+        "synced": { "type": "boolean" }
+      },
+      "required": ["servers", "projectDefaults", "synced"]
+    },
+    "McpServerItem": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "transport": { "type": "string", "enum": ["stdio", "http"] },
+        "description": { "type": "string" },
+        "connectionSummary": { "type": "string" },
+        "enabledByDefault": { "type": "boolean" }
+      },
+      "required": ["id", "name", "transport", "enabledByDefault"]
     },
     "MentionCatalog": {
       "type": "object",
@@ -2859,7 +3160,8 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 9007199254740991
-        }
+        },
+        "historyAnchorId": { "type": "string", "minLength": 1 }
       },
       "required": ["sessionId"]
     },
@@ -3599,6 +3901,341 @@
       },
       "required": ["workspaceId", "sessionId", "title"]
     },
+    "RepoStorageCheckpoint": {
+      "type": "object",
+      "properties": {
+        "generation": { "type": "string", "minLength": 1 },
+        "cursorsJson": { "type": "string" }
+      },
+      "required": ["generation", "cursorsJson"]
+    },
+    "RepoStorageParams": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "operation": { "type": "string", "const": "loadDoc" },
+            "workspaceId": { "type": "string", "minLength": 1 },
+            "accountId": { "type": "string" },
+            "docId": { "type": "string", "minLength": 1 }
+          },
+          "required": ["operation", "workspaceId", "accountId", "docId"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operation": { "type": "string", "const": "saveDocSnapshot" },
+            "workspaceId": { "type": "string", "minLength": 1 },
+            "accountId": { "type": "string" },
+            "docId": { "type": "string", "minLength": 1 },
+            "snapshot": { "type": "string" },
+            "deleteUpdatesUpTo": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "operation",
+            "workspaceId",
+            "accountId",
+            "docId",
+            "snapshot"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operation": { "type": "string", "const": "deleteDoc" },
+            "workspaceId": { "type": "string", "minLength": 1 },
+            "accountId": { "type": "string" },
+            "docId": { "type": "string", "minLength": 1 }
+          },
+          "required": ["operation", "workspaceId", "accountId", "docId"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operation": { "type": "string", "const": "captureReplica" },
+            "workspaceId": { "type": "string", "minLength": 1 },
+            "accountId": { "type": "string" },
+            "flockDocId": { "type": "string", "minLength": 1 },
+            "createCheckpoint": { "type": "boolean" }
+          },
+          "required": [
+            "operation",
+            "workspaceId",
+            "accountId",
+            "createCheckpoint"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operation": { "type": "string", "const": "compactFlock" },
+            "workspaceId": { "type": "string", "minLength": 1 },
+            "accountId": { "type": "string" },
+            "flockDocId": { "type": "string", "minLength": 1 },
+            "hadSnapshot": { "type": "boolean" },
+            "expectedDigest": { "type": "string" },
+            "maxUpdateId": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "snapshot": { "type": "string" }
+          },
+          "required": [
+            "operation",
+            "workspaceId",
+            "accountId",
+            "hadSnapshot",
+            "maxUpdateId",
+            "snapshot"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operation": { "type": "string", "const": "deleteFlockDoc" },
+            "workspaceId": { "type": "string", "minLength": 1 },
+            "accountId": { "type": "string" },
+            "flockDocId": { "type": "string", "minLength": 1 }
+          },
+          "required": ["operation", "workspaceId", "accountId", "flockDocId"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operation": { "type": "string", "const": "writeCheckpoint" },
+            "workspaceId": { "type": "string", "minLength": 1 },
+            "accountId": { "type": "string" },
+            "flockDocId": { "type": "string", "minLength": 1 },
+            "generation": { "type": "string", "minLength": 1 },
+            "streamUrl": { "type": "string", "minLength": 1 },
+            "cursorJson": { "type": "string" }
+          },
+          "required": [
+            "operation",
+            "workspaceId",
+            "accountId",
+            "generation",
+            "streamUrl"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operation": { "type": "string", "const": "saveMany" },
+            "workspaceId": { "type": "string", "minLength": 1 },
+            "accountId": { "type": "string" },
+            "payloads": {
+              "type": "array",
+              "items": { "$ref": "RepoStorageWriteItem" }
+            }
+          },
+          "required": ["operation", "workspaceId", "accountId", "payloads"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operation": { "type": "string", "const": "docCursorIndexLoad" },
+            "workspaceId": { "type": "string", "minLength": 1 },
+            "accountId": { "type": "string" },
+            "docId": { "type": "string", "minLength": 1 }
+          },
+          "required": ["operation", "workspaceId", "accountId", "docId"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operation": { "type": "string", "const": "docCursorIndexAdd" },
+            "workspaceId": { "type": "string", "minLength": 1 },
+            "accountId": { "type": "string" },
+            "docId": { "type": "string", "minLength": 1 },
+            "streamUrl": { "type": "string", "minLength": 1 }
+          },
+          "required": [
+            "operation",
+            "workspaceId",
+            "accountId",
+            "docId",
+            "streamUrl"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operation": { "type": "string", "const": "docCursorIndexDelete" },
+            "workspaceId": { "type": "string", "minLength": 1 },
+            "accountId": { "type": "string" },
+            "docId": { "type": "string", "minLength": 1 }
+          },
+          "required": ["operation", "workspaceId", "accountId", "docId"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operation": { "type": "string", "const": "loadCursor" },
+            "workspaceId": { "type": "string", "minLength": 1 },
+            "accountId": { "type": "string" },
+            "streamUrl": { "type": "string", "minLength": 1 }
+          },
+          "required": ["operation", "workspaceId", "accountId", "streamUrl"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operation": { "type": "string", "const": "saveCursor" },
+            "workspaceId": { "type": "string", "minLength": 1 },
+            "accountId": { "type": "string" },
+            "streamUrl": { "type": "string", "minLength": 1 },
+            "cursorJson": { "type": "string" }
+          },
+          "required": [
+            "operation",
+            "workspaceId",
+            "accountId",
+            "streamUrl",
+            "cursorJson"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operation": { "type": "string", "const": "deleteCursor" },
+            "workspaceId": { "type": "string", "minLength": 1 },
+            "accountId": { "type": "string" },
+            "streamUrl": { "type": "string", "minLength": 1 }
+          },
+          "required": ["operation", "workspaceId", "accountId", "streamUrl"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operation": { "type": "string", "const": "loadRecovery" },
+            "workspaceId": { "type": "string", "minLength": 1 },
+            "accountId": { "type": "string" },
+            "streamUrl": { "type": "string", "minLength": 1 }
+          },
+          "required": ["operation", "workspaceId", "accountId", "streamUrl"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operation": { "type": "string", "const": "saveRecovery" },
+            "workspaceId": { "type": "string", "minLength": 1 },
+            "accountId": { "type": "string" },
+            "streamUrl": { "type": "string", "minLength": 1 },
+            "recordJson": { "type": "string" }
+          },
+          "required": [
+            "operation",
+            "workspaceId",
+            "accountId",
+            "streamUrl",
+            "recordJson"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operation": { "type": "string", "const": "deleteRecovery" },
+            "workspaceId": { "type": "string", "minLength": 1 },
+            "accountId": { "type": "string" },
+            "streamUrl": { "type": "string", "minLength": 1 }
+          },
+          "required": ["operation", "workspaceId", "accountId", "streamUrl"]
+        }
+      ]
+    },
+    "RepoStorageResult": {
+      "type": "object",
+      "properties": {
+        "snapshot": { "type": "string" },
+        "snapshotDigest": { "type": "string" },
+        "updates": {
+          "type": "array",
+          "items": { "$ref": "RepoStorageUpdateRow" }
+        },
+        "checkpoint": { "$ref": "RepoStorageCheckpoint" },
+        "applied": { "type": "boolean" },
+        "digests": {
+          "type": "object",
+          "propertyNames": { "type": "string" },
+          "additionalProperties": { "type": "string" }
+        },
+        "urls": { "type": "array", "items": { "type": "string" } },
+        "cursorJson": { "type": "string" },
+        "recordJson": { "type": "string" }
+      }
+    },
+    "RepoStorageUpdateRow": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "data": { "type": "string" }
+      },
+      "required": ["id", "data"]
+    },
+    "RepoStorageWriteItem": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "const": "doc-snapshot" },
+            "docId": { "type": "string", "minLength": 1 },
+            "data": { "type": "string" },
+            "expectedDigest": { "type": "string" }
+          },
+          "required": ["type", "docId", "data"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "const": "doc-update" },
+            "docId": { "type": "string", "minLength": 1 },
+            "data": { "type": "string" }
+          },
+          "required": ["type", "docId", "data"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "const": "flock-doc-snapshot" },
+            "flockDocId": { "type": "string", "minLength": 1 },
+            "data": { "type": "string" }
+          },
+          "required": ["type", "flockDocId", "data"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "const": "flock-doc-update" },
+            "flockDocId": { "type": "string", "minLength": 1 },
+            "data": { "type": "string" }
+          },
+          "required": ["type", "flockDocId", "data"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "const": "meta-snapshot" },
+            "data": { "type": "string" },
+            "expectedDigest": { "type": "string" }
+          },
+          "required": ["type", "data"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "const": "meta-update" },
+            "data": { "type": "string" }
+          },
+          "required": ["type", "data"]
+        }
+      ]
+    },
     "RespondPermissionParams": {
       "type": "object",
       "properties": {
@@ -3640,7 +4277,8 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 9007199254740991
-        }
+        },
+        "historyAnchorId": { "type": "string", "minLength": 1 }
       },
       "required": ["ids", "current", "reserved"]
     },
@@ -3649,7 +4287,14 @@
       "properties": {
         "state": {
           "type": "string",
-          "enum": ["pending", "accepted", "settled"]
+          "enum": [
+            "pending",
+            "accepted",
+            "queued",
+            "settled",
+            "not_saved",
+            "terminal"
+          ]
         }
       },
       "required": ["state"]
@@ -3929,6 +4574,11 @@
           "additionalProperties": {}
         },
         "agentRoleId": { "$ref": "ClearableString" },
+        "mcpServerIds": {
+          "maxItems": 256,
+          "type": "array",
+          "items": { "type": "string", "minLength": 1, "maxLength": 256 }
+        },
         "billingEntitlement": {
           "anyOf": [{ "$ref": "BillingEntitlement" }, { "type": "null" }]
         }
@@ -3978,7 +4628,8 @@
           "type": "object",
           "properties": {
             "state": { "type": "string", "const": "accepted" },
-            "id": { "type": "string" }
+            "id": { "type": "string" },
+            "rpcAccepted": { "type": "boolean" }
           },
           "required": ["state", "id"]
         }
@@ -4023,9 +4674,44 @@
           "minimum": 0,
           "maximum": 9007199254740991
         },
+        "historyAnchorId": { "type": "string", "minLength": 1 },
         "backgroundWork": { "$ref": "SessionBackgroundWork" }
       },
       "required": ["sessionId", "session", "synced"]
+    },
+    "SessionLiveStatusParams": {
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1 },
+        "sessionId": { "type": "string", "minLength": 1 },
+        "machineId": { "type": "string", "minLength": 1 }
+      },
+      "required": ["workspaceId", "sessionId"]
+    },
+    "SessionLiveStatusResult": {
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 },
+        "state": { "type": "string", "enum": ["idle", "busy", "unknown"] },
+        "detail": {
+          "type": "string",
+          "enum": ["running", "initializing", "waiting"]
+        },
+        "source": {
+          "type": "string",
+          "enum": ["presence", "pointer", "rpc", "none"]
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "machine_offline",
+            "presence_unsynced",
+            "rpc_failed",
+            "session_not_found"
+          ]
+        }
+      },
+      "required": ["sessionId", "state"]
     },
     "SessionPreviewParams": {
       "type": "object",
@@ -4441,53 +5127,6 @@
           "type": "object",
           "properties": {
             "workspaceId": { "type": "string", "minLength": 1 },
-            "operation": { "type": "string", "const": "historyToken" },
-            "args": {
-              "type": "object",
-              "properties": {
-                "intent": {
-                  "type": "object",
-                  "properties": {
-                    "workspaceId": {
-                      "type": "string",
-                      "minLength": 1,
-                      "maxLength": 256
-                    },
-                    "machineId": {
-                      "type": "string",
-                      "minLength": 1,
-                      "maxLength": 256
-                    },
-                    "sessionId": {
-                      "type": "string",
-                      "minLength": 1,
-                      "maxLength": 256
-                    },
-                    "cloudHistory": { "type": "boolean" },
-                    "requestId": {
-                      "type": "string",
-                      "format": "uuid",
-                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                    },
-                    "intentDigest": {
-                      "type": "string",
-                      "pattern": "^[a-f0-9]{64}$"
-                    }
-                  },
-                  "required": ["workspaceId", "machineId", "sessionId"],
-                  "additionalProperties": false
-                }
-              },
-              "required": ["intent"],
-              "additionalProperties": false
-            }
-          },
-          "required": ["workspaceId", "operation", "args"]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "workspaceId": { "type": "string", "minLength": 1 },
             "operation": { "type": "string", "const": "previewToken" },
             "args": {
               "type": "object",
@@ -4560,7 +5199,8 @@
           "propertyNames": { "type": "string" },
           "additionalProperties": { "type": "string" }
         },
-        "workspaceReadOnly": { "type": "boolean" }
+        "workspaceReadOnly": { "type": "boolean" },
+        "nativeRepoStorage": { "type": "boolean" }
       },
       "required": ["workspaceId", "userId", "active"]
     },
@@ -4799,6 +5439,609 @@
       },
       "required": ["reason", "stream"]
     },
+    "TodayAppendSessionParams": {
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1 },
+        "userId": { "type": "string", "minLength": 1 },
+        "date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "sessionId": { "type": "string", "minLength": 1 },
+        "cachedSnapshotBase64": { "type": "string" }
+      },
+      "required": ["workspaceId", "userId", "date", "sessionId"]
+    },
+    "TodayAppendSessionResult": {
+      "type": "object",
+      "properties": {
+        "nodeId": { "type": "string", "minLength": 1 },
+        "snapshotBase64": { "type": "string" }
+      },
+      "required": ["nodeId"]
+    },
+    "TodayBreadcrumb": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "text": { "type": "string" },
+        "mentions": { "type": "array", "items": { "$ref": "TodayMention" } }
+      },
+      "required": ["id", "text", "mentions"]
+    },
+    "TodayClosePageParams": {
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1 },
+        "userId": { "type": "string", "minLength": 1 },
+        "date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" }
+      },
+      "required": ["workspaceId", "userId", "date"]
+    },
+    "TodayCommand": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "const": "setSelection" },
+            "nodeId": { "type": "string", "minLength": 1 },
+            "anchor": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "focus": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "blockSelect": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            }
+          },
+          "required": ["type"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "const": "editText" },
+            "nodeId": { "type": "string", "minLength": 1 },
+            "text": { "type": "string" },
+            "mentions": {
+              "type": "array",
+              "items": { "$ref": "TodayMention" }
+            },
+            "caretOffset": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": ["type", "nodeId", "text", "mentions"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "const": "insertFirst" },
+            "text": { "type": "string" },
+            "parentId": { "type": "string", "minLength": 1 }
+          },
+          "required": ["type"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "const": "split" },
+            "nodeId": { "type": "string", "minLength": 1 },
+            "offset": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "intoChildren": { "type": "boolean" }
+          },
+          "required": ["type", "nodeId", "offset"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "const": "enterOnEmpty" },
+            "nodeId": { "type": "string", "minLength": 1 },
+            "within": { "type": "string", "minLength": 1 }
+          },
+          "required": ["type", "nodeId"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "const": "mergeWithPrevious" },
+            "nodeId": { "type": "string", "minLength": 1 },
+            "within": { "type": "string", "minLength": 1 }
+          },
+          "required": ["type", "nodeId"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "const": "mergeWithNext" },
+            "nodeId": { "type": "string", "minLength": 1 },
+            "within": { "type": "string", "minLength": 1 }
+          },
+          "required": ["type", "nodeId"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "const": "indent" },
+            "ids": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            }
+          },
+          "required": ["type", "ids"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "const": "outdent" },
+            "ids": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "within": { "type": "string", "minLength": 1 }
+          },
+          "required": ["type", "ids"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "const": "moveUp" },
+            "ids": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            }
+          },
+          "required": ["type", "ids"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "const": "moveDown" },
+            "ids": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            }
+          },
+          "required": ["type", "ids"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "const": "moveTo" },
+            "ids": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "parentId": { "type": ["string", "null"] },
+            "index": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": ["type", "ids", "parentId", "index"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "const": "moveAcross" },
+            "ids": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "targetDate": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            },
+            "parentId": { "type": "string", "minLength": 1 },
+            "index": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "within": { "type": "string", "minLength": 1 }
+          },
+          "required": ["type", "ids", "targetDate"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "const": "cycleTodo" },
+            "ids": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            }
+          },
+          "required": ["type", "ids"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "const": "setTodo" },
+            "ids": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "state": { "type": "string", "enum": ["todo", "done", "none"] }
+          },
+          "required": ["type", "ids", "state"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "const": "setCollapsed" },
+            "nodeId": { "type": "string", "minLength": 1 },
+            "collapsed": { "type": "boolean" }
+          },
+          "required": ["type", "nodeId", "collapsed"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "const": "deleteNodes" },
+            "ids": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "within": { "type": "string", "minLength": 1 }
+          },
+          "required": ["type", "ids"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "const": "insertMention" },
+            "nodeId": { "type": "string", "minLength": 1 },
+            "offset": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "deleteCount": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "kind": { "type": "string", "minLength": 1 },
+            "id": { "type": "string", "minLength": 1 }
+          },
+          "required": ["type", "nodeId", "offset", "deleteCount", "kind", "id"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "const": "insertMentionNode" },
+            "parentId": { "type": ["string", "null"] },
+            "index": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "kind": { "type": "string", "minLength": 1 },
+            "id": { "type": "string", "minLength": 1 }
+          },
+          "required": ["type", "parentId", "index", "kind", "id"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "const": "convertToMention" },
+            "nodeId": { "type": "string", "minLength": 1 },
+            "kind": { "type": "string", "minLength": 1 },
+            "id": { "type": "string", "minLength": 1 },
+            "expectedText": { "type": "string" },
+            "expectedMentions": {
+              "type": "array",
+              "items": { "$ref": "TodayMention" }
+            }
+          },
+          "required": [
+            "type",
+            "nodeId",
+            "kind",
+            "id",
+            "expectedText",
+            "expectedMentions"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "const": "pasteText" },
+            "positionKind": { "$ref": "TodayPasteKind" },
+            "nodeId": { "type": "string", "minLength": 1 },
+            "offset": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "text": { "type": "string" }
+          },
+          "required": ["type", "positionKind", "text"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "const": "pasteFragments" },
+            "positionKind": { "$ref": "TodayPasteKind" },
+            "nodeId": { "type": "string", "minLength": 1 },
+            "offset": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "fragmentsJson": { "type": "string" }
+          },
+          "required": ["type", "positionKind", "fragmentsJson"]
+        },
+        {
+          "type": "object",
+          "properties": { "type": { "type": "string", "const": "undo" } },
+          "required": ["type"]
+        },
+        {
+          "type": "object",
+          "properties": { "type": { "type": "string", "const": "redo" } },
+          "required": ["type"]
+        }
+      ]
+    },
+    "TodayCommandParams": {
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1 },
+        "userId": { "type": "string", "minLength": 1 },
+        "date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "command": { "$ref": "TodayCommand" }
+      },
+      "required": ["workspaceId", "userId", "date", "command"]
+    },
+    "TodayCommandResult": {
+      "type": "object",
+      "properties": {
+        "changed": { "type": "boolean" },
+        "page": { "$ref": "TodayPageSnapshotPayload" },
+        "otherPage": { "$ref": "TodayPageSnapshotPayload" }
+      },
+      "required": ["changed", "page"]
+    },
+    "TodayDatesChangedEvent": {
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1 },
+        "userId": { "type": "string", "minLength": 1 },
+        "dates": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" }
+        }
+      },
+      "required": ["workspaceId", "userId", "dates"]
+    },
+    "TodayExtractParams": {
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1 },
+        "userId": { "type": "string", "minLength": 1 },
+        "date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "ids": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "includeAncestors": { "type": "boolean" }
+      },
+      "required": ["workspaceId", "userId", "date", "ids"]
+    },
+    "TodayExtractResult": {
+      "type": "object",
+      "properties": {
+        "fragmentsJson": { "type": "string" },
+        "markdown": { "type": "string" },
+        "markdownWithAncestors": { "type": "string" }
+      },
+      "required": ["fragmentsJson", "markdown"]
+    },
+    "TodayFocusIntent": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": { "type": "string", "const": "caret" },
+            "nodeId": { "type": "string", "minLength": 1 },
+            "offset": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "toEnd": { "type": "boolean" }
+          },
+          "required": ["kind", "nodeId", "toEnd"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": { "type": "string", "const": "blockSelect" },
+            "nodeIds": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            }
+          },
+          "required": ["kind", "nodeIds"]
+        }
+      ]
+    },
+    "TodayGetSubtreeParams": {
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1 },
+        "userId": { "type": "string", "minLength": 1 },
+        "date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "rootId": { "type": "string", "minLength": 1 }
+      },
+      "required": ["workspaceId", "userId", "date", "rootId"]
+    },
+    "TodayListDatesParams": {
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1 },
+        "userId": { "type": "string", "minLength": 1 }
+      },
+      "required": ["workspaceId", "userId"]
+    },
+    "TodayListDatesResult": {
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1 },
+        "userId": { "type": "string", "minLength": 1 },
+        "dates": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" }
+        }
+      },
+      "required": ["workspaceId", "userId", "dates"]
+    },
+    "TodayMention": {
+      "type": "object",
+      "properties": {
+        "start": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "kind": { "type": "string" },
+        "id": { "type": "string" }
+      },
+      "required": ["start", "kind", "id"]
+    },
+    "TodayOpenPageParams": {
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1 },
+        "userId": { "type": "string", "minLength": 1 },
+        "date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "cachedSnapshotBase64": { "type": "string" }
+      },
+      "required": ["workspaceId", "userId", "date"]
+    },
+    "TodayPageSnapshotPayload": {
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1 },
+        "userId": { "type": "string", "minLength": 1 },
+        "date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "visible": { "type": "array", "items": { "$ref": "TodayRow" } },
+        "isEmpty": { "type": "boolean" },
+        "canUndo": { "type": "boolean" },
+        "canRedo": { "type": "boolean" },
+        "syncState": { "$ref": "TodaySyncState" },
+        "revision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "focusIntent": { "$ref": "TodayFocusIntent" },
+        "snapshotBase64": { "type": "string" }
+      },
+      "required": [
+        "workspaceId",
+        "userId",
+        "date",
+        "visible",
+        "isEmpty",
+        "canUndo",
+        "canRedo",
+        "syncState",
+        "revision"
+      ]
+    },
+    "TodayPasteKind": {
+      "type": "string",
+      "enum": ["page-start", "page-end", "after", "text"]
+    },
+    "TodayRow": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "parentId": { "type": ["string", "null"] },
+        "depth": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "text": { "type": "string" },
+        "mentions": { "type": "array", "items": { "$ref": "TodayMention" } },
+        "collapsed": { "type": "boolean" },
+        "hasChildren": { "type": "boolean" },
+        "descendantCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "todo": { "$ref": "TodayTodoState" }
+      },
+      "required": [
+        "id",
+        "parentId",
+        "depth",
+        "text",
+        "mentions",
+        "collapsed",
+        "hasChildren",
+        "descendantCount"
+      ]
+    },
+    "TodaySubtreePayload": {
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1 },
+        "userId": { "type": "string", "minLength": 1 },
+        "date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "rootId": { "type": "string", "minLength": 1 },
+        "exists": { "type": "boolean" },
+        "root": { "$ref": "TodayRow" },
+        "breadcrumbs": {
+          "type": "array",
+          "items": { "$ref": "TodayBreadcrumb" }
+        },
+        "visible": { "type": "array", "items": { "$ref": "TodayRow" } },
+        "isEmpty": { "type": "boolean" },
+        "canUndo": { "type": "boolean" },
+        "canRedo": { "type": "boolean" },
+        "syncState": { "$ref": "TodaySyncState" },
+        "revision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "workspaceId",
+        "userId",
+        "date",
+        "rootId",
+        "exists",
+        "breadcrumbs",
+        "visible",
+        "isEmpty",
+        "canUndo",
+        "canRedo",
+        "syncState",
+        "revision"
+      ]
+    },
+    "TodaySyncState": {
+      "type": "string",
+      "enum": ["idle", "syncing", "live", "offline"]
+    },
+    "TodayTodoState": { "type": "string", "enum": ["todo", "done"] },
     "TurnDiffParams": {
       "type": "object",
       "properties": {
@@ -4807,6 +6050,15 @@
         "path": { "type": "string" }
       },
       "required": ["sessionId", "entryId", "path"]
+    },
+    "UnlinkPullRequestParams": {
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1 },
+        "sessionId": { "type": "string", "minLength": 1 },
+        "url": { "type": "string" }
+      },
+      "required": ["workspaceId", "sessionId", "url"]
     },
     "WorkspaceChanges": {
       "oneOf": [

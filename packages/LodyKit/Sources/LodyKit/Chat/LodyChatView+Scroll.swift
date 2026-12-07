@@ -96,17 +96,8 @@ extension LodyChatView {
       return
     }
     if let pendingSend, ["unknown", "uploaded"].contains(pendingSend.phase ?? ""), id == pendingSend.id + ":delivery" {
-      let ownerPending = transcript.entries.contains { $0.id == pendingSend.id && $0.inputState == "unknown" }
-      let recoverable = pendingSend.queue != true && pendingSend.guide != true && !ownerPending
+      let recoverable = pendingSend.guide != true
       onRetrySend([recoverable ? "pendingActions" : "forget": true, "id": pendingSend.id])
-      return
-    }
-    if id == row.entryID + ":retryPending" {
-      onRetrySend(["retryPending": true, "id": row.entryID])
-      return
-    }
-    if id == row.entryID + ":delivery", transcript.entries.contains(where: { $0.id == row.entryID && $0.inputState == "unknown" }) {
-      onRetrySend(["forget": true, "id": row.entryID])
       return
     }
     if let pendingSend, pendingSend.failed == true, id == pendingSend.id + ":pending" {
@@ -515,7 +506,7 @@ extension LodyChatView {
 
   func collectionView(_ collectionView: UICollectionView, layout: UICollectionViewLayout, sizeForItemAt indexPath: IndexPath) -> CGSize {
     let width = transcriptItemWidth
-    guard let id = dataSource.itemIdentifier(for: indexPath), let row = rows[id] else { return CGSize(width: width, height: 0) }
+    guard let id = dataSource.itemIdentifier(for: indexPath), let row = rows[id] ?? retiringRows[id] else { return CGSize(width: width, height: 0) }
     if let height = rowHeights[id], height.width == width {
       return CGSize(width: width, height: height.current)
     }
@@ -574,7 +565,16 @@ extension LodyChatView {
     let workspace = value["workspaceId"] ?? "", session = value["sessionId"] ?? ""
     guard workspace != imageWorkspace || session != imageSession else { return }
     imageWorkspace = workspace; imageSession = session
-    collection.reloadData()
+    guard dataSource != nil else { return }
+    guard !applying else { needsTextRefresh = true; return }
+    let snapshot = dataSource.snapshot()
+    guard !snapshot.itemIdentifiers.isEmpty else { return }
+    applying = true
+    dataSource.applySnapshotUsingReloadData(snapshot)
+    applying = false
+    if needsApply || needsTextRefresh {
+      DispatchQueue.main.async { [weak self] in self?.drainChatUpdates() }
+    }
   }
 
   func presenter() -> UIViewController? {

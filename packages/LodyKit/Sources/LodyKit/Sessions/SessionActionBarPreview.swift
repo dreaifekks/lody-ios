@@ -58,6 +58,18 @@ enum SessionActionBarPreview {
     if let (status, ci, merge) = states[scenario] {
       session.pullRequests = [.init(repository: repo, number: 128, status: status, ci: ci, merge: merge)]
     }
+    if scenario == "bar-pr-links" {
+      // Several PRs across repositories plus links GitHub has not confirmed (web's linked-PR list).
+      session.pullRequests = [
+        .init(repository: repo, number: 120, status: "merged", ci: "s", url: "https://github.com/\(repo)/pull/120"),
+        .init(repository: "loro-dev/loro", number: 512, status: "open", ci: "f", url: "https://github.com/loro-dev/loro/pull/512"),
+        .init(repository: repo, number: 128, status: "open", ci: "s", url: "https://github.com/\(repo)/pull/128", merge: "c"),
+      ]
+      session.pullRequestLinks = [
+        .init(url: "https://github.com/loro-dev/website/pull/7", repository: "loro-dev/website", number: 7, reason: "checking"),
+        .init(url: "https://github.com/loro-dev/private/pull/3", repository: "loro-dev/private", number: 3, reason: "unreadable"),
+      ]
+    }
     if scenario == "bar-draft-dirty" || scenario == "bar-crowded" { session.workspaceDirty = true }
     if scenario == "bar-unpushed" { session.workspaceUnpushed = true }
     if scenario == "bar-context" {

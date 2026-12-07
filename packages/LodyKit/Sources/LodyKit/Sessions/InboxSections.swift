@@ -401,10 +401,15 @@ enum InboxSections {
     }
 
     func rows(_ families: [SessionRows.Family], showsPlace: Bool = true, maxRoots: Int = .max) -> [LodyListRow] {
-      let rootProjects = Set(families.map { $0.session.projectId })
+      let rootKeys = Set(families.map { SessionRows.isChat($0.session.projectId) ? InboxSections.chatId : $0.session.projectId })
       return SessionRows.treeRows(families, attention: attention, maxRoots: maxRoots) { session in
         var row = SessionRows.row(session, projectName: InboxSections.place(session, names), now: now)
-        row.place = (showsPlace || !rootProjects.contains(session.projectId)) && !SessionRows.isChat(session.projectId) ? names[session.projectId] ?? "" : ""
+        let isChat = SessionRows.isChat(session.projectId)
+        let key = isChat ? InboxSections.chatId : session.projectId
+        if showsPlace || !rootKeys.contains(key) {
+          row.place = isChat ? String(localized: "inbox.section.chat", bundle: .lody) : names[session.projectId] ?? ""
+          row.placeIsChat = isChat
+        }
         row.placeIsRepo = repos.contains(session.projectId)
         row.repository = repositories[session.projectId] ?? ""
         return row

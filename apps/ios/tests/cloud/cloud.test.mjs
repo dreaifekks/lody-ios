@@ -33,6 +33,7 @@ test('real Flock snapshot plus framed updates produces current catalog without d
       project: { kind: 'local', localProjectId: 'p1' },
       lastHandledUserMsgId: 'turn-2',
       lastFailedUserMsgId: 'turn-2',
+      lastSeenFailedUserMsgId: 'turn-1',
       privatePrompt: 'must never leave decoder',
     },
     4,
@@ -58,6 +59,7 @@ test('real Flock snapshot plus framed updates produces current catalog without d
   // A failed latest turn reaches native lists: the marker names the turn handled last.
   assert.equal(result.sessions[0].lastHandledUserMsgId, 'turn-2');
   assert.equal(result.sessions[0].lastFailedUserMsgId, 'turn-2');
+  assert.equal(result.sessions[0].lastSeenFailedUserMsgId, 'turn-1');
   assert.equal(result.projects[0].name, 'Legacy project');
   assert.ok(!JSON.stringify(result).includes('privatePrompt'));
   assert.throws(

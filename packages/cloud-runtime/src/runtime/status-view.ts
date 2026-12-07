@@ -10,7 +10,7 @@ import {
   comparePinSections,
   normalizePinSection,
 } from '../protocol/lody-shared/pinned-sections.ts';
-import { encodeFrame } from '../frames.ts';
+import { stageFlockAppend } from './flock-stage.ts';
 import {
   buildSnoozePresets,
   buildStatusViewLayout,
@@ -300,7 +300,7 @@ type Replica = { flock: Flock; client: StreamsClient };
 
 /** Stages one planned session patch on the meta Flock; `null` deletes a field. */
 export function setSessionPatch(
-  flock: Flock,
+  flock: Pick<Flock, 'set' | 'delete'>,
   write: Extract<StatusViewWrite, { type: 'session' }>,
 ) {
   for (const [field, value] of Object.entries(write.patch)) {
@@ -311,35 +311,22 @@ export function setSessionPatch(
   }
 }
 
-async function appendSince(replica: Replica, version: unknown) {
-  const update = replica.flock.exportJson(
-    version as Parameters<Flock['exportJson']>[0],
-  );
-  const result = await replica.client.append({
-    part: {
-      contentType: 'application/octet-stream',
-      body: encodeFrame(new TextEncoder().encode(JSON.stringify(update))),
-    },
-  });
-  if (!result.ok) throw new Error(result.result.code);
-}
-
 /** A replica that has a local commit the server never accepted. */
 export type StatusViewDirtyReplica = 'meta' | 'workspace';
 
 /**
  * Applies planned writes: session patches to the meta Flock (`null` deletes a
- * field, as loro-repo does), sections to the workspace Flock, each committed and
- * appended once. A workspace stream that does not exist yet (`missing`) is
- * created first, as Agent Role saves do. When an append fails after its local
- * commit, `dirty` names that replica so the caller rebuilds it from the server;
- * the commit is never replayed.
+ * field, as loro-repo does), sections to the workspace Flock, each staged on a
+ * temporary Flock with a stable per-replica staging peer, appended once, and
+ * imported into the live replica only after server confirmation. A workspace
+ * stream that does not exist yet (`missing`) is created first, as Agent Role
+ * saves do.
  */
 export async function applyStatusViewWrites(
   writes: readonly StatusViewWrite[],
   meta: Replica,
   workspace: (Replica & { missing?: boolean }) | undefined,
-  dirty: (replica: StatusViewDirtyReplica) => void = () => {},
+  _dirty: (replica: StatusViewDirtyReplica) => void = () => {},
 ) {
   const sessionWrites = writes.filter((w) => w.type === 'session');
   const sectionWrites = writes.filter((w) => w.type !== 'session');
@@ -353,34 +340,22 @@ export async function applyStatusViewWrites(
       if (!created.ok) throw new Error(created.result.code);
       workspace.missing = false;
     }
-    const version = workspace.flock.version();
-    for (const write of sectionWrites) {
-      if (write.type === 'deleteSection')
-        workspace.flock.delete(['pinSection', write.sectionId]);
-      else
-        workspace.flock.set(
-          ['pinSection', write.section.id],
-          write.section as FlockValue,
-        );
-    }
-    workspace.flock.commit();
-    try {
-      await appendSince(workspace, version);
-    } catch (error) {
-      dirty('workspace');
-      throw error;
-    }
+    await stageFlockAppend(workspace.flock, workspace.client, (staged) => {
+      for (const write of sectionWrites) {
+        if (write.type === 'deleteSection')
+          staged.delete(['pinSection', write.sectionId]);
+        else
+          staged.set(
+            ['pinSection', write.section.id],
+            write.section as FlockValue,
+          );
+      }
+    });
   }
   if (sessionWrites.length) {
-    const version = meta.flock.version();
-    for (const write of sessionWrites) setSessionPatch(meta.flock, write);
-    meta.flock.commit();
-    try {
-      await appendSince(meta, version);
-    } catch (error) {
-      dirty('meta');
-      throw error;
-    }
+    await stageFlockAppend(meta.flock, meta.client, (staged) => {
+      for (const write of sessionWrites) setSessionPatch(staged, write);
+    });
   }
   return writes.length;
 }

@@ -8,6 +8,30 @@ import {
   readCatalogRefresh,
 } from './catalog-sync';
 import type { RemoteSetting, SettingsRequest } from '../models/settings.ts';
+import type { WorkspaceRepoSession } from './workspace-repo.ts';
+
+function isStreamNotFoundError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const record = error as {
+    status?: unknown;
+    streamsCode?: unknown;
+    code?: unknown;
+    cause?: unknown;
+    message?: unknown;
+  };
+  if (
+    record.status === 404 ||
+    record.streamsCode === 'not_found' ||
+    record.streamsCode === 'stream_not_found' ||
+    record.code === 'not_found' ||
+    record.code === 'stream_not_found'
+  )
+    return true;
+  if (record.cause && isStreamNotFoundError(record.cause)) return true;
+  return (
+    record.message === 'not_found' || record.message === 'stream_not_found'
+  );
+}
 
 type Grant = (() => Promise<{ token: string; gatewayBaseUrl: string }>) & {
   invalidate?: (failedToken?: string) => void;
@@ -19,19 +43,72 @@ const object = (value: unknown): Record<string, unknown> =>
 const text = (value: unknown) => (typeof value === 'string' ? value : '');
 
 // Settings are read on demand inside the native-owned runtime. List reads may opt
-// into a per-runtime cache of each stream's last read, so the next list only catches
-// up from its offset instead of bootstrapping the whole history. Callers always
-// receive a private copy, so a write that fails to append never leaks into the
-// cache; writes and turn-time reads still bootstrap fresh.
+// into a per-runtime cache (or the LoroRepo persisted replica when available) so
+// the next read only catches up from its offset instead of bootstrapping the whole
+// history. Callers always receive a private copy, so a write that fails to append
+// never leaks into the cache.
 type Cached = {
   flock: Flock;
   offset: string;
   cursor: string | undefined;
   snapshotBytes: number;
 };
+type InFlightCached = {
+  promise: Promise<{
+    flock: Flock;
+    client: Awaited<ReturnType<typeof clientFor>>;
+  }>;
+  controller: AbortController;
+  waiters: number;
+};
 const replicas = new Map<string, Cached>();
+const inFlightCached = new Map<string, InFlightCached>();
+
+function awaitWithSignal<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+  onAbort?: () => void,
+): Promise<T> {
+  if (signal.aborted) {
+    onAbort?.();
+    return Promise.reject(signal.reason);
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const abort = () => {
+      if (settled) return;
+      settled = true;
+      onAbort?.();
+      reject(signal.reason);
+    };
+    signal.addEventListener('abort', abort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', abort);
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', abort);
+        reject(error);
+      },
+    );
+  });
+}
+let workspaceRepoGetter: (() => WorkspaceRepoSession | undefined) | undefined;
+
+export function setSettingsWorkspaceRepo(
+  getter: (() => WorkspaceRepoSession | undefined) | undefined,
+) {
+  workspaceRepoGetter = getter;
+}
+
 const SETTINGS_LIMIT = 16 * 1024 * 1024;
 const READ_RETRY_DELAYS_MS = [250, 750];
+const MAX_RATE_LIMIT_RETRY_MS = 2_000;
 
 function waitRetry(ms: number, signal: AbortSignal) {
   signal.throwIfAborted();
@@ -57,25 +134,45 @@ function retryableGrantError(error: unknown, signal: AbortSignal) {
   );
 }
 
-function retryableStreamResult(
-  error: { code: string; status?: number; cause?: unknown },
+function retryDelayForStreamResult(
+  error: {
+    code: string;
+    status?: number;
+    cause?: unknown;
+    retryAfterMs?: number;
+  },
+  attempt: number,
   signal: AbortSignal,
   grant: Grant,
   lastToken: string | undefined,
-) {
-  if (signal.aborted) return false;
+): number | undefined {
+  if (signal.aborted || attempt >= READ_RETRY_DELAYS_MS.length)
+    return undefined;
   if (error.code === 'unauthorized') {
     grant.invalidate?.(lastToken);
-    return true;
+    return READ_RETRY_DELAYS_MS[attempt];
   }
-  if (['network_error', 'timeout', 'rate_limited'].includes(error.code))
-    return true;
-  if (error.code !== 'unknown') return false;
-  if ((error.status ?? 0) >= 500) return true;
-  return (
+  if (error.code === 'rate_limited') {
+    // Never hammer /bootstrap in 250ms/750ms bursts when the gateway rate-limits a stream.
+    const retryAfter = error.retryAfterMs;
+    if (
+      typeof retryAfter === 'number' &&
+      Number.isFinite(retryAfter) &&
+      retryAfter > 0 &&
+      retryAfter <= MAX_RATE_LIMIT_RETRY_MS
+    ) {
+      return retryAfter;
+    }
+    return undefined;
+  }
+  if (['network_error', 'timeout'].includes(error.code))
+    return READ_RETRY_DELAYS_MS[attempt];
+  if (error.code !== 'unknown') return undefined;
+  if ((error.status ?? 0) >= 500) return READ_RETRY_DELAYS_MS[attempt];
+  const isAbort =
     (error.cause instanceof Error || error.cause instanceof DOMException) &&
-    error.cause.name === 'AbortError'
-  );
+    error.cause.name === 'AbortError';
+  return isAbort ? READ_RETRY_DELAYS_MS[attempt] : undefined;
 }
 
 async function readPageWithRetry(
@@ -90,19 +187,27 @@ async function readPageWithRetry(
     signal.throwIfAborted();
     const next = await client.readOnce({ offset, cursor, signal });
     if (next.ok) return next.result;
-    if (
-      attempt >= READ_RETRY_DELAYS_MS.length ||
-      !retryableStreamResult(next.result, signal, grant, getLastToken())
-    )
-      throw new Error(next.result.code);
-    await waitRetry(READ_RETRY_DELAYS_MS[attempt], signal);
+    const retryMs = retryDelayForStreamResult(
+      next.result,
+      attempt,
+      signal,
+      grant,
+      getLastToken(),
+    );
+    if (retryMs === undefined) throw new Error(next.result.code);
+    await waitRetry(retryMs, signal);
   }
 }
 
 /** Drops cached settings reads (all streams on account/workspace switch, or one stream after write). */
 export function forgetSettings(stream?: string) {
-  if (stream) replicas.delete(stream);
-  else replicas.clear();
+  if (stream) {
+    replicas.delete(stream);
+    inFlightCached.delete(stream);
+  } else {
+    replicas.clear();
+    inFlightCached.clear();
+  }
 }
 
 function copy(flock: Flock) {
@@ -154,6 +259,54 @@ export async function openSettings(
   signal: AbortSignal,
   options: { cached?: boolean } = {},
 ) {
+  signal.throwIfAborted();
+  if (!options.cached) {
+    return openSettingsUncachedOrCached(stream, grant, signal, options);
+  }
+  let entry = inFlightCached.get(stream);
+  if (!entry) {
+    const controller = new AbortController();
+    let shared!: InFlightCached;
+    const promise = openSettingsUncachedOrCached(
+      stream,
+      grant,
+      controller.signal,
+      options,
+    ).finally(() => {
+      if (inFlightCached.get(stream) === shared) inFlightCached.delete(stream);
+    });
+    // Prevent unhandled rejection when all callers abort before the shared fetch settles.
+    promise.catch(() => {});
+    shared = {
+      controller,
+      waiters: 0,
+      promise,
+    };
+    inFlightCached.set(stream, shared);
+    entry = shared;
+  }
+  entry.waiters += 1;
+  let released = false;
+  const releaseWaiter = () => {
+    if (released) return;
+    released = true;
+    entry.waiters -= 1;
+    if (entry.waiters <= 0) {
+      entry.controller.abort();
+      if (inFlightCached.get(stream) === entry) inFlightCached.delete(stream);
+    }
+  };
+  const resolved = await awaitWithSignal(entry.promise, signal, releaseWaiter);
+  signal.throwIfAborted();
+  return { flock: copy(resolved.flock), client: resolved.client };
+}
+
+async function openSettingsUncachedOrCached(
+  stream: string,
+  grant: Grant,
+  signal: AbortSignal,
+  options: { cached?: boolean } = {},
+) {
   let lastToken: string | undefined;
   const trackedGrant: Grant = Object.assign(
     async () => {
@@ -178,6 +331,33 @@ export async function openSettings(
       await waitRetry(READ_RETRY_DELAYS_MS[attempt], signal);
     }
   }
+  const repoSession = workspaceRepoGetter?.();
+  if (
+    options.cached &&
+    repoSession &&
+    !repoSession.destroyed() &&
+    stream.startsWith(`${repoSession.workspaceId}:`)
+  ) {
+    const synced =
+      stream === `${repoSession.workspaceId}:meta`
+        ? await repoSession.syncMetaOnce(signal)
+        : await repoSession.syncFlockOnce(stream, signal);
+    signal.throwIfAborted();
+    if (synced.result.ok) {
+      return { flock: copy(synced.flock), client };
+    }
+    if (isStreamNotFoundError(synced.result.error)) {
+      throw new Error('not_found');
+    }
+    const code =
+      (
+        synced.result.error as
+          { streamsCode?: string; code?: string } | undefined
+      )?.streamsCode ??
+      (synced.result.error as { code?: string } | undefined)?.code ??
+      'sync_failed';
+    throw new Error(code);
+  }
   const cached = options.cached ? replicas.get(stream) : undefined;
   let preparedBootstrap: Awaited<ReturnType<typeof readCatalogRefresh>>;
   if (cached) {
@@ -195,8 +375,13 @@ export async function openSettings(
       }
       replicas.delete(stream);
     } catch (error) {
+      if (
+        signal.aborted ||
+        (error instanceof Error && error.message === 'rate_limited')
+      ) {
+        throw error;
+      }
       replicas.delete(stream);
-      if (signal.aborted) throw error;
     }
   }
   let data!: NonNullable<typeof preparedBootstrap>;
@@ -221,12 +406,15 @@ export async function openSettings(
         data = initial.result;
         break;
       }
-      if (
-        attempt >= READ_RETRY_DELAYS_MS.length ||
-        !retryableStreamResult(initial.result, signal, trackedGrant, lastToken)
-      )
-        throw new Error(initial.result.code);
-      await waitRetry(READ_RETRY_DELAYS_MS[attempt], signal);
+      const retryMs = retryDelayForStreamResult(
+        initial.result,
+        attempt,
+        signal,
+        trackedGrant,
+        lastToken,
+      );
+      if (retryMs === undefined) throw new Error(initial.result.code);
+      await waitRetry(retryMs, signal);
     }
   }
   const flock = new Flock(`lody-ios-settings-${crypto.randomUUID()}`);
@@ -372,7 +560,9 @@ export async function remoteSettings(
     throw new Error('invalid_setting');
   const { workspaceId, kind, edit } = request;
   const writing = !!edit;
-  const meta = await openSettings(`${workspaceId}:meta`, grant, signal);
+  const meta = await openSettings(`${workspaceId}:meta`, grant, signal, {
+    cached: true,
+  });
   const machines = settingsRows('machine', meta.flock);
   const owned = (id: string) => {
     const room = `machine-${id}`;
@@ -411,7 +601,7 @@ export async function remoteSettings(
       replica =
         kind === 'machine' && meta
           ? meta
-          : await openSettings(stream, grant, signal);
+          : await openSettings(stream, grant, signal, { cached: true });
     } catch (error) {
       if (
         !writing &&

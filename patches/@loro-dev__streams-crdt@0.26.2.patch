@@ -1,0 +1,132 @@
+diff --git a/dist/loro.js b/dist/loro.js
+index eeb8d36500f02ca737098f9eba1c7665213eea8f..a59966d26cf153f82896d038f79a1c049d7b49fa 100644
+--- a/dist/loro.js
++++ b/dist/loro.js
+@@ -183,6 +183,35 @@ const replicaUnresolved = /* @__PURE__ */ new WeakMap();
+ * const transport = new StreamsCrdt({ streamUrl, adapter, auth });
+ * ```
+ */
++// Lody fork: avoid loro-crdt fast-snapshot import panic (change_store.rs:
++// "counter should be continuous") when merging a FastSnapshot with differing
++// SSTable block boundaries onto a non-empty LoroDoc.
++function importSnapshotIntoDoc(doc, snapshot) {
++	const currentVersion = doc.oplogVersion();
++	try {
++		if (currentVersion.length() === 0) return doc.import(snapshot);
++		let isFastSnapshot = false;
++		try {
++			isFastSnapshot = decodeImportBlobMeta(snapshot, false).mode === "snapshot";
++		} catch {
++			isFastSnapshot = false;
++		}
++		if (!isFastSnapshot) return doc.import(snapshot);
++		let delta;
++		const tmp = LoroDoc.fromSnapshot(snapshot);
++		try {
++			if (!tmp.isShallow()) delta = tmp.export({
++				mode: "update",
++				from: currentVersion
++			});
++		} finally {
++			tmp.free?.();
++		}
++		return doc.import(delta ?? snapshot);
++	} finally {
++		currentVersion.free?.();
++	}
++}
+ function createLoroDocAdapter(doc) {
+ 	if (typeof doc.exportPendingUpdates !== "function" && !warnedMissingPendingObservation) {
+ 		warnedMissingPendingObservation = true;
+@@ -213,7 +242,7 @@ function createLoroDocAdapter(doc) {
+ 		applySnapshot: (snapshot) => {
+ 			assertDocAttached(doc);
+ 			refreshAppliedSpans(doc, tracker);
+-			const status = doc.import(snapshot);
++			const status = importSnapshotIntoDoc(doc, snapshot);
+ 			trackImportStatus(tracker, status);
+ 			return applyOutcome(versionFromSnapshotImport(snapshot, status, tracker), tracker);
+ 		},
+diff --git a/dist/shared-DEYJzRIl.js b/dist/shared-DEYJzRIl.js
+index 968ab22a795f5c7e70c67aeddafa632175699f4b..9722e053a90de3caae12f95ad0d51cb41400909d 100644
+--- a/dist/shared-DEYJzRIl.js
++++ b/dist/shared-DEYJzRIl.js
+@@ -1245,8 +1245,18 @@ var TransportSnapshotManager = class {
+ 			}
+ 		});
+ 	}
+-	async maybeUpload(state, readTriggered = false) {
+-		const config = this.getRunnableConfig(state);
++	// Lody fork: archive-triggered upload retains the normal snapshot safety gates.
++	async repair(state) {
++		if (this.uploadInFlight || state.status !== "joined" || state.awaitingInitialTail || state.initialSyncFailed) return false;
++		this.uploadInFlight = true;
++		try {
++			return await this.maybeUpload(state, false, true) === true;
++		} finally {
++			this.uploadInFlight = false;
++		}
++	}
++	async maybeUpload(state, readTriggered = false, force = false) {
++		const config = this.getRunnableConfig(state, 0n, force);
+ 		if (config == null) return;
+ 		const snapshotId = createDiagnosticId();
+ 		const workflowStartedAt = performance.now();
+@@ -1321,8 +1331,8 @@ var TransportSnapshotManager = class {
+ 				});
+ 				return;
+ 			}
+-			if (this.getRunnableConfig(state) == null) return;
+-			if (this.knownSnapshotOffset != null) {
++			if (this.getRunnableConfig(state, 0n, force) == null) return;
++			if (!force && this.knownSnapshotOffset != null) {
+ 				const knownBytes = parseSnapshotByteOffset(this.knownSnapshotOffset);
+ 				const tailBytes = parseSnapshotByteOffset(state.cursor.nextOffset);
+ 				const minBytes = readTriggered ? config.maxBytesSinceRemoteSnapshot : config.minBytesSinceRemoteSnapshot;
+@@ -1334,13 +1344,13 @@ var TransportSnapshotManager = class {
+ 			if (snapshotBytes == null) return;
+ 			await this.adapter.flushLocalExports?.();
+ 			const capture = await this.enqueueExclusive(() => {
+-				if (this.getRunnableConfig(state, snapshotBytes) == null || !this.isCursorComplete(state.cursor) || this.hasPendingLocal(state)) return void 0;
++				if (this.getRunnableConfig(state, snapshotBytes, force) == null || !this.isCursorComplete(state.cursor) || this.hasPendingLocal(state)) return void 0;
+ 				const currentVersion = this.adapter.getCurrentVersion?.();
+ 				if (currentVersion != null && this.adapter.mergeVersions != null && !jsonObjectEquals(this.adapter.mergeVersions(state.cursor.serverLowerBoundVersion, currentVersion), state.cursor.serverLowerBoundVersion)) return void 0;
+ 				const offset = state.cursor.nextOffset;
+ 				const tailBytes = parseSnapshotByteOffset(offset);
+ 				const minBytes = readTriggered || state.snapshot.observedForeignWriter ? config.maxBytesSinceRemoteSnapshot : config.minBytesSinceRemoteSnapshot;
+-				if (tailBytes == null || minBytes == null || tailBytes <= snapshotBytes || tailBytes - snapshotBytes < minBytes) return void 0;
++				if (tailBytes == null || (!force && (minBytes == null || tailBytes <= snapshotBytes || tailBytes - snapshotBytes < minBytes))) return void 0;
+ 				snapshotOffset = offset;
+ 				const startedAt = performance.now();
+ 				emit({
+@@ -1391,7 +1401,7 @@ var TransportSnapshotManager = class {
+ 				snapshotByteLength = bytes.byteLength;
+ 				return bytes;
+ 			});
+-			if (this.getRunnableConfig(state, snapshotBytes) == null || this.rejectedSnapshotBytes != null && encoded.byteLength >= this.rejectedSnapshotBytes) {
++			if (this.getRunnableConfig(state, snapshotBytes, force) == null || this.rejectedSnapshotBytes != null && encoded.byteLength >= this.rejectedSnapshotBytes) {
+ 				emit({
+ 					stage: "put",
+ 					outcome: "skipped",
+@@ -1402,6 +1412,7 @@ var TransportSnapshotManager = class {
+ 			putByteLength = encoded.byteLength;
+ 			await observe("put", () => this.putSnapshotAt(capture.offset, encoded, requestDiagnostics("put")));
+ 			this.noteSnapshot(capture.offset);
++			return true;
+ 		} catch (error) {
+ 			if (putByteLength != null && isPayloadTooLargeError(error)) this.rejectedSnapshotBytes = Math.min(putByteLength, this.rejectedSnapshotBytes ?? Infinity);
+ 			this.onUploadError?.(error);
+@@ -1412,11 +1423,11 @@ var TransportSnapshotManager = class {
+ 			});
+ 		}
+ 	}
+-	getRunnableConfig(state, snapshotBytes = 0n) {
++	getRunnableConfig(state, snapshotBytes = 0n, force = false) {
+ 		const config = this.config;
+ 		if (config == null || state.closed || !this.isCurrentState(state) || this.isWriteBlocked()) return;
+ 		if (state.status === "reconnecting" || state.status === "disconnected" || state.status === "error") return;
+-		if (state.snapshot.observedForeignWriter) {
++		if (!force && state.snapshot.observedForeignWriter) {
+ 			const tailBytes = parseSnapshotByteOffset(state.cursor.nextOffset);
+ 			if (config.maxBytesSinceRemoteSnapshot == null || tailBytes == null || tailBytes <= snapshotBytes || tailBytes - snapshotBytes < config.maxBytesSinceRemoteSnapshot) return;
+ 		}

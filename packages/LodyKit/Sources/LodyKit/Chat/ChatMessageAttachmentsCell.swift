@@ -49,10 +49,20 @@ final class ChatMessageAttachmentsCell: UICollectionViewCell, UIContextMenuInter
   var expanded = false
   var onToggle: (() -> Void)?
   var onPreview: ((ChatMessageAttachment, ChatImageCell?) -> Void)?
+  var onInspectAuthor: ((ChatMessageAuthor, UIView) -> Void)? {
+    get { author.onInspectAuthor }
+    set { author.onInspectAuthor = newValue }
+  }
+  var onOpenSourceSession: ((String) -> Void)? {
+    get { author.onOpenSourceSession }
+    set { author.onOpenSourceSession = newValue }
+  }
   private let toggle = UIButton(type: .system)
   /// The turn's sender header and avatar: attachments open the user's message like its bubble.
   private let author = ChatAuthorHeader()
   private lazy var accessibleAuthor = UIAccessibilityElement(accessibilityContainer: contentView)
+  private lazy var accessibleAuthorDetails = ChatAttachmentAccessibilityElement(accessibilityContainer: contentView)
+  private lazy var accessibleAuthorSource = ChatAttachmentAccessibilityElement(accessibilityContainer: contentView)
   private var hasAuthor = false
 
   /// The grid shares the bubble's column: right-aligned beside the avatar, at most a bubble wide.
@@ -207,7 +217,7 @@ final class ChatMessageAttachmentsCell: UICollectionViewCell, UIContextMenuInter
     let leading = right - CGFloat(usedColumns) * (tileWidth + Self.gap) + Self.gap
     let top: CGFloat = 6 + (hasAuthor ? ChatAuthorHeader.height : 0)
     author.layout(width: width, top: ChatRowPadding.content)
-    accessibleAuthor.accessibilityFrameInContainerSpace = author.label.frame.union(author.mark.frame)
+    accessibleAuthor.accessibilityFrameInContainerSpace = author.headerFrame
     for (index, tile) in tiles.enumerated() {
       tile.isHidden = index >= count
       tile.frame = CGRect(x: leading + CGFloat(index % columns) * (tileWidth + Self.gap),
@@ -237,6 +247,22 @@ final class ChatMessageAttachmentsCell: UICollectionViewCell, UIContextMenuInter
     accessibleToggle.accessibilityFrameInContainerSpace = toggle.frame
     accessibleToggle.activate = { [weak self] in self?.onToggle?() }
     var accessible: [Any] = hasAuthor ? [accessibleAuthor] : []
+    if !author.sourceButton.isHidden {
+      accessibleAuthorSource.accessibilityIdentifier = author.sourceButton.accessibilityIdentifier
+      accessibleAuthorSource.accessibilityLabel = author.sourceButton.accessibilityLabel
+      accessibleAuthorSource.accessibilityTraits = .button
+      accessibleAuthorSource.accessibilityFrameInContainerSpace = author.sourceButton.frame
+      accessibleAuthorSource.activate = { [weak self] in _ = self?.author.openSourceSession() }
+      accessible.append(accessibleAuthorSource)
+    }
+    if !author.agentAvatarButton.isHidden {
+      accessibleAuthorDetails.accessibilityIdentifier = author.agentAvatarButton.accessibilityIdentifier
+      accessibleAuthorDetails.accessibilityLabel = author.agentAvatarButton.accessibilityLabel
+      accessibleAuthorDetails.accessibilityTraits = .button
+      accessibleAuthorDetails.accessibilityFrameInContainerSpace = author.agentAvatarButton.frame
+      accessibleAuthorDetails.activate = { [weak self] in _ = self?.author.inspectAuthor() }
+      accessible.append(accessibleAuthorDetails)
+    }
     accessible += Array(accessibleTiles.prefix(count)) as [Any]
     if overflow { accessible.append(accessibleToggle) }
     contentView.accessibilityElements = accessible

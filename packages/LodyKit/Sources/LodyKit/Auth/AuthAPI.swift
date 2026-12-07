@@ -95,6 +95,8 @@ struct WorkspaceIconFile: Sendable {
 struct AuthFailure: LocalizedError {
   let message: String
   var expired = false
+  /// The server's error `code` (Better Auth `APIError`), when the reply carried one.
+  var code: String? = nil
 
   var errorDescription: String? { message }
 }
@@ -350,29 +352,39 @@ struct AuthAPI: Sendable {
   }
 
   func members(token: String, workspaceId: String) async throws -> [WorkspaceMember] {
-    guard workspaceId.range(of: #"^[A-Za-z0-9_-]{1,200}$"#, options: .regularExpression) != nil else {
-      throw AuthFailure(message: "Invalid workspace")
-    }
     var members: [String: WorkspaceMember] = [:]
+    for row in try await memberRows(token: token, workspaceId: workspaceId) {
+      let id = try Self.requiredString(row["userId"])
+      let user = try Self.record(row["user"] as Any)
+      guard user["id"] as? String == id else { throw AuthFailure(message: "Invalid member identity") }
+      members[id] = WorkspaceMember(
+        id: id, name: user["name"] as? String ?? "", image: Self.optionalHTTPS(user["image"]), role: row["role"] as? String
+      )
+    }
+    return members.values.sorted { $0.id < $1.id }
+  }
+
+  private func memberRows(token: String, workspaceId: String) async throws -> [[String: Any]] {
+    try Self.validateWorkspace(workspaceId)
+    var result: [[String: Any]] = []
     var offset = 0
     while offset < 10000 {
       try Task.checkCancellation()
       let page = try Self.record(await request("/organization/list-members?organizationId=\(workspaceId)&limit=100&offset=\(offset)", token: token))
       guard let rows = page["members"] as? [[String: Any]], rows.count <= 100,
             let total = page["total"] as? Int, (0...10000).contains(total) else { throw AuthFailure(message: "Invalid members") }
-      for row in rows {
-        let id = try Self.requiredString(row["userId"])
-        let user = try Self.record(row["user"] as Any)
-        guard user["id"] as? String == id else { throw AuthFailure(message: "Invalid member identity") }
-        members[id] = WorkspaceMember(
-          id: id, name: user["name"] as? String ?? "", image: Self.optionalHTTPS(user["image"]), role: row["role"] as? String
-        )
-      }
+      result += rows
       offset += rows.count
-      if offset >= total { return members.values.sorted { $0.id < $1.id } }
+      if offset >= total { return result }
       guard !rows.isEmpty else { throw AuthFailure(message: "Incomplete members") }
     }
     throw AuthFailure(message: "Too many members")
+  }
+
+  private static func validateWorkspace(_ id: String) throws {
+    guard id.range(of: #"^[A-Za-z0-9_-]{1,200}$"#, options: .regularExpression) != nil else {
+      throw AuthFailure(message: "Invalid workspace")
+    }
   }
 
   func signOut(token: String) async throws {
@@ -389,7 +401,10 @@ struct AuthAPI: Sendable {
     let value = try Self.json(data)
     if status == 401 { throw Self.expired }
     if !(200..<300).contains(status) {
-      throw AuthFailure(message: String.localizedStringWithFormat(String(localized: "auth.error.requestFailed", bundle: .lody), String(describing: status)))
+      throw AuthFailure(
+        message: String.localizedStringWithFormat(String(localized: "auth.error.requestFailed", bundle: .lody), String(describing: status)),
+        code: (value as? [String: Any])?["code"] as? String
+      )
     }
     return value
   }
@@ -437,5 +452,69 @@ struct AuthAPI: Sendable {
 
   private static func component(_ value: String) -> String {
     value.addingPercentEncoding(withAllowedCharacters: componentCharacters) ?? value
+  }
+}
+
+/// Web Settings › Members through the Better Auth organization endpoints; the server authorizes every write.
+extension AuthAPI {
+  func team(token: String, workspaceId: String) async throws -> WorkspaceTeam {
+    let members = try await memberRows(token: token, workspaceId: workspaceId).map { row in
+      let user = try Self.record(row["user"] as Any)
+      let userId = try Self.requiredString(row["userId"])
+      guard user["id"] as? String == userId else { throw AuthFailure(message: "Invalid member identity") }
+      return WorkspaceTeamMember(
+        id: try Self.requiredString(row["id"]), userId: userId, name: user["name"] as? String ?? "",
+        email: user["email"] as? String ?? "", image: Self.optionalHTTPS(user["image"]), role: row["role"] as? String ?? ""
+      )
+    }
+    guard let rows = try await request("/organization/list-invitations?organizationId=\(workspaceId)", token: token) as? [[String: Any]] else {
+      throw AuthFailure(message: String(localized: "auth.error.invalidResponse", bundle: .lody))
+    }
+    let invitations = try rows.map { row in
+      WorkspaceInvitation(
+        id: try Self.requiredString(row["id"]), email: try Self.requiredString(row["email"]),
+        role: row["role"] as? String ?? "member", status: row["status"] as? String ?? "",
+        expiresAt: (row["expiresAt"] as? String).flatMap(Self.date)
+      )
+    }
+    return WorkspaceTeam(members: members, invitations: invitations)
+  }
+
+  func invite(token: String, workspaceId: String, email: String, role: WorkspaceTeamRole) async throws -> WorkspaceInvitation {
+    try Self.validateWorkspace(workspaceId)
+    let row = try Self.record(await request("/organization/invite-member", token: token, body: [
+      "organizationId": workspaceId, "email": email, "role": role.rawValue,
+    ]))
+    return WorkspaceInvitation(
+      id: try Self.requiredString(row["id"]), email: row["email"] as? String ?? email, role: row["role"] as? String ?? role.rawValue,
+      status: row["status"] as? String ?? "pending", expiresAt: (row["expiresAt"] as? String).flatMap(Self.date)
+    )
+  }
+
+  func cancelInvitation(token: String, invitationId: String) async throws {
+    _ = try await request("/organization/cancel-invitation", token: token, body: ["invitationId": invitationId])
+  }
+
+  func updateRole(token: String, workspaceId: String, memberId: String, role: WorkspaceTeamRole) async throws {
+    try Self.validateWorkspace(workspaceId)
+    _ = try await request("/organization/update-member-role", token: token, body: [
+      "organizationId": workspaceId, "memberId": memberId, "role": role.rawValue,
+    ])
+  }
+
+  func removeMember(token: String, workspaceId: String, memberId: String) async throws {
+    try Self.validateWorkspace(workspaceId)
+    _ = try await request("/organization/remove-member", token: token, body: ["organizationId": workspaceId, "memberIdOrEmail": memberId])
+  }
+
+  func leave(token: String, workspaceId: String) async throws {
+    try Self.validateWorkspace(workspaceId)
+    _ = try await request("/organization/leave", token: token, body: ["organizationId": workspaceId])
+  }
+
+  private static func date(_ value: String) -> Date? {
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return formatter.date(from: value) ?? ISO8601DateFormatter().date(from: value)
   }
 }

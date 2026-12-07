@@ -284,16 +284,24 @@ export function registerProposals(ctx: RuntimeContext) {
     let role: StoredRole | undefined;
     let roleTarget: StoredRole['targets'][number] | undefined;
     if (named.agentRoleId) {
-      const { flock } = await openSettings(
-        `${workspaceId}:wf:workspace`,
-        scopedGrant,
-        AbortSignal.timeout(30000),
-      );
-      check();
-      role = readRole(
-        flock.get(['agentRole', named.agentRoleId]),
-        named.agentRoleId,
-      );
+      let roleRow: unknown;
+      const liveWorkspace =
+        state.workspace === workspaceId ? state.workspaceReplica : undefined;
+      if (liveWorkspace?.synced) {
+        roleRow = liveWorkspace.missing
+          ? undefined
+          : liveWorkspace.flock.get(['agentRole', named.agentRoleId]);
+      } else {
+        const { flock } = await openSettings(
+          `${workspaceId}:wf:workspace`,
+          scopedGrant,
+          AbortSignal.timeout(30000),
+          { cached: true },
+        );
+        check();
+        roleRow = flock.get(['agentRole', named.agentRoleId]);
+      }
+      role = readRole(roleRow, named.agentRoleId);
       if (!role || !readableRole(role, userId))
         throw new Error('schedule_target_unavailable');
       // A Role on several machines runs on the named one, else the conversation's; never guessed.

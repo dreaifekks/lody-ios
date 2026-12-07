@@ -101,9 +101,24 @@ struct SessionInfoBar: Equatable {
     var direct: Bool { self == .merge || self == .readyForReview }
   }
 
+  /// One row of the linked-PR list (web `SessionPullRequestLinkListItem`).
+  struct LinkItem: Equatable {
+    var url: String
+    var repository: String?
+    var number: Int?
+    /// The association, absent while the computer has not confirmed the link.
+    var pullRequest: SessionPullRequest?
+    /// `checking`, `unreadable` or `unsupported` for a pending link.
+    var reason: String?
+    var primary = false
+  }
+
   var repository = ""
   var branch = ""
   var pullRequest: SessionPullRequest?
+  /// Every PR the conversation holds, across repositories: the primary PR first, other
+  /// associations newest first, then links the computer has not confirmed, oldest first.
+  var links: [LinkItem] = []
   var added = 0
   var removed = 0
   var files: Int?
@@ -125,11 +140,28 @@ struct SessionInfoBar: Equatable {
     }
     self.repository = repository
     branch = session.branchName ?? ""
-    // The machine appends associations; the last one for this repository is the current PR
-    // (web `selectPrimarySessionPullRequest`).
-    pullRequest = repository.isEmpty
-      ? nil : session.pullRequests.last { $0.repository.lowercased() == repository.lowercased() }
+    // The machine appends associations; the last one for this repository is the current PR, and
+    // without one there the conversation's latest PR in any repository
+    // (web `resolveSessionPrimaryPullRequest`).
+    let primary = session.pullRequests.last { !repository.isEmpty && $0.repository.lowercased() == repository.lowercased() }
+      ?? session.pullRequests.last
+    pullRequest = primary
+    links = Self.links(session: session, primary: primary)
     actions = Self.actions(session: session, pullRequest: pullRequest, repository: repository, busy: busy)
+  }
+
+  static func links(session: SessionItem, primary: SessionPullRequest?) -> [LinkItem] {
+    func item(_ pr: SessionPullRequest) -> LinkItem {
+      LinkItem(
+        url: pr.url ?? "https://github.com/\(pr.repository)/pull/\(pr.number)", repository: pr.repository,
+        number: pr.number, pullRequest: pr, primary: pr == primary
+      )
+    }
+    let others = session.pullRequests.filter { $0 != primary }.reversed().map(item)
+    let pending = session.pullRequestLinks.map {
+      LinkItem(url: $0.url, repository: $0.repository, number: $0.number, reason: $0.reason)
+    }
+    return (primary.map { [item($0)] } ?? []) + others + pending
   }
 
   var hasDiff: Bool { files.map { $0 > 0 } ?? (added + removed > 0) }
@@ -204,10 +236,10 @@ struct SessionInfoBar: Equatable {
       return scoped(text("commitAndPush"))
     case .resolveConflicts:
       guard let pullRequest else { return "" }
-      return String(format: text("resolveConflicts"), repository, "#\(pullRequest.number)", pullRequestURL)
+      return String(format: text("resolveConflicts"), pullRequest.repository, "#\(pullRequest.number)", pullRequestURL)
     case .fixCi:
       guard let pullRequest else { return "" }
-      return String(format: text("fixCi"), repository, "#\(pullRequest.number)", pullRequestURL)
+      return String(format: text("fixCi"), pullRequest.repository, "#\(pullRequest.number)", pullRequestURL)
     case .readyForReview, .merge:
       return ""
     }

@@ -64,10 +64,12 @@ struct LodyListRow {
   var trailingSymbol: String = ""
   var trailingSymbolLabel: String = ""
   var valueSymbol: String = ""
-  /// Chat list second line (`ChatListView`): project name, whether it is a GitHub repository,
-  /// branch, and the latest pull request state (open / merged / closed / draft).
+  /// Chat list second line (`ChatListView`): project name (or localized "Chat" for project-less
+  /// conversations), whether it is a GitHub repository or plain chat, branch, and the latest pull
+  /// request state (open / merged / closed / draft).
   var place: String = ""
   var placeIsRepo: Bool = false
+  var placeIsChat: Bool = false
   var repository: String = ""
   var branch: String = ""
   var prStatus: String = ""

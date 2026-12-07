@@ -1,14 +1,21 @@
 import assert from 'node:assert/strict';
 import { gzipSync } from 'node:zlib';
-import { createHash } from 'node:crypto';
 import { test } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createRequire } from 'node:module';
 import { build } from 'esbuild';
 import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
+import {
+  createMemoryLocalStorage,
+  createMockRoostStreamsServer,
+  createRoostFrameProducer,
+} from '../helpers.mjs';
 
 const bundle = await build({
+  define: { LODY_MOBILE_STREAMS_WS: 'false' },
   stdin: {
     contents:
-      "export * from './files'; export * from './machine-rpc'; export * from './mentions'; export * from './roost-history'; export * from './upstream-roost-history'; export * from './handlers/sharing'; export { createAcceptedSessionInputs, createSessionInputStorage, buildPendingUserHistoryEntry } from './upstream-roost.js';",
+      "export * from './files'; export * from './machine-rpc'; export * from './mentions'; export * from './upstream-roost-history'; export * from './handlers/content'; export * from './handlers/context'; export * from './handlers/sharing';",
     resolveDir: new URL(
       '../../../../packages/cloud-runtime/src/runtime/',
       import.meta.url,
@@ -29,7 +36,7 @@ const bundle = await build({
         }));
         b.onLoad({ filter: /.*/, namespace: 'sharing-fixture' }, () => ({
           contents: `
-          export const createSharingRuntime = deps => async args => ({ history: await deps.history(args.sessionId, AbortSignal.timeout(1000)) });
+          export const createSharingRuntime = deps => async args => ({ history: await deps.history(args.sessionId, AbortSignal.timeout(5000)) });
         `,
         }));
       },
@@ -37,13 +44,33 @@ const bundle = await build({
     {
       name: 'streams',
       setup(b) {
+        const realStreams = fileURLToPath(
+          import.meta.resolve('@loro-dev/streams-client'),
+        );
+        b.onResolve({ filter: /^loro-crdt\/base64$/ }, () => ({
+          path: pathToFileURL(
+            createRequire(import.meta.url).resolve('loro-crdt/base64'),
+          ).href,
+          external: true,
+        }));
         b.onResolve({ filter: /^@loro-dev\/streams-client$/ }, () => ({
           path: 'mock',
           namespace: 'test',
         }));
         b.onLoad({ filter: /.*/, namespace: 'test' }, () => ({
-          contents:
-            'export class StreamsClient { constructor(args) { return new globalThis.__projectClient(args); } }',
+          contents: `
+            export * from ${JSON.stringify(realStreams)};
+            import { StreamsClient as RealStreamsClient } from ${JSON.stringify(realStreams)};
+            export class StreamsClient {
+              constructor(args) {
+                if (args && typeof args.url === 'string' && decodeURIComponent(args.url).includes(':sh:')) {
+                  return new RealStreamsClient(args);
+                }
+                return new globalThis.__projectClient(args);
+              }
+            }
+          `,
+          resolveDir: '/',
         }));
       },
     },
@@ -59,8 +86,8 @@ const ctx = () => ({
   getGrant: async () => ({
     token: 'synthetic',
     gatewayBaseUrl: 'https://example.invalid',
+    expiresIn: 3600,
   }),
-  getHistoryProof: async () => 'synthetic-proof',
   signal: AbortSignal.timeout(1000),
 });
 
@@ -148,382 +175,137 @@ test('sealed payloads round-trip and reject a foreign key id', async () => {
   );
 });
 
-test('Roost sends scoped read proofs and binds editing proofs to the exact RPC operation', async () => {
-  const calls = machine(async (method, params) => ({
-    result: {
-      type:
-        method === 'session/history-write'
-          ? 'session/history-write_response'
-          : 'session/history-read_response',
-      sessionId: params.sessionId,
-      success: true,
-      ...(params.operation ? { operation: params.operation } : {}),
-      result: { accepted: true },
-    },
-  }));
-  const minted = [];
-  const history = runtime.createRoostHistoryTransport({
-    ...ctx(),
-    sessionId: 's1',
-    getHistoryProof: async (intent) => {
-      minted.push(intent);
-      return intent.requestId
-        ? 'synthetic-write-proof'
-        : 'synthetic-read-proof';
-    },
-  });
-  await history.read({
-    kind: 'readLatestPage',
-    limit: 40,
-    withCheckpoint: true,
-  });
-  const operation = 'accept_input_and_dispatch';
-  const payload = { entry: { id: 'turn' } };
-  await history.write(operation, payload);
-  const [read, write] = calls;
-  assert.equal(read.method, 'session/history-read');
-  assert.equal(read.params.readProof, 'synthetic-read-proof');
-  const scope = { workspaceId: 'w', machineId: 'm', sessionId: 's1' };
-  assert.deepEqual(minted, [
-    scope,
-    {
-      ...scope,
-      requestId: write.id,
-      intentDigest: createHash('sha256')
-        .update(
-          JSON.stringify([
-            'lody-session-history-edit-v1',
-            write.id,
-            operation,
-            payload,
-          ]),
-        )
-        .digest('hex'),
-    },
-  ]);
-  assert.equal(write.method, 'session/history-write');
-  assert.deepEqual(write.params, {
-    sessionId: 's1',
-    operation,
-    payload,
-    writeProof: 'synthetic-write-proof',
-  });
-});
-
-test('Roost history rejects a foreign session response and does not replay writes', async () => {
-  const calls = machine(async () => ({
-    result: {
-      type: 'session/history-write_response',
-      sessionId: 'another-session',
-      operation: 'accept_input',
-      success: true,
-    },
-  }));
-  const history = runtime.createRoostHistoryTransport({
-    ...ctx(),
-    sessionId: 's1',
-  });
-  await assert.rejects(
-    history.write('accept_input', { entry: { id: 'turn' } }),
-    /invalid_history_response/,
+test('mobile Roost syncs directly over {workspaceId}:sh:{sessionId} with the workspace Streams grant', async (t) => {
+  const prevIdb = globalThis.indexedDB;
+  const prevRange = globalThis.IDBKeyRange;
+  const prevFetch = globalThis.fetch;
+  const prevWs = globalThis.WebSocket;
+  const prevStorage = Object.getOwnPropertyDescriptor(
+    globalThis,
+    'localStorage',
   );
-  assert.equal(calls.length, 1);
-});
-
-test('Roost history never retries a write after a transport failure', async () => {
-  const calls = machine(async () => {
-    throw new Error('lost_ack');
-  });
-  const history = runtime.createRoostHistoryTransport({
-    ...ctx(),
-    sessionId: 's1',
-  });
-  await assert.rejects(
-    history.write('accept_input', { entry: { id: 'turn' } }),
-    /lost_ack/,
-  );
-  assert.equal(calls.length, 1);
-});
-
-test('mobile Roost opens published history without a metadata hint or an owner reply', async (t) => {
   globalThis.indexedDB = new IDBFactory();
   globalThis.IDBKeyRange = IDBKeyRange;
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: createMemoryLocalStorage(),
+  });
+  const server = createMockRoostStreamsServer();
+  const producer = await createRoostFrameProducer('w', 's1', 1);
+  server.appendItems(
+    await producer.acceptTurn({
+      id: 'u-1',
+      role: 'user',
+      timestamp: '2026-01-01T00:00:00Z',
+      status: 'completed',
+      items: [{ itemId: 't-1', type: 'text', text: 'hello streams' }],
+    }),
+  );
+  globalThis.fetch = server.fetch;
+  globalThis.WebSocket = undefined;
   const controller = new AbortController();
-  machine(async () => new Promise(() => {}));
-  const binding = { generation: 'root', ownerPublicKey: 'A'.repeat(43) };
-  const streamUrl = `https://example.invalid/ds/lody-rh/${encodeURIComponent(
-    `w:rh:m:s1:${binding.ownerPublicKey}:root`,
-  )}`;
-  t.mock.method(globalThis, 'fetch', async (input, init) => {
-    const url = new URL(input instanceof Request ? input.url : input);
-    assert.equal(url.origin + url.pathname, streamUrl);
-    const headers = { 'content-type': 'application/octet-stream' };
-    if ((init?.method ?? input.method) === 'HEAD')
-      return new Response(null, {
-        headers: { ...headers, 'stream-next-offset': '0' },
-      });
-    if (url.searchParams.get('direction') === 'backward')
-      return new Response(Uint8Array.of(1), {
-        headers: {
-          'content-type': 'application/vnd.loro-streams.frames',
-          'stream-prev-offset': '0'.repeat(20),
-          'stream-end-offset': '0'.repeat(20),
-          'stream-at-start': 'true',
-          'stream-at-retained-start': 'true',
-        },
-      });
-    if (url.searchParams.has('live')) {
-      const signal = init?.signal ?? input.signal;
-      signal.throwIfAborted();
-      return new Promise((_resolve, reject) => {
-        signal.addEventListener('abort', () => reject(signal.reason), {
-          once: true,
-        });
-      });
-    }
-    return new Response(null, {
-      status: 204,
-      headers: {
-        ...headers,
-        'stream-next-offset': '0',
-        'stream-up-to-date': 'true',
-      },
-    });
-  });
   let status;
-  const reader = runtime.createUpstreamRoostHistory({
-    ...ctx(),
-    sessionId: 's1',
-    signal: controller.signal,
-    cloud: { metadata: () => undefined, observe: () => () => {} },
-    onHistorySync: (next) => (status = next),
-    getHistoryProof: async (intent) => {
-      assert.deepEqual(intent, {
-        workspaceId: 'w',
-        machineId: 'm',
-        sessionId: 's1',
-        cloudHistory: true,
-      });
-      return {
-        state: 'published',
-        newerVersionPending: false,
-        binding,
-        streamUrl,
-        token: 'synthetic-read-grant',
-        expiresIn: 60,
-      };
-    },
-  });
-  try {
-    assert.deepEqual((await reader.latest()).turns, []);
-    assert.equal(status.source, 'streams');
-  } finally {
+  t.after(async () => {
     controller.abort();
-  }
-});
-
-test('mobile Roost fences a pending grant on close and never follows a refusal to the machine', async (t) => {
-  for (const closing of [false, true]) {
-    await t.test(closing ? 'session closes' : 'Streams refuses', async () => {
-      globalThis.indexedDB = new IDBFactory();
-      globalThis.IDBKeyRange = IDBKeyRange;
-      const controller = new AbortController();
-      const reader = runtime.createUpstreamRoostHistory({
-        ...ctx(),
-        sessionId: 's1',
-        signal: controller.signal,
-        cloud: { metadata: () => undefined, observe: () => () => {} },
-        getHistoryProof: async (intent) => {
-          assert.equal(intent.cloudHistory, true);
-          if (closing) controller.abort();
-          return { status: 403 };
-        },
-      });
-      try {
-        await assert.rejects(
-          reader.latest(),
-          closing ? { name: 'AbortError' } : { status: 403 },
-        );
-      } finally {
-        controller.abort();
-      }
-    });
-  }
-});
-
-test('mobile Roost uses an admitted owner during a published Streams grant outage on older WebViews', async (t) => {
-  const nativeResolvers = Object.getOwnPropertyDescriptor(
-    Promise,
-    'withResolvers',
-  );
-  delete Promise.withResolvers;
-  t.after(() => {
-    if (nativeResolvers)
-      Object.defineProperty(Promise, 'withResolvers', nativeResolvers);
+    server.closeSse();
+    await runtime.suspendAllMobileRoostReplicas();
+    await producer.close();
+    globalThis.indexedDB = prevIdb;
+    globalThis.IDBKeyRange = prevRange;
+    globalThis.fetch = prevFetch;
+    globalThis.WebSocket = prevWs;
+    if (prevStorage)
+      Object.defineProperty(globalThis, 'localStorage', prevStorage);
+    else delete globalThis.localStorage;
   });
-  for (const { allowed, grant } of [
-    { allowed: true, grant: { status: 503 } },
-    { allowed: true, grant: { failure: 'transport' } },
-    { allowed: false, grant: { status: 503 } },
-  ]) {
-    const mode = 'status' in grant ? `HTTP ${grant.status}` : 'host transport';
-    await t.test(
-      `${mode}, owner ${allowed ? 'admits' : 'refuses'}`,
-      async () => {
-        globalThis.indexedDB = new IDBFactory();
-        globalThis.IDBKeyRange = IDBKeyRange;
-        const controller = new AbortController();
-        const turn = {
-          id: 'owner-turn',
-          role: 'user',
-          timestamp: '2026-01-01',
-        };
-        const scope = { workspaceId: 'w', machineId: 'm', sessionId: 's1' };
-        machine(async (_method, params) => {
-          assert.equal(params.readProof, 'synthetic-owner-proof');
-          if (!allowed)
-            return { error: { code: 'session_history_read_denied' } };
-          return {
-            result: {
-              type: 'session/history-read_response',
-              sessionId: scope.sessionId,
-              success: true,
-              historyRevision: 1,
-              historyCount: 1,
-              result:
-                params.query.kind === 'count'
-                  ? 1
-                  : {
-                      startPosition: 0,
-                      totalCount: 1,
-                      rows: [{ position: 0, state: 'ready', turnId: turn.id }],
-                      hasMoreOlder: false,
-                      cursor: null,
-                    },
-              pageTurns: [turn],
-            },
-          };
-        });
-        let status;
-        const reader = runtime.createUpstreamRoostHistory({
-          ...ctx(),
-          sessionId: scope.sessionId,
-          signal: controller.signal,
-          cloud: {
-            metadata: () => ({
-              roostCloudGeneration: 'root',
-              roostCloudAuthor: 'A'.repeat(43),
-            }),
-            observe: () => () => {},
-          },
-          getHistoryProof: async (intent) => {
-            if (intent.cloudHistory) {
-              assert.deepEqual(intent, { ...scope, cloudHistory: true });
-              return grant;
-            }
-            assert.deepEqual(intent, scope);
-            return 'synthetic-owner-proof';
-          },
-          onHistorySync: (next) => (status = next),
-        });
-        try {
-          if (allowed) {
-            assert.deepEqual((await reader.latest()).turns, [turn]);
-            assert.deepEqual(status, {
-              source: 'machine',
-              phase: 'retrying',
-              ...(grant.status && { httpStatus: grant.status }),
-            });
-          } else {
-            await assert.rejects(
-              reader.latest(),
-              /session_history_read_denied/,
-            );
-            assert.equal(status.source, 'streams');
-          }
-        } finally {
-          controller.abort();
-        }
-      },
-    );
-  }
-});
 
-test('Roost history rejects an encrypted response for another owner', async () => {
-  let pending;
-  globalThis.__projectClient = class {
-    async create() {
-      return { ok: true };
-    }
-    async append({ part }) {
-      const request = JSON.parse(part.body);
-      pending = {
-        id: request.id,
-        result: await runtime.sealPayload('s2', {
-          type: 'session/history-read_response',
-          sessionId: 's1',
-          success: true,
-        }),
-      };
-      return { ok: true };
-    }
-    async readOnce() {
-      return {
-        ok: true,
-        result: {
-          nextOffset: '1',
-          payload: {
-            body: new TextEncoder().encode(JSON.stringify([pending])),
-          },
-        },
-      };
-    }
-  };
-  const history = runtime.createRoostHistoryTransport({
-    ...ctx(),
+  const reader = runtime.createUpstreamRoostHistory({
+    accountId: 'user-1',
+    workspaceId: 'w',
     sessionId: 's1',
+    getGrant: ctx().getGrant,
+    signal: controller.signal,
+    onHistorySync: (next) => (status = next),
   });
-  await assert.rejects(
-    history.read({ kind: 'readAll' }),
-    /invalid_history_envelope/,
+  const latest = await reader.latest();
+  assert.equal(latest.turns.length, 1);
+  assert.equal(latest.turns[0].id, 'u-1');
+  assert.equal(latest.turns[0].items[0].text, 'hello streams');
+  assert.equal(status.source, 'streams');
+  assert.ok(
+    server.requestedUrls.every((req) =>
+      req.url.includes('/ds/lody/w%3Ash%3As1'),
+    ),
+    'All Roost requests must target bucket lody stream {workspaceId}:sh:{sessionId}',
+  );
+  assert.ok(
+    server.requestedUrls.every((req) => !req.url.includes('lody-rh')),
+    'Legacy lody-rh bucket must never be requested',
   );
 });
 
-test('Roost history rejects a reply after the workspace lease changes', async () => {
-  let current = true;
-  machine(async () => {
-    current = false;
-    return {
-      result: {
-        type: 'session/history-read_response',
-        sessionId: 's1',
-        success: true,
-        result: [],
-      },
-    };
+test('sharing a Roost session reads the complete Streams snapshot without invoking historyToken', async (t) => {
+  const prevIdb = globalThis.indexedDB;
+  const prevRange = globalThis.IDBKeyRange;
+  const prevFetch = globalThis.fetch;
+  const prevWs = globalThis.WebSocket;
+  const prevStorage = Object.getOwnPropertyDescriptor(
+    globalThis,
+    'localStorage',
+  );
+  globalThis.indexedDB = new IDBFactory();
+  globalThis.IDBKeyRange = IDBKeyRange;
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: createMemoryLocalStorage(),
   });
-  const history = runtime.createRoostHistoryTransport({
-    ...ctx(),
-    sessionId: 's1',
-    isCurrent: () => current,
+  const server = createMockRoostStreamsServer();
+  const producer = await createRoostFrameProducer('w', 's1', 2);
+  server.appendItems(
+    await producer.acceptTurn({
+      id: 'turn-1',
+      role: 'user',
+      timestamp: '2026-01-01T00:00:00Z',
+      status: 'completed',
+      items: [{ itemId: 't-1', type: 'text', text: 'first' }],
+    }),
+  );
+  server.appendItems(
+    await producer.acceptTurn({
+      id: 'turn-2',
+      role: 'assistant',
+      timestamp: '2026-01-01T00:00:01Z',
+      finished: true,
+      items: [{ itemId: 'a-1', type: 'text', text: 'second' }],
+    }),
+  );
+  globalThis.fetch = server.fetch;
+  globalThis.WebSocket = undefined;
+  const controller = new AbortController();
+  t.after(async () => {
+    controller.abort();
+    server.closeSse();
+    await runtime.suspendAllMobileRoostReplicas();
+    await producer.close();
+    globalThis.indexedDB = prevIdb;
+    globalThis.IDBKeyRange = prevRange;
+    globalThis.fetch = prevFetch;
+    globalThis.WebSocket = prevWs;
+    if (prevStorage)
+      Object.defineProperty(globalThis, 'localStorage', prevStorage);
+    else delete globalThis.localStorage;
   });
-  await assert.rejects(history.read({ kind: 'readAll' }), /workspace_changed/);
-});
 
-test('sharing a Roost session reads an authoritative owner snapshot', async () => {
-  const history = [
-    { id: 'turn', role: 'user', timestamp: '2026-01-01', items: [] },
-  ];
-  const calls = machine(async (_method, params) => ({
-    result: {
-      type: 'session/history-read_response',
-      sessionId: params.sessionId,
-      success: true,
-      historyRevision: 1,
-      historyCount: history.length,
-      result: params.query.kind === 'count' ? history.length : history,
-    },
-  }));
+  // Open a live reader first so sharing exercises shared ref-counted replica reuse.
+  const reader = runtime.createUpstreamRoostHistory({
+    accountId: 'user-1',
+    workspaceId: 'w',
+    sessionId: 's1',
+    getGrant: ctx().getGrant,
+    signal: controller.signal,
+  });
+  await reader.latest();
+
   const handlers = new Map();
   const flock = {
     get: (key) =>
@@ -533,6 +315,7 @@ test('sharing a Roost session reads an authoritative owner snapshot', async () =
   runtime.registerSharing({
     state: {
       workspace: 'w',
+      userId: 'user-1',
       unhealthy: new Set(),
       metaReplica: { flock },
       catalogs: new Map(),
@@ -540,191 +323,111 @@ test('sharing a Roost session reads an authoritative owner snapshot', async () =
     channel: { handle: (name, fn) => handlers.set(name, fn), emit() {} },
     getGrant: ctx().getGrant,
     observeMeta: () => () => {},
-    broker: (operation, { intent }) => {
-      assert.equal(operation, 'historyToken');
-      if (intent.cloudHistory) return { state: 'pending' };
-      return ctx().getHistoryProof(intent);
+    broker: () => {
+      throw new Error(
+        'historyToken broker must not be called for Roost sharing',
+      );
     },
   });
   const result = await handlers.get('sessionSharing')({
     workspaceId: 'w',
     sessionId: 's1',
   });
-  assert.deepEqual(result.history, history);
-  assert.equal(calls.at(-1).method, 'session/history-read');
-  assert.equal(calls.at(-1).params.query.kind, 'readAll');
+  assert.deepEqual(
+    result.history.map((turn) => turn.id),
+    ['turn-1', 'turn-2'],
+  );
 });
 
-test('upstream Roost reader rejects page bodies that do not match the directory', async () => {
+test('mobile Roost isolates IndexedDB history and localStorage device identity per account', async (t) => {
+  const prevIdb = globalThis.indexedDB;
+  const prevRange = globalThis.IDBKeyRange;
+  const prevFetch = globalThis.fetch;
+  const prevWs = globalThis.WebSocket;
+  const prevStorage = Object.getOwnPropertyDescriptor(
+    globalThis,
+    'localStorage',
+  );
   globalThis.indexedDB = new IDBFactory();
   globalThis.IDBKeyRange = IDBKeyRange;
-  const controller = new AbortController();
-  machine(async () => ({
-    result: {
-      type: 'session/history-read_response',
-      sessionId: 's1',
-      success: true,
-      historyRevision: 1,
-      historyCount: 1,
-      result: {
-        checkpoint: 'c1',
-        startPosition: 0,
-        totalCount: 1,
-        rows: [{ position: 0, state: 'ready', turnId: 'one' }],
-        hasMoreOlder: false,
-        cursor: null,
-      },
-      pageTurns: [{ id: 'other', role: 'user', timestamp: '2026-01-01' }],
-    },
-  }));
-  const options = { ...ctx(), sessionId: 's1', signal: controller.signal };
-  const reader = await runtime.createUpstreamRoostHistory({
-    ...options,
-    getGrant: options.getGrant,
+  const storage = createMemoryLocalStorage();
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: storage,
   });
-  try {
-    await assert.rejects(reader.latest(), /disagree/);
-  } finally {
-    controller.abort();
-  }
-});
+  const server = createMockRoostStreamsServer();
+  const producer = await createRoostFrameProducer('w', 's1', 3);
+  server.appendItems(
+    await producer.acceptTurn({
+      id: 'cached-turn',
+      role: 'user',
+      timestamp: '2026-01-01T00:00:00Z',
+      status: 'completed',
+      items: [{ itemId: 't-1', type: 'text', text: 'cached' }],
+    }),
+  );
+  globalThis.fetch = server.fetch;
+  globalThis.WebSocket = undefined;
+  const firstController = new AbortController();
+  const secondController = new AbortController();
+  const foreignController = new AbortController();
+  t.after(async () => {
+    firstController.abort();
+    secondController.abort();
+    foreignController.abort();
+    server.closeSse();
+    await runtime.suspendAllMobileRoostReplicas();
+    await producer.close();
+    globalThis.indexedDB = prevIdb;
+    globalThis.IDBKeyRange = prevRange;
+    globalThis.fetch = prevFetch;
+    globalThis.WebSocket = prevWs;
+    if (prevStorage)
+      Object.defineProperty(globalThis, 'localStorage', prevStorage);
+    else delete globalThis.localStorage;
+  });
 
-test('upstream Roost reader rejects older pages from a different checkpoint', async () => {
-  globalThis.indexedDB = new IDBFactory();
-  globalThis.IDBKeyRange = IDBKeyRange;
-  const controller = new AbortController();
-  machine(async (_method, params) => {
-    const latest = params.query.kind === 'readLatestPage';
-    const id = latest ? 'new' : 'old';
-    const position = latest ? 1 : 0;
-    return {
-      result: {
-        type: 'session/history-read_response',
-        sessionId: 's1',
-        success: true,
-        historyRevision: 1,
-        historyCount: 2,
-        result: {
-          checkpoint: latest ? 'c1' : 'c2',
-          startPosition: position,
-          totalCount: 2,
-          rows: [{ position, state: 'ready', turnId: id }],
-          hasMoreOlder: latest,
-          cursor: latest ? 'older' : null,
-        },
-        pageTurns: [{ id, role: 'user', timestamp: '2026-01-01' }],
-      },
-    };
+  const first = runtime.createUpstreamRoostHistory({
+    accountId: 'account-a',
+    workspaceId: 'w',
+    sessionId: 's1',
+    getGrant: ctx().getGrant,
+    signal: firstController.signal,
   });
-  const options = { ...ctx(), sessionId: 's1', signal: controller.signal };
-  const reader = await runtime.createUpstreamRoostHistory({
-    ...options,
-    getGrant: options.getGrant,
-  });
-  try {
-    const latest = await reader.latest();
-    await assert.rejects(
-      reader.older(latest),
-      /history_observation_superseded/,
-    );
-  } finally {
-    controller.abort();
-  }
-});
+  assert.equal((await first.latest()).turns[0].id, 'cached-turn');
+  const backwardCountAfterFirst = server.backwardRequests.length;
+  assert.ok(backwardCountAfterFirst >= 1);
+  firstController.abort();
+  await runtime.suspendAllMobileRoostReplicas();
 
-test(
-  'upstream Roost cache restores the observed page and resumes at its checkpoint within the same account',
-  { timeout: 5000 },
-  async () => {
-    globalThis.indexedDB = new IDBFactory();
-    globalThis.IDBKeyRange = IDBKeyRange;
-    const firstController = new AbortController();
-    const secondController = new AbortController();
-    const foreignController = new AbortController();
-    let watchStarted;
-    const watching = new Promise((resolve) => {
-      watchStarted = resolve;
-    });
-    let online = true;
-    const calls = [];
-    machine(
-      async (method, { query }) => {
-        assert.notEqual(method, 'session/history-write');
-        calls.push(query);
-        if (!online) throw new Error('owner_offline');
-        return {
-          result: {
-            type: 'session/history-read_response',
-            sessionId: 's1',
-            success: true,
-            historyRevision: 1,
-            historyCount: 1,
-            result: {
-              checkpoint: 'c1',
-              startPosition: 0,
-              totalCount: 1,
-              rows: [{ position: 0, state: 'ready', turnId: 'turn' }],
-              hasMoreOlder: false,
-              cursor: null,
-            },
-            pageTurns: [
-              {
-                id: 'turn',
-                role: 'user',
-                timestamp: '2026-01-01',
-                items: [{ type: 'text', text: 'cached' }],
-              },
-            ],
-          },
-        };
-      },
-      async function* ({ readProof, subscription }, signal) {
-        assert.equal(readProof, 'synthetic-proof');
-        if (!online) watchStarted(subscription);
-        await new Promise((resolve) => {
-          if (signal.aborted) resolve();
-          else signal.addEventListener('abort', resolve, { once: true });
-        });
-      },
-    );
-    const options = {
-      accountId: 'account-a',
-      workspaceId: 'w',
-      machineId: 'm',
-      sessionId: 's1',
-      getGrant: ctx().getGrant,
-      incremental: true,
-      live: true,
-      getHistoryProof: ctx().getHistoryProof,
-    };
-    try {
-      const first = await runtime.createUpstreamRoostHistory({
-        ...options,
-        signal: firstController.signal,
-      });
-      assert.equal((await first.latest()).turns[0].items[0].text, 'cached');
-      firstController.abort();
-      online = false;
-      const second = await runtime.createUpstreamRoostHistory({
-        ...options,
-        signal: secondController.signal,
-      });
-      assert.equal((await second.latest()).turns[0].items[0].text, 'cached');
-      assert.equal((await watching).checkpoint, 'c1');
-      const foreign = await runtime.createUpstreamRoostHistory({
-        ...options,
-        accountId: 'account-b',
-        signal: foreignController.signal,
-      });
-      await assert.rejects(foreign.latest(), /owner_offline/);
-      assert.ok(calls.every((query) => query.kind === 'readLatestPage'));
-    } finally {
-      firstController.abort();
-      secondController.abort();
-      foreignController.abort();
-    }
-  },
-);
+  // Warm reopen under the same account reuses persisted IndexedDB history without re-fetching backward pages.
+  const second = runtime.createUpstreamRoostHistory({
+    accountId: 'account-a',
+    workspaceId: 'w',
+    sessionId: 's1',
+    getGrant: ctx().getGrant,
+    signal: secondController.signal,
+  });
+  assert.equal((await second.latest()).turns[0].id, 'cached-turn');
+  assert.equal(server.backwardRequests.length, backwardCountAfterFirst);
+
+  // A 403 refusal fails closed on a foreign account and never leaks account-a's cached data.
+  server.setRefuseStatus(403);
+  const foreign = runtime.createUpstreamRoostHistory({
+    accountId: 'account-b',
+    workspaceId: 'w',
+    sessionId: 's1',
+    getGrant: ctx().getGrant,
+    signal: foreignController.signal,
+  });
+  await assert.rejects(foreign.latest());
+  assert.ok(storage.getItem('lody:roost-device-identity-v1:account-a'));
+  assert.ok(storage.getItem('lody:roost-device-identity-v1:account-b'));
+  assert.notEqual(
+    storage.getItem('lody:roost-device-identity-v1:account-a'),
+    storage.getItem('lody:roost-device-identity-v1:account-b'),
+  );
+});
 
 test('turnDiff decodes the requested historical gzip snapshots', async () => {
   const gz = (text) => ({
@@ -1293,167 +996,135 @@ test('workspace changes distinguish unavailable, rejected and successfully empty
     files: [],
   });
 });
-
-test('the upstream input coordinator restores immutable inputs in session order', async () => {
-  const previousIndexedDB = globalThis.indexedDB,
-    previousKeyRange = globalThis.IDBKeyRange;
-  globalThis.indexedDB = new IDBFactory();
-  globalThis.IDBKeyRange = IDBKeyRange;
-  const storage = runtime.createSessionInputStorage('account', 'workspace');
-  const controller = new AbortController();
-  const calls = [];
-  let complete;
-  const finished = new Promise((resolve) => {
-    complete = resolve;
+test('readFile handler succeeds when unrelated machines are unhealthy or target machineReplicas is absent', async () => {
+  const calls = machine(async (method, params) => {
+    assert.equal(method, 'file/preview');
+    return {
+      result: {
+        status: 'ok',
+        v: 3,
+        path: params.path,
+        kind: 'text',
+        content: { encoding: 'utf8-plain', text: '# ok\n', rawBytes: 5 },
+        sizeBytes: 5,
+      },
+    };
   });
-  const remove = storage.remove;
-  storage.remove = async (id) => {
-    await remove(id);
-    if (id === 'second') complete();
+  const makeContext = ({
+    metaReplica = { flock: { get: () => undefined, scan: () => [] } },
+    unhealthy = new Set(),
+    machineReplicas = new Map(),
+    sessions = [
+      {
+        id: 's1',
+        machineId: 'm-target',
+        projectId: 'm-target:local:proj-1',
+      },
+    ],
+  } = {}) => {
+    const handlers = new Map();
+    const runtimeCtx = {
+      state: {
+        workspace: 'w',
+        userId: 'u1',
+        workspaceReadOnly: false,
+        metaReplica,
+        presence: {},
+        knownProjects: [],
+        machineReplicas,
+        catalogs: new Map([
+          ['meta', { projects: [], sessions, machineIds: ['m-target'] }],
+        ]),
+        unhealthy,
+        workspaceReplica: undefined,
+        pinSections: { sections: [], loaded: false },
+      },
+      channel: { handle: (name, fn) => handlers.set(name, fn), emit() {} },
+      getGrant: ctx().getGrant,
+    };
+    runtime.registerContent(runtimeCtx);
+    return { runtimeCtx, handlers };
   };
-  const send = (id) => ({
-    id,
-    sessionId: 'session',
-    workspaceId: 'workspace',
-    targetMachineId: 'machine',
-    historyBackend: 'roost',
-    entry: {
-      ...runtime.buildPendingUserHistoryEntry({
-        userId: 'u',
-        timestamp: '2026-01-01T00:00:00Z',
-        inputBlocks: [{ type: 'text', text: id }],
-        inputConfig: { cliType: 'builtin', agentType: 'codex' },
-      }),
-      id,
-    },
-    delivery: { kind: 'dispatch' },
-    attachments: [],
-  });
-  const first = send('first'),
-    second = send('second');
-  await storage.save(first);
-  await storage.patch('first', { state: 'unknown' });
-  await storage.save(second);
-  const owner = runtime.createAcceptedSessionInputs({
-    storage,
-    paused: true,
-    resources: { run: (work, signal) => work(signal ?? controller.signal) },
-    lock: async (_session, _signal, work) => work(),
-    lookup: async (input) => {
-      calls.push(['lookup', input.id, input.entry]);
-      return { status: 'unobserved' };
-    },
-    write: async (input) => {
-      calls.push(['write', input.id, input.entry]);
-      return {
-        status: 'accepted',
-        turnId: input.id,
-        active: true,
-        dispatchHandled: true,
-      };
-    },
-    deliver: async (input) => {
-      calls.push(['deliver', input.id]);
-    },
-    visible: async () => true,
-    unknownMessage: () => 'unknown',
-  });
-  try {
-    await owner.resume();
-    await finished;
-    assert.deepEqual(
-      calls.map(([kind, id]) => [kind, id]),
-      [
-        ['lookup', 'first'],
-        ['write', 'first'],
-        ['deliver', 'first'],
-        ['write', 'second'],
-        ['deliver', 'second'],
-      ],
+
+  // (a) An unrelated offline/reconnecting machine in state.unhealthy does not break readFile.
+  {
+    const { handlers } = makeContext({
+      unhealthy: new Set(['m-unrelated']),
+      machineReplicas: new Map([['m-target', {}]]),
+    });
+    const result = await handlers.get('readFile')({
+      sessionId: 's1',
+      path: 'README.md',
+    });
+    assert.deepEqual(result, {
+      status: 'ok',
+      path: 'README.md',
+      kind: 'text',
+      text: '# ok\n',
+      bytes: 5,
+    });
+  }
+
+  // (b) A session whose machine has no entry in state.machineReplicas (e.g. :mf not ready or not_found) still calls readFile.
+  {
+    const { handlers } = makeContext({
+      unhealthy: new Set(['m-target', 'm-other']),
+      machineReplicas: new Map(),
+    });
+    const result = await handlers.get('readFile')({
+      sessionId: 's1',
+      path: 'docs/guide.md',
+    });
+    assert.deepEqual(result, {
+      status: 'ok',
+      path: 'docs/guide.md',
+      kind: 'text',
+      text: '# ok\n',
+      bytes: 5,
+    });
+  }
+
+  assert.equal(calls.length, 2);
+
+  // (c) meta unhealthy, missing metaReplica, unknown session, missing machineId, or invalid path still fail properly.
+  {
+    const { runtimeCtx } = makeContext({ unhealthy: new Set(['meta']) });
+    assert.throws(
+      () => runtime.machineFor(runtimeCtx, 's1', 'README.md'),
+      /metadata_not_ready/,
     );
-    assert.deepEqual(calls[0][2], first.entry);
-    assert.deepEqual(calls[1][2], first.entry);
-    assert.deepEqual(await storage.list(), []);
-  } finally {
-    controller.abort();
-    await owner.dispose();
-    globalThis.indexedDB = previousIndexedDB;
-    globalThis.IDBKeyRange = previousKeyRange;
+  }
+  {
+    const { runtimeCtx } = makeContext({ metaReplica: null });
+    assert.throws(
+      () => runtime.machineFor(runtimeCtx, 's1', 'README.md'),
+      /metadata_not_ready/,
+    );
+  }
+  {
+    const { runtimeCtx } = makeContext();
+    assert.throws(
+      () => runtime.machineFor(runtimeCtx, 'unknown-session', 'README.md'),
+      /machine_unavailable/,
+    );
+  }
+  {
+    const { runtimeCtx } = makeContext({
+      sessions: [{ id: 's-no-machine', machineId: '', projectId: 'p' }],
+    });
+    assert.throws(
+      () => runtime.machineFor(runtimeCtx, 's-no-machine', 'README.md'),
+      /machine_unavailable/,
+    );
+  }
+  {
+    const { runtimeCtx } = makeContext();
+    assert.throws(
+      () => runtime.machineFor(runtimeCtx, 's1', 'bad\0path.md'),
+      /invalid_path/,
+    );
   }
 });
-
-for (const deliveryStarted of [false, true]) {
-  test(`upstream restores a guide with its delivery fence ${deliveryStarted}`, async () => {
-    const previousIndexedDB = globalThis.indexedDB,
-      previousKeyRange = globalThis.IDBKeyRange;
-    globalThis.indexedDB = new IDBFactory();
-    globalThis.IDBKeyRange = IDBKeyRange;
-    const storage = runtime.createSessionInputStorage('account', 'workspace');
-    const controller = new AbortController();
-    let complete;
-    const finished = new Promise((resolve) => {
-      complete = resolve;
-    });
-    const remove = storage.remove;
-    storage.remove = async (id) => {
-      await remove(id);
-      complete();
-    };
-    const entry = {
-      ...runtime.buildPendingUserHistoryEntry({
-        userId: 'u',
-        timestamp: '2026-01-01T00:00:00Z',
-        inputBlocks: [{ type: 'text', text: 'guide' }],
-        status: 'pending_apply',
-        inputConfig: { cliType: 'builtin', agentType: 'codex' },
-      }),
-      id: 'guide',
-    };
-    await storage.save({
-      id: 'guide',
-      sessionId: 'session',
-      workspaceId: 'workspace',
-      targetMachineId: 'machine',
-      historyBackend: 'roost',
-      entry,
-      delivery: { kind: 'guide', expectedTurnId: 'running' },
-      attachments: [],
-    });
-    await storage.patch('guide', { state: 'confirmed', deliveryStarted });
-    let delivered = 0;
-    const owner = runtime.createAcceptedSessionInputs({
-      storage,
-      paused: true,
-      resources: { run: (work, signal) => work(signal ?? controller.signal) },
-      lock: async (_session, _signal, work) => work(),
-      lookup: async (input) => ({
-        status: 'accepted',
-        turnId: input.id,
-        active: true,
-      }),
-      write: async () => {
-        throw new Error('unexpected_write');
-      },
-      deliver: async () => {
-        delivered += 1;
-      },
-      visible: async () => true,
-      unknownMessage: () => 'unknown',
-    });
-    try {
-      await owner.resume();
-      await finished;
-      assert.equal(delivered, deliveryStarted ? 0 : 1);
-      assert.deepEqual(await storage.list(), []);
-    } finally {
-      controller.abort();
-      await owner.dispose();
-      globalThis.indexedDB = previousIndexedDB;
-      globalThis.IDBKeyRange = previousKeyRange;
-    }
-  });
-}
-
 test('downloadFileChunk sends file/download-chunk with attachment and revision and validates error codes', async () => {
   const attachment = {
     type: 'local_attachment',

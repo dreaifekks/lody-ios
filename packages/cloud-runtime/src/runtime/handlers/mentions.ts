@@ -123,26 +123,41 @@ export function registerMentions(ctx: RuntimeContext) {
           catalogs.get('meta')?.sessions.find((s) => s.id === args.sessionId)
             ?.machineId,
         state.unhealthy,
+        () =>
+          state.workspace === sourceWorkspace
+            ? state.workspaceReplica
+            : undefined,
       );
       check();
       return result;
     }
     const metaSessions = () =>
       catalogs.get('meta')?.sessions ??
-      projectRows(state.metaReplica!.flock.scan(), 'meta').sessions;
+      projectRows(state.metaReplica!.flock.scan({ includeRaw: false }), 'meta')
+        .sessions;
     if (args.category === 'session')
       return sessionMentions(
         metaSessions(),
         [...catalogs.values()].flatMap((value) => value.projects),
         args.sessionId,
       );
+    const findSessionFromMeta = (sessionId: string) => {
+      const cached = catalogs
+        .get('meta')
+        ?.sessions.find((item) => item.id === sessionId);
+      if (cached) return cached;
+      const flock = state.metaReplica?.flock;
+      if (!flock) return undefined;
+      const room = `session-${sessionId}`;
+      if (flock.get(['e', room]) !== true) return undefined;
+      const rows = flock.scan({ prefix: ['m', room], includeRaw: false });
+      return projectRows(
+        [{ key: ['e', room], value: true }, ...rows],
+        'meta',
+      ).sessions.find((item) => item.id === sessionId);
+    };
     const session = args.sessionId
-      ? (catalogs
-          .get('meta')
-          ?.sessions.find((item) => item.id === args.sessionId) ??
-        projectRows(state.metaReplica.flock.scan(), 'meta').sessions.find(
-          (item) => item.id === args.sessionId,
-        ))
+      ? findSessionFromMeta(args.sessionId)
       : undefined;
     if (args.sessionId && !session) throw new Error('session_unavailable');
     const projectId = session?.projectId ?? args.projectId;

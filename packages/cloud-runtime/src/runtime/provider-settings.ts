@@ -91,7 +91,7 @@ export function providerRows(
   flock: Flock,
   machineId: string,
   readOnly: boolean,
-  rows: ReturnType<Flock['scan']> = flock.scan(),
+  rows: ReturnType<Flock['scanValues']> = flock.scan({ includeRaw: false }),
 ): { providers: Item[]; setups: Setup[] } {
   const providers: Item[] = [],
     setups: Setup[] = [];
@@ -355,7 +355,9 @@ export async function agentProviders(
   const listing = request.action === 'list' && !!live;
   const meta = listing
     ? { flock: live!.meta }
-    : await openSettings(`${request.workspaceId}:meta`, grant, signal);
+    : await openSettings(`${request.workspaceId}:meta`, grant, signal, {
+        cached: true,
+      });
   check();
   const machines = settingsRows('machine', meta.flock).map((item) => {
     const room = `machine-${item.id}`,
@@ -450,6 +452,7 @@ export async function agentProviders(
         `${request.workspaceId}:mf:${machine.id}`,
         grant,
         signal,
+        { cached: true },
       );
     } catch (error) {
       if (!target && error instanceof Error && error.message === 'not_found')

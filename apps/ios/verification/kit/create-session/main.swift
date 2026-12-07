@@ -174,6 +174,7 @@ do {
   form.open(projectId: nil, context: "chat")
   form.failOptions()
   check(!form.canSend && form.current.failed, "failed options disable sending")
+  check(form.current.unavailableMessage == nil, "failed options hide manual tap-to-retry warnings")
   var empty = options
   empty.agents = []
   empty.availability = "offline"

@@ -26,8 +26,8 @@ export {registerSettings} from './packages/cloud-runtime/src/runtime/handlers/se
           namespace: 'test',
         }));
         b.onLoad({ filter: /.*/, namespace: 'test' }, () => ({
-          contents:
-            'export class StreamsClient { constructor(args) { return new globalThis.__roleClient(args); } }',
+          contents: `export * from ${JSON.stringify(import.meta.resolve('@loro-dev/streams-client').replace(/^file:\/\//, ''))}; export class StreamsClient { constructor(args) { return new globalThis.__roleClient(args); } }`,
+          resolveDir: '/',
         }));
       },
     },
@@ -59,11 +59,11 @@ const row = (id, patch = {}) => ({
   updatedAt: 1,
   ...patch,
 });
-function catalog() {
+function catalog(machineIds = ['m1', 'm2']) {
   const remote = new Flock(`role-${crypto.randomUUID()}`),
     meta = new Flock('meta');
   const machines = new Map(
-    ['m1', 'm2'].map((machineId, i) => {
+    machineIds.map((machineId, i) => {
       const flock = new Flock(machineId);
       flock.set(['agentConfig', `a${i + 1}`], {
         id: `a${i + 1}`,
@@ -196,6 +196,7 @@ test('discovery filters private rows, keeps broken targets visible, and lists on
     ['broken', 'mine', 'shared'],
   );
   assert.equal(snapshot.roles[0].targets[0].state, 'agentUnavailable');
+  assert.equal(snapshot.roles[0].targets[0].machineName, 'Machine 1');
   assert.equal(JSON.stringify(snapshot).includes('fixture-secret'), false);
   // The new-chat Role row seeds the composer from what a target pins (web), so the
   // safe pinned values are listed; secret-shaped keys and memory never leave the row.
@@ -317,6 +318,198 @@ test('editing shared fields preserves v2 targets, memory, future fields and froz
     }),
   );
 });
+test('switching an inline target preserves memory on the same machine and only carries it across machines with a matching association', async () => {
+  const c = catalog();
+  const m1 = c.machines.get('m1');
+  m1.set(['agentConfig', 'a1b'], {
+    id: 'a1b',
+    machineId: 'm1',
+    name: 'Researcher',
+    cliType: 'builtin',
+    agentType: 'claude',
+  });
+  m1.commit();
+  const memory = { providerId: 'p', memoryId: 'mem' };
+  c.put('review', {
+    alias: 'Studio-review',
+    runConfig: { modelId: 'old', modeId: 'plan', memory },
+  });
+
+  // Same-machine switch clears model/mode and keeps the machine's memory binding.
+  const [initial] = (await c.list()).roles;
+  const sameMachineRequest = {
+    action: 'save',
+    id: initial.id,
+    base: initial,
+    fields: fields(initial.name),
+    targetChanges: [
+      { fromMachineId: 'm1', machineId: 'm1', agentConfigId: 'a1b' },
+    ],
+  };
+  await c.call(sameMachineRequest);
+  const sameMachine = c.remote.get(['agentRole', initial.id]);
+  assert.equal(sameMachine.v, 1);
+  assert.equal(sameMachine.machineId, 'm1');
+  assert.equal(sameMachine.agentConfigId, 'a1b');
+  assert.equal(sameMachine.alias, 'Studio-review');
+  assert.equal(sameMachine.revision, 2);
+  assert.deepEqual(sameMachine.runConfig, { memory });
+  await assert.rejects(c.call(sameMachineRequest), /role_conflict/);
+  assert.equal(c.writes(), 1);
+
+  // Moving to another machine without that memory association drops memory.
+  const [afterSame] = (await c.list()).roles;
+  await c.call({
+    action: 'save',
+    id: afterSame.id,
+    base: afterSame,
+    fields: fields(afterSame.name),
+    targetChanges: [
+      { fromMachineId: 'm1', machineId: 'm2', agentConfigId: 'a2' },
+    ],
+  });
+  const movedWithoutMemory = c.remote.get(['agentRole', initial.id]);
+  assert.equal(movedWithoutMemory.machineId, 'm2');
+  assert.equal(movedWithoutMemory.agentConfigId, 'a2');
+  assert.deepEqual(movedWithoutMemory.runConfig, {});
+
+  // Moving to another machine that has the same memory association preserves it.
+  const m2 = c.machines.get('m2');
+  m2.set(['memory', 'p', 'mem'], {
+    providerId: 'p',
+    memoryId: 'mem',
+    machineId: 'm2',
+    name: 'Shared identity',
+  });
+  m2.commit();
+  c.put('with-memory', {
+    runConfig: { modelId: 'old', memory },
+  });
+  const withMemory = (await c.list()).roles.find(
+    (role) => role.id === 'with-memory',
+  );
+  await c.call({
+    action: 'save',
+    id: withMemory.id,
+    base: withMemory,
+    fields: fields(withMemory.name),
+    targetChanges: [
+      { fromMachineId: 'm1', machineId: 'm2', agentConfigId: 'a2' },
+    ],
+  });
+  const movedWithMemory = c.remote.get(['agentRole', 'with-memory']);
+  assert.equal(movedWithMemory.machineId, 'm2');
+  assert.equal(movedWithMemory.agentConfigId, 'a2');
+  assert.deepEqual(movedWithMemory.runConfig, { memory });
+  const readback = (await c.list()).roles.find(
+    (role) => role.id === 'with-memory',
+  );
+  assert.equal(readback.targets[0].agentConfigId, 'a2');
+});
+
+test('switches in v2 and legacy additional targets preserve the other binding', async () => {
+  for (const v of [1, 2]) {
+    const c = catalog();
+    const first = {
+      machineId: 'm1',
+      agentConfigId: 'a1',
+      runConfig: { modelId: 'keep' },
+    };
+    const second = {
+      machineId: 'm2',
+      agentConfigId: 'removed',
+      runConfig: { modeId: 'old' },
+      future: 'keep',
+    };
+    c.put(
+      'multi',
+      v === 1
+        ? { ...first, additionalTargets: [second] }
+        : { v, targets: [first, second] },
+    );
+    const [base] = (await c.list()).roles;
+    const request = {
+      action: 'save',
+      id: base.id,
+      base,
+      fields: fields(base.name),
+    };
+    for (const [machineId, agentConfigId, error] of [
+      ['m1', 'a1', /role_invalid/],
+      ['m2', 'removed-again', /role_target_unavailable/],
+    ]) {
+      await assert.rejects(
+        c.call({
+          ...request,
+          targetChanges: [{ fromMachineId: 'm2', machineId, agentConfigId }],
+        }),
+        error,
+      );
+    }
+    assert.equal(c.writes(), 0);
+    await c.call({
+      ...request,
+      targetChanges: [
+        { fromMachineId: 'm2', machineId: 'm2', agentConfigId: 'a2' },
+      ],
+    });
+    const saved = c.remote.get(['agentRole', base.id]);
+    assert.equal(saved.v, v);
+    const [storedFirst, storedSecond] =
+      v === 1 ? [saved, ...saved.additionalTargets] : saved.targets;
+    assert.deepEqual(storedFirst.runConfig, first.runConfig);
+    assert.deepEqual(storedSecond, {
+      ...second,
+      agentConfigId: 'a2',
+      runConfig: {},
+    });
+    assert.equal(c.writes(), 1);
+  }
+});
+
+test('moving bindings prunes shadowed duplicate targets instead of exposing stale config', async () => {
+  for (const v of [1, 2]) {
+    const c = catalog(['m1', 'm2', 'm3']);
+    const first = { machineId: 'm1', agentConfigId: 'a1' };
+    const hidden = { ...first, alias: 'Old', runConfig: { modelId: 'old' } };
+    const second = {
+      machineId: 'm2',
+      agentConfigId: 'a2',
+      alias: 'Current',
+      runConfig: { memory: { providerId: 'p', memoryId: 'mem' } },
+    };
+    c.put(
+      'multi',
+      v === 1
+        ? { ...first, additionalTargets: [hidden, second] }
+        : { v, targets: [first, hidden, second] },
+    );
+    const [base] = (await c.list()).roles;
+    assert.equal(base.targets.length, 2);
+    await c.call({
+      action: 'save',
+      id: base.id,
+      base,
+      fields: fields(base.name),
+      targetChanges: [
+        { fromMachineId: 'm1', machineId: 'm3', agentConfigId: 'a3' },
+        { fromMachineId: 'm2', machineId: 'm1', agentConfigId: 'a1' },
+      ],
+    });
+    assert.equal(c.writes(), 1);
+    const saved = c.remote.get(['agentRole', base.id]);
+    const storedTargets =
+      v === 1 ? [saved, ...(saved.additionalTargets ?? [])] : saved.targets;
+    assert.equal(storedTargets.length, 2);
+    assert.equal(storedTargets[0].machineId, 'm3');
+    assert.equal(storedTargets[0].agentConfigId, 'a3');
+    assert.equal(storedTargets[1].machineId, 'm1');
+    assert.equal(storedTargets[1].agentConfigId, 'a1');
+    assert.equal(storedTargets[1].alias, 'Current');
+    assert.deepEqual(storedTargets[1].runConfig, {});
+  }
+});
+
 test('only the owner can mutate; private and forged bases do not bypass discovery or write grants', async () => {
   const c = catalog();
   c.put('shared', { visibility: 'workspace', ownerUserId: 'other' });
@@ -848,7 +1041,90 @@ test('agentRoles handler ignores unhealthy machine streams, reuses synced worksp
     discovered.roles.find((r) => r.id === 'reviewer').name,
     'Renamed Reviewer',
   );
-  // Meta unhealthy must still reject agentRoles.
+  // An active error-free meta catch-up resolves before agentRoles list checks replicaScope.
+  let finishCatchUp;
+  const catchingUp = new Map([
+    [
+      'meta',
+      new Promise((resolve) => {
+        finishCatchUp = resolve;
+      }),
+    ],
+  ]);
+  state.catchingUp = catchingUp;
+  state.workspaceReplica = {
+    flock: workspaceFlock,
+    synced: true,
+    missing: false,
+  };
+  unhealthy.add('meta');
+  const pendingList = agentRoles({
+    workspaceId: 'w',
+    userId: 'me',
+    action: 'list',
+  });
+  setTimeout(() => {
+    unhealthy.delete('meta');
+    catchingUp.delete('meta');
+    finishCatchUp();
+  }, 10);
+  const afterCatchUp = await pendingList;
+  assert.equal(
+    afterCatchUp.roles.find((r) => r.id === 'reviewer').name,
+    'Renamed Reviewer',
+  );
+  // Active error-free machine catch-up (unhealthy) and initial bootstrap (missing from
+  // machineReplicas) both resolve before agentRoles list classifies target availability.
+  let finishM2CatchUp;
+  catchingUp.set(
+    'm2',
+    new Promise((resolve) => {
+      finishM2CatchUp = resolve;
+    }),
+  );
+  unhealthy.add('m2');
+  const pendingMachineCatchUp = agentRoles({
+    workspaceId: 'w',
+    userId: 'me',
+    action: 'list',
+  });
+  setTimeout(() => {
+    unhealthy.delete('m2');
+    catchingUp.delete('m2');
+    finishM2CatchUp();
+  }, 10);
+  const afterMachineCatchUp = await pendingMachineCatchUp;
+  assert.equal(
+    afterMachineCatchUp.roles.find((r) => r.id === 'other-machine').targets[0]
+      .state,
+    'configured',
+  );
+  const m2Flock = state.machineReplicas.get('m2');
+  state.machineReplicas.delete('m2');
+  let finishM2Bootstrap;
+  catchingUp.set(
+    'm2',
+    new Promise((resolve) => {
+      finishM2Bootstrap = resolve;
+    }),
+  );
+  const pendingMachineBootstrap = agentRoles({
+    workspaceId: 'w',
+    userId: 'me',
+    action: 'list',
+  });
+  setTimeout(() => {
+    state.machineReplicas.set('m2', m2Flock);
+    catchingUp.delete('m2');
+    finishM2Bootstrap();
+  }, 10);
+  const afterMachineBootstrap = await pendingMachineBootstrap;
+  assert.equal(
+    afterMachineBootstrap.roles.find((r) => r.id === 'other-machine').targets[0]
+      .state,
+    'configured',
+  );
+  // Meta unhealthy without an active catch-up must still reject agentRoles immediately.
   unhealthy.add('meta');
   await assert.rejects(
     agentRoles({ workspaceId: 'w', userId: 'me', action: 'list' }),

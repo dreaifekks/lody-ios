@@ -199,6 +199,12 @@ export async function runtimeBundle() {
               kind: 'import-statement',
             }),
           );
+          b.onResolve({ filter: /^@loro-dev\/flock-wasm$/ }, () =>
+            b.resolve('@loro-dev/flock-wasm/base64', {
+              resolveDir: repoRoot,
+              kind: 'import-statement',
+            }),
+          );
         },
       },
     ],

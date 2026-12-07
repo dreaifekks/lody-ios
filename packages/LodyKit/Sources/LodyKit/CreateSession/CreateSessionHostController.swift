@@ -53,12 +53,20 @@ class CreateSessionHostController: UIViewController, LodyPageOwnedHeader {
   private var opening = false
   private let optionsObservers = NotificationObservers()
   private var optionsRefresh: Task<Void, Never>?
+  private var pendingOptionsRefresh = false
+  private var pendingRolesRefresh = false
+  private var pendingMcpRefresh = false
+  private var rolesRefresh: Task<Void, Never>?
+  private var mcpRefresh: Task<Void, Never>?
   private var capabilityTask: Task<Void, Never>?
   private var capabilityConfig: String?
   /// Set once the Outbox holds the typed turn, so a composer that keeps its text visible while
   /// the page dismisses does not write it back as the next new-chat draft.
   private var draftSubmitted = false
   var onCreated: (@MainActor ([String: Any]) async throws -> Void)?
+  /// The form and its composer, for a page built on this one (Today's Convert to Task).
+  var form: CreateSessionController { controller }
+  var composer: ChatComposerView { input.composer }
 
   init(params: CreateSessionHostParams, service: CreateSessionService = .live) {
     self.params = params
@@ -72,6 +80,13 @@ class CreateSessionHostController: UIViewController, LodyPageOwnedHeader {
 
   @available(*, unavailable)
   required init?(coder: NSCoder) { fatalError() }
+
+  isolated deinit {
+    optionsRefresh?.cancel()
+    rolesRefresh?.cancel()
+    mcpRefresh?.cancel()
+    capabilityTask?.cancel()
+  }
 
   override func viewDidLoad() {
     super.viewDidLoad()
@@ -92,6 +107,10 @@ class CreateSessionHostController: UIViewController, LodyPageOwnedHeader {
     input.composer.cardStyle = true
     wire()
     if service.persistShare {
+      DataRuntime.current?.recoverIfRestartLimitReached()
+      if DataRuntime.current?.workspace == params.workspaceId {
+        DataRuntime.current?.billing.warm(workspace: params.workspaceId, user: params.userId)
+      }
       optionsObservers.add(NotificationCenter.default.addObserver(forName: .lodyDataRuntimeEvent, object: nil, queue: .main) { [weak self] note in
         let optionsChanged = note.userInfo?["creationOptionsChanged"] as? Bool == true
         let live = note.userInfo?["state"] as? String == "live"
@@ -99,13 +118,47 @@ class CreateSessionHostController: UIViewController, LodyPageOwnedHeader {
         MainActor.assumeIsolated {
           guard let self, DataRuntime.current?.workspace == self.params.workspaceId else { return }
           // A read that failed before the runtime was ready (or while it was offline) is read
-          // again once it is live, so the page does not stay on "Tap to retry".
-          guard optionsChanged || self.controller.optionsFailed else { return }
-          self.optionsRefresh?.cancel()
-          self.optionsRefresh = Task { [weak self] in
+          // again once it is live, so neither creation options nor the Role row stay missing.
+          let needsOptions = optionsChanged || self.controller.optionsFailed
+          let needsRoles = optionsChanged || !self.controller.rolesLoaded
+          let needsMcp = optionsChanged || !self.controller.mcpLoaded
+          guard needsOptions || needsRoles || needsMcp else { return }
+          self.scheduleRefresh(options: needsOptions, roles: needsRoles, mcp: needsMcp)
+        }
+      })
+      optionsObservers.add(NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+        MainActor.assumeIsolated {
+          guard let self, DataRuntime.current?.workspace == self.params.workspaceId else { return }
+          DataRuntime.current?.recoverIfRestartLimitReached()
+          let needsOptions = self.controller.optionsFailed
+          let needsRoles = !self.controller.rolesLoaded
+          let needsMcp = !self.controller.mcpLoaded
+          guard needsOptions || needsRoles || needsMcp else { return }
+          self.scheduleRefresh(options: needsOptions, roles: needsRoles, mcp: needsMcp)
+        }
+      })
+      let expectedScope = "\(params.userId):\(params.workspaceId)"
+      optionsObservers.add(NotificationCenter.default.addObserver(forName: .lodyRolesChanged, object: nil, queue: .main) { [weak self] note in
+        guard note.userInfo?["scopeKey"] as? String == expectedScope else { return }
+        MainActor.assumeIsolated {
+          guard let self, DataRuntime.current?.workspace == self.params.workspaceId else { return }
+          self.rolesRefresh?.cancel()
+          self.rolesRefresh = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
             guard let self, self.controller.isViewLoaded, self.view.window != nil else { return }
-            self.controller.load(background: true)
+            self.controller.loadAgentRoles()
+          }
+        }
+      })
+      optionsObservers.add(NotificationCenter.default.addObserver(forName: .lodyMcpCatalogChanged, object: nil, queue: .main) { [weak self] note in
+        guard note.userInfo?["scopeKey"] as? String == expectedScope else { return }
+        MainActor.assumeIsolated {
+          guard let self, DataRuntime.current?.workspace == self.params.workspaceId else { return }
+          self.mcpRefresh?.cancel()
+          self.mcpRefresh = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+            guard let self, self.controller.isViewLoaded, self.view.window != nil else { return }
+            self.controller.loadMcp()
           }
         }
       })
@@ -113,7 +166,38 @@ class CreateSessionHostController: UIViewController, LodyPageOwnedHeader {
     Task {
       await configure()
       embedForm()
+      flushPendingRefreshes()
     }
+  }
+
+  override func viewDidAppear(_ animated: Bool) {
+    super.viewDidAppear(animated)
+    flushPendingRefreshes()
+  }
+
+  private func scheduleRefresh(options: Bool, roles: Bool, mcp: Bool) {
+    pendingOptionsRefresh = pendingOptionsRefresh || options
+    pendingRolesRefresh = pendingRolesRefresh || roles
+    pendingMcpRefresh = pendingMcpRefresh || mcp
+    optionsRefresh?.cancel()
+    optionsRefresh = Task { [weak self] in
+      do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+      self?.flushPendingRefreshes()
+    }
+  }
+
+  private func flushPendingRefreshes() {
+    guard controller.isViewLoaded, view.window != nil else { return }
+    let refreshOptions = pendingOptionsRefresh
+    let refreshRoles = pendingRolesRefresh
+    let refreshMcp = pendingMcpRefresh
+    guard refreshOptions || refreshRoles || refreshMcp else { return }
+    pendingOptionsRefresh = false
+    pendingRolesRefresh = false
+    pendingMcpRefresh = false
+    if refreshOptions { controller.load(background: true) }
+    if refreshRoles { controller.loadAgentRoles() }
+    if refreshMcp { controller.loadMcp() }
   }
 
   // The form loads its options when its view loads, so it is embedded only once prefs are in place.
@@ -149,6 +233,10 @@ class CreateSessionHostController: UIViewController, LodyPageOwnedHeader {
       self?.input.restoreDraft(token: token)
     }
     controller.showMessage = { LodyToastOverlay.shared.show(message: $0, kind: $1) }
+    controller.onBeforeRetry = { [weak self] in
+      guard let self, self.service.persistShare else { return }
+      DataRuntime.current?.recoverIfRestartLimitReached()
+    }
     controller.onCancel = { [weak self] in self?.close() }
     let prefsKey = CreateSessionService.prefsKey(userId: params.userId, workspaceId: params.workspaceId)
     controller.onPrefs = { [weak self] prefs in
@@ -172,6 +260,10 @@ class CreateSessionHostController: UIViewController, LodyPageOwnedHeader {
       if service.persistShare { try? ShareStore.writeOptions(options, target: CreateLogic.chatTarget) }
       return options
     }
+    controller.loadCachedRoles = { [weak self] in
+      guard let self else { return nil }
+      return await service.cachedRoles(params.userId, workspaceId)
+    }
     controller.loadRoles = { [weak self] in
       guard let self else { throw CancellationError() }
       let roles = try await service.roles(workspaceId)
@@ -179,6 +271,10 @@ class CreateSessionHostController: UIViewController, LodyPageOwnedHeader {
         try? ShareStore.writeRoles(roles, userId: params.userId, workspaceId: workspaceId)
       }
       return roles
+    }
+    controller.loadMcpCatalog = { [weak self] in
+      guard let self else { throw CancellationError() }
+      return try await service.mcpCatalog(workspaceId)
     }
     controller.loadProjectGroups = { [weak self] in
       guard let self else { throw CancellationError() }
@@ -320,11 +416,19 @@ class CreateSessionHostController: UIViewController, LodyPageOwnedHeader {
     created = built.created
     guard relays, input.relayPayload != nil else {
       if let onCreated {
+        opening = true
         Task {
           // A pushed form hands over to the conversation prepared beneath it: the sent text flies
           // into its bubble while the form fades, never sliding back like a return to Home.
-          do { try await onCreated(built.created as! [String: Any]); close(crossfade: params.pushed == true) }
-          catch { controller.submissionFailed(); LodyToastOverlay.shared.show(message: String(localized: "session.toast.openFailed", bundle: .lody), kind: .error) }
+          do {
+            try await onCreated(built.created as! [String: Any])
+            opening = false
+            close(crossfade: params.pushed == true)
+          } catch {
+            opening = false
+            controller.submissionFailed()
+            LodyToastOverlay.shared.show(message: String(localized: "session.toast.openFailed", bundle: .lody), kind: .error)
+          }
         }
       } else { LodyShell.shared.finish(from: self, value: built.created); close() }
       return
