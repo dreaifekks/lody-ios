@@ -356,6 +356,38 @@ final class LodyChatView: LodyAppearanceView, UICollectionViewDelegateFlowLayout
   var expandedOperations = Set<String>()
   var onOperationOpen: (String) -> Void = { _ in }
   var onOperationReply: (ChatOperationCard, String) -> Void = { _, _ in }
+  /// Cached first/last row IDs per diffable section for O(1) PA group inset lookups.
+  var paSectionBounds: [(first: String, last: String)] = []
+  /// Hebi8 PA mode configuration (style, avatar, quick reactions, optimistic reaction overrides).
+  var suppressPaConfigApply = false
+  var paConfig = ChatPaConfig() {
+    didSet {
+      guard paConfig != oldValue, !suppressPaConfigApply else { return }
+      applyRows()
+    }
+  }
+  var onPaReply: (ChatPaReplyTo) -> Void = { _ in }
+  var onPaToggleReaction: (_ targetId: String, _ turnId: String, _ emoji: String, _ active: Bool, _ quote: String) -> Void = { _, _, _, _, _ in }
+  var onPaOptimisticReactionsReconciled: ([String: [String: Bool]]) -> Void = { _ in }
+  var onPaFlushHold: () -> Void = {}
+  var onPaOpenContextTree: (_ nodeId: String?) -> Void = { _ in }
+  var onPaOpenWakeupDetail: (ChatPaWakeup) -> Void = { _ in }
+
+  func scrollToPaTarget(_ targetId: String) {
+    guard !targetId.isEmpty else { return }
+    let ids = dataSource.snapshot().itemIdentifiers
+    guard let match = ids.compactMap({ rows[$0] }).first(where: {
+      $0.paBubble?.targetId == targetId || $0.entryID == targetId
+    }), let index = dataSource.indexPath(for: match.id) else { return }
+    pauseTracking()
+    collection.scrollToItem(at: index, at: .centeredVertically, animated: !UIAccessibility.isReduceMotionEnabled)
+    Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: 250_000_000)
+      guard let self, let path = self.dataSource.indexPath(for: match.id),
+            let cell = self.collection.cellForItem(at: path) as? PaBubbleCell else { return }
+      cell.flashHighlight()
+    }
+  }
   /// Builtin DSH only (web `showThoughts`): its thoughts stay in the transcript.
   var showsThoughts = false
   var processEntryID = ""
@@ -503,6 +535,8 @@ final class LodyChatView: LodyAppearanceView, UICollectionViewDelegateFlowLayout
   }
 
   static func cellKind(for row: ChatRow) -> String {
+    if row.kind == "pa_bubble" { return "pa-bubble" }
+    if row.kind == "pa_wakeup" || row.kind == "pa_fold_divider" { return "pa-system" }
     if row.kind == "chat_failed" || row.kind == "agent_warning" { return "error" }
     if row.kind == "proposal" { return "proposal" }
     if row.kind == "file", row.file != nil { return "file-card" }
@@ -595,12 +629,53 @@ final class LodyChatView: LodyAppearanceView, UICollectionViewDelegateFlowLayout
     collection.register(ChatMessageActionsCell.self, forCellWithReuseIdentifier: "meta")
     collection.register(ChatPlanCell.self, forCellWithReuseIdentifier: "proposed-plan")
     collection.register(ChatMarkdownCell.self, forCellWithReuseIdentifier: "markdown")
+    collection.register(PaBubbleCell.self, forCellWithReuseIdentifier: "pa-bubble")
+    collection.register(PaSystemCapsuleCell.self, forCellWithReuseIdentifier: "pa-system")
     collection.register(UICollectionViewCell.self, forCellWithReuseIdentifier: "fallback")
     dataSource = UICollectionViewDiffableDataSource<String, String>(collectionView: collection) { [weak self] collection, index, id in
       guard let self, let row = self.rows[id] ?? self.retiringRows[id] else {
         return collection.dequeueReusableCell(withReuseIdentifier: "fallback", for: index)
       }
       let builtCell: UICollectionViewCell = {
+      if row.kind == "pa_bubble" {
+        let cell = collection.dequeueReusableCell(withReuseIdentifier: "pa-bubble", for: index) as! PaBubbleCell
+        let mdWidth = PaBubbleCell.markdownWidth(for: row, columnWidth: self.transcriptItemWidth, traits: self.traitCollection)
+        let markdown = self.store.view(id: id, text: row.text, secondary: false, streaming: row.streaming, width: mdWidth)
+        cell.onLink = { [weak self] in self?.openMessageLink($0) }
+        cell.onImage = { [weak self] in self?.openMarkdownImage($0) }
+        cell.onReply = { [weak self] reply in
+          guard let self else { return }
+          self.composer.setPaReplyTo(reply, paDisplayName: self.paConfig.displayName, focus: true)
+          self.onPaReply(reply)
+        }
+        cell.onToggleReaction = { [weak self] targetId, turnId, emoji, active, quote in
+          self?.onPaToggleReaction(targetId, turnId, emoji, active, quote)
+        }
+        cell.onFlushHold = { [weak self] in self?.onPaFlushHold() }
+        cell.onQuoteTap = { [weak self] reply in
+          guard let self else { return }
+          if let linked = reply.linkedSessionId, !linked.isEmpty {
+            self.onOperationOpen(linked)
+          } else {
+            self.scrollToPaTarget(reply.targetId)
+          }
+        }
+        cell.configure(row, markdown: markdown)
+        return cell
+      }
+      if row.kind == "pa_wakeup" || row.kind == "pa_fold_divider" {
+        let cell = collection.dequeueReusableCell(withReuseIdentifier: "pa-system", for: index) as! PaSystemCapsuleCell
+        cell.configure(row)
+        cell.onTap = { [weak self] in
+          guard let self else { return }
+          if row.kind == "pa_fold_divider" {
+            self.onPaOpenContextTree(row.paFoldMeta?.nodeId)
+          } else if let wakeup = row.paWakeup {
+            self.onPaOpenWakeupDetail(wakeup)
+          }
+        }
+        return cell
+      }
       if row.kind == "chat_failed" || row.kind == "agent_warning" {
         let cell = collection.dequeueReusableCell(withReuseIdentifier: "error", for: index) as! ChatErrorCell
         cell.configure(row)

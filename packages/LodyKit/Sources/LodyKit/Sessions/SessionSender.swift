@@ -108,7 +108,13 @@ final class SessionSender {
     if let mcpServerIds {
       send["mcpServerIds"] = .array(mcpServerIds.map(OutboxValue.string))
     }
-    send["guide"] = .bool(send["guide"] == .bool(true) && inputs.context.steerable)
+    if inputs.context.isPaSession || send["isPaSession"] == .bool(true) {
+      send["isPaSession"] = .bool(true)
+      send["queue"] = .bool(false)
+      send["guide"] = .bool(inputs.context.transcript.unfinishedTurnId != nil)
+    } else {
+      send["guide"] = .bool(send["guide"] == .bool(true) && inputs.context.steerable)
+    }
     send["creation"] = current?.send["creation"]
     send["phase"] = .string("waiting")
     let draft = OutboxRecord(session: session, send: send)

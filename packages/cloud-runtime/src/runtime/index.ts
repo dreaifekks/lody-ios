@@ -85,6 +85,12 @@ import { registerProposals } from './handlers/proposals.ts';
 import { registerSharing } from './handlers/sharing.ts';
 import { registerStatusView } from './handlers/status-view.ts';
 import { registerToday } from './handlers/today.ts';
+import { registerPa } from './handlers/pa.ts';
+import {
+  isEligiblePaHostMachine,
+  normalizeWorkspaceHebi8PaSetting,
+  type LanHubHostingKind,
+} from '../protocol/hebi8-pa.ts';
 import {
   createTailReader,
   streamsWebSocket,
@@ -1195,24 +1201,49 @@ function publishNow() {
     if (repo && !p.repoFullName) projects.set(id, { ...p, repoFullName: repo });
     else askGitState(p);
   }
+  const agentUsage = Object.fromEntries(
+    meta.machineIds.map((id) => {
+      const usage = catalogs.get(id)?.agentUsage?.[id];
+      return [
+        id,
+        {
+          configs: usage?.configs ?? [],
+          quotas: mergeAgentQuotas(
+            meta.agentUsage?.[id]?.quotas ?? [],
+            usage?.quotas ?? [],
+          ),
+        },
+      ];
+    }),
+  );
+  const machineLanHubHosting: Record<string, LanHubHostingKind> = {
+    ...(meta.machineLanHubHosting ?? {}),
+  };
+  const machinePaHostEligible: Record<string, boolean> = {};
+  for (const id of meta.machineIds) {
+    const hasSyncedCatalog = catalogs.has(id);
+    const syncedConfigCount = agentUsage[id]?.configs.length ?? 0;
+    const lanAgentCount = meta.machineLanAgentCounts?.[id] ?? 0;
+    const hosting = machineLanHubHosting[id];
+    if (hosting === 'hub_only' && syncedConfigCount > 0) {
+      machineLanHubHosting[id] = 'hub_and_agent';
+    }
+    const effectiveHosting = machineLanHubHosting[id];
+    machinePaHostEligible[id] = isEligiblePaHostMachine({
+      lanHubHosting: effectiveHosting,
+      lanAgentCount,
+      syncedConfigCount,
+      hasAgentCatalog: hasSyncedCatalog,
+    });
+  }
   const merged = keepRepos(
     {
       ...meta,
-      agentUsage: Object.fromEntries(
-        meta.machineIds.map((id) => {
-          const usage = catalogs.get(id)?.agentUsage?.[id];
-          return [
-            id,
-            {
-              configs: usage?.configs ?? [],
-              quotas: mergeAgentQuotas(
-                meta.agentUsage?.[id]?.quotas ?? [],
-                usage?.quotas ?? [],
-              ),
-            },
-          ];
-        }),
-      ),
+      agentUsage,
+      machinePaHostEligible,
+      ...(Object.keys(machineLanHubHosting).length
+        ? { machineLanHubHosting }
+        : {}),
       projects: [...projects.values()].sort((a, b) =>
         a.name.localeCompare(b.name),
       ),
@@ -1229,6 +1260,7 @@ function publishNow() {
   const baseJson = JSON.stringify({
     ...merged,
     pinSections: state.pinSections.sections,
+    ...(state.hebi8Pa ? { hebi8Pa: state.hebi8Pa } : {}),
   });
   // The computation instant alone is not a change worth a new revision, but a
   // new server-clock calibration is: hosts learn the offset from `nowMs`.
@@ -1342,6 +1374,9 @@ function watch(mode: string) {
           ),
           loaded: true,
         };
+        state.hebi8Pa =
+          normalizeWorkspaceHebi8PaSetting(flock.get(['setting', 'hebi8Pa'])) ??
+          undefined;
         const nextRoleSignature = JSON.stringify(
           flock
             .scan({ prefix: ['agentRole'], includeRaw: false })
@@ -1438,6 +1473,11 @@ function watch(mode: string) {
         ) {
           state.workspaceReplica.synced = false;
           state.pinSections = { sections: [], loaded: true };
+          state.hebi8Pa = undefined;
+          changed = true;
+        }
+        if (state.hebi8Pa !== undefined) {
+          state.hebi8Pa = undefined;
           changed = true;
         }
         if (roleSignature !== '[]') {
@@ -2185,6 +2225,7 @@ const today = registerToday(ctx);
 ctx.closeTodayPages = () => today.closeAll();
 registerContent(ctx);
 registerSessions(ctx, getMentions);
+registerPa(ctx);
 registerDebug(ctx);
 Object.assign(globalThis, {
   dataRuntime: {

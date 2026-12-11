@@ -17,8 +17,66 @@ enum InboxSort: String, CaseIterable, Sendable {
 enum InboxSections {
   static let chatId = "chat"
   static let pinnedId = StatusViewArea.pinnedId
+  static let hebi8PaSectionId = "hebi8-pa"
+  static let hebi8PaRowPrefix = "pa:"
+  static let hebi8PaEnsureRowId = "pa:ensure"
   private static let groups = ["pinned", "attention", "live", "unread", "today", "yesterday", "week", "month", "older"]
   private static let day = 86_400_000.0
+
+  static func isHebi8PaRow(_ id: String) -> Bool {
+    id.hasPrefix(hebi8PaRowPrefix)
+  }
+
+  static func hebi8PaSessionId(ofRow id: String) -> String? {
+    guard id.hasPrefix(hebi8PaRowPrefix), id != hebi8PaEnsureRowId else { return nil }
+    let sessionId = String(id.dropFirst(hebi8PaRowPrefix.count))
+    return sessionId.isEmpty ? nil : sessionId
+  }
+
+  static func hebi8PaSection(
+    _ catalog: SessionCatalog,
+    includeWhenUnset: Bool = false,
+    ensuring: Bool = false,
+    now: Double = LodyRelativeTime.now()
+  ) -> LodyListSection? {
+    let setting = catalog.hebi8Pa
+    guard setting != nil || includeWhenUnset else { return nil }
+    let paSessionId = setting?.paSessionId
+    let paSession = paSessionId.flatMap { catalog.session($0) }
+    var row = LodyListRow()
+    if let paSessionId, !paSessionId.isEmpty {
+      row.id = hebi8PaRowPrefix + paSessionId
+    } else {
+      row.id = hebi8PaEnsureRowId
+    }
+    row.title = setting?.displayName ?? WorkspaceHebi8PaSetting.defaultDisplayName
+    if ensuring {
+      row.subtitle = String(localized: "pa.entry.initializing", bundle: .lody)
+      row.status = "ensuring"
+    } else if paSession == nil {
+      row.subtitle = String(localized: "pa.entry.subtitle", bundle: .lody)
+    }
+    let rawAvatar = setting?.avatar.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if rawAvatar.hasPrefix("https://") || rawAvatar.hasPrefix("http://") || rawAvatar.hasPrefix("data:") {
+      row.image = rawAvatar
+    } else if !rawAvatar.isEmpty {
+      row.emoji = rawAvatar
+    } else {
+      row.image = "sparkles"
+    }
+    if let paSession {
+      let state = SessionState(paSession)
+      row.imageTint = state.tint
+      row.unread = SessionRows.needsEmphasis(paSession)
+      row.badge = state.badge
+      if paSession.activityAt.isFinite {
+        row.value = LodyRelativeTime.compact(paSession.activityAt, now: now)
+        row.accessibilityValue = LodyRelativeTime.text(paSession.activityAt, now: now)
+      }
+    }
+    row.navigates = true
+    return section(hebi8PaSectionId, header: "", rows: [row])
+  }
 
   static func inbox(
     _ catalog: SessionCatalog, keyword: String = "", now: Double = LodyRelativeTime.now()
@@ -55,10 +113,16 @@ enum InboxSections {
   ///   chats owned by this user id; the layout is already scoped by the runtime.
   static func home(
     _ catalog: SessionCatalog, grouping: HomeGrouping, owner: String? = nil, layout: StatusViewLayout? = nil,
-    settledExpanded: Bool = false, now: Double = LodyRelativeTime.now()
+    settledExpanded: Bool = false, now: Double = LodyRelativeTime.now(),
+    includePaEntry: Bool = false, ensuringPa: Bool = false
   ) -> [LodyListSection] {
-    guard let layout else { return legacyHome(catalog, grouping: grouping, owner: owner, now: now) }
-    var home = HomeRows(catalog, now: now)
+    let paSection = hebi8PaSection(catalog, includeWhenUnset: includePaEntry, ensuring: ensuringPa, now: now)
+    let paPrefix = paSection.map { [$0] } ?? []
+    let paId = catalog.hebi8Pa?.paSessionId
+    guard let layout else {
+      return paPrefix + legacyHome(catalog, grouping: grouping, owner: owner, excludedPaId: paId, now: now)
+    }
+    var home = HomeRows(catalog, now: now, excludedSessionId: paId)
     let index = layout.index
     let pinnedIds = layout.pinnedIds
     let pinned = pinnedArea(layout, home: home, index: index, sections: catalog.pinSections.map(\.id))
@@ -90,13 +154,15 @@ enum InboxSections {
         return section
       }
     }
-    return pinned + sections
+    return paPrefix + pinned + sections
   }
 
-  private static func legacyHome(_ catalog: SessionCatalog, grouping: HomeGrouping, owner: String?, now: Double) -> [LodyListSection] {
+  private static func legacyHome(
+    _ catalog: SessionCatalog, grouping: HomeGrouping, owner: String?, excludedPaId: String? = nil, now: Double
+  ) -> [LodyListSection] {
     var catalog = catalog
     if let owner { catalog.sessions = owned(catalog.sessions, by: owner) }
-    var home = HomeRows(catalog, now: now)
+    var home = HomeRows(catalog, now: now, excludedSessionId: excludedPaId)
     let pinned = home.families.filter { $0.session.pinned || $0.children.contains(where: \.pinned) }
     home.families.removeAll { $0.session.pinned || $0.children.contains(where: \.pinned) }
     let sections: [LodyListSection]
@@ -374,9 +440,15 @@ enum InboxSections {
     let sessions: [String: SessionItem]
 
     /// `archived` lists only archived chats (the view menu's Archived switch) instead of open ones.
-    init(_ catalog: SessionCatalog, now: Double, archived: Bool = false) {
-      let indexed = Dictionary(catalog.sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-      attention = SessionRows.conversationAttention(catalog.sessions, indexed: indexed)
+    init(_ catalog: SessionCatalog, now: Double, archived: Bool = false, excludedSessionId: String? = nil) {
+      let filteredSessions: [SessionItem]
+      if let excludedSessionId, !excludedSessionId.isEmpty {
+        filteredSessions = catalog.sessions.filter { $0.id != excludedSessionId }
+      } else {
+        filteredSessions = catalog.sessions
+      }
+      let indexed = Dictionary(filteredSessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+      attention = SessionRows.conversationAttention(filteredSessions, indexed: indexed)
       sessions = indexed
       self.now = now
       names = InboxSections.projectNames(catalog)
@@ -384,7 +456,7 @@ enum InboxSections {
       projectMachines = Dictionary(catalog.projects.map { ($0.id, $0.machineId) }, uniquingKeysWith: { first, _ in first })
       repositories = Dictionary(catalog.projects.compactMap { project in project.repoFullName.map { (project.id, $0) } }, uniquingKeysWith: { first, _ in first })
       repos = Set(catalog.projects.filter { !($0.repoFullName ?? "").isEmpty }.map(\.id))
-      let visible = catalog.sessions.filter { $0.archived == archived }.sorted { $0.activityAt > $1.activityAt }
+      let visible = filteredSessions.filter { $0.archived == archived }.sorted { $0.activityAt > $1.activityAt }
       families = SessionRows.tree(visible, indexed: indexed)
     }
 

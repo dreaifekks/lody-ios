@@ -145,6 +145,7 @@ export function registerLifecycle(ctx: RuntimeContext) {
         ctx.closeTodayPages?.();
         state.workspaceReplica = undefined;
         state.pinSections = { sections: [], loaded: false };
+        state.hebi8Pa = undefined;
       }
       state.workspace = workspaceId;
       state.userId = userId;

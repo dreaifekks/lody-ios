@@ -204,6 +204,10 @@ enum NativeDebug {
       LodyShell.shared.pushRootNative(content, title: String(localized: "today.title", bundle: .lody))
       return
     }
+    if scenario == "hebi8-pa-preview" {
+      LodyShell.shared.pushRootNative(content, title: "")
+      return
+    }
     if scenario.hasPrefix("session-preview-bar-") || scenario.hasPrefix("session-preview-usage") || scenario.hasPrefix("session-preview-cards-") {
       LodyShell.shared.pushRootNative(content, title: "")
       return
@@ -241,6 +245,7 @@ final class NativeDebugController: UIViewController {
       ("ai-usage-preview", "AI usage", "chart.bar"),
       ("agent-roles-preview", String(localized: "debug.native.agent.role.verification", bundle: .lody), "person.crop.square"),
       ("session-preview-live", "Native session", "bubble.left"),
+      ("hebi8-pa-preview", "Hebi8 PA (Telegram)", "sparkles"),
       ("machine-settings-preview", String(localized: "debug.native.machine.settings.verification", bundle: .lody), "desktopcomputer"),
       ("preferences-preview", String(localized: "debug.native.preferences.verification", bundle: .lody), "slider.horizontal.3"),
       ("diagnostics-preview", "Diagnostics", "waveform.path.ecg"),

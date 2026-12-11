@@ -63,6 +63,18 @@ extension LodyChatView {
       return
     }
     guard let id = dataSource.itemIdentifier(for: indexPath), let row = rows[id], row.actionable else { return }
+    if row.kind == "pa_fold_divider" {
+      UISelectionFeedbackGenerator().selectionChanged()
+      onPaOpenContextTree(row.paFoldMeta?.nodeId)
+      return
+    }
+    if row.kind == "pa_wakeup" {
+      if let wakeup = row.paWakeup {
+        UISelectionFeedbackGenerator().selectionChanged()
+        onPaOpenWakeupDetail(wakeup)
+      }
+      return
+    }
     if row.kind == "duration", row.processStartID == "__work__" {
       // Open or close the turn's folded work in place; the row stays put while rows animate below.
       if !expandedWork.insert(row.entryID).inserted { expandedWork.remove(row.entryID) }
@@ -492,10 +504,25 @@ extension LodyChatView {
   func collectionView(_ collectionView: UICollectionView, layout: UICollectionViewLayout, insetForSectionAt section: Int) -> UIEdgeInsets {
     let inset = ChatReadingColumn.horizontalInset(in: collectionView.bounds.width)
     let leadingGutter: CGFloat = shareSelection == nil ? 0 : ChatShareSelectionMetrics.leadingGutter
+    var top = ChatReadingColumn.sectionTop
+    var bottom = ChatReadingColumn.sectionBottom
+    if paConfig.enabled, section >= 0 && section < paSectionBounds.count {
+      let bounds = paSectionBounds[section]
+      if let firstBubble = rows[bounds.first]?.paBubble,
+         firstBubble.style == "telegram",
+         firstBubble.groupPosition == .middle || firstBubble.groupPosition == .last {
+        top = 0
+      }
+      if let lastBubble = rows[bounds.last]?.paBubble,
+         lastBubble.style == "telegram",
+         lastBubble.groupPosition == .first || lastBubble.groupPosition == .middle {
+        bottom = 0
+      }
+    }
     return UIEdgeInsets(
-      top: ChatReadingColumn.sectionTop,
+      top: top,
       left: inset + leadingGutter,
-      bottom: ChatReadingColumn.sectionBottom,
+      bottom: bottom,
       right: inset
     )
   }
@@ -516,6 +543,14 @@ extension LodyChatView {
   }
 
   func rowHeight(_ row: ChatRow, width: CGFloat, previousKind: String? = nil) -> CGFloat {
+    if row.kind == "pa_bubble" {
+      let mdWidth = PaBubbleCell.markdownWidth(for: row, columnWidth: width, traits: traitCollection)
+      let mdHeight = store.height(id: row.id, text: row.text, secondary: false, streaming: row.streaming, width: mdWidth)
+      return PaBubbleCell.height(row: row, markdownHeight: mdHeight, columnWidth: width)
+    }
+    if row.kind == "pa_wakeup" || row.kind == "pa_fold_divider" {
+      return PaSystemCapsuleCell.height(for: row)
+    }
     if row.kind == "proposed_plan" {
       let body = store.height(id: row.id, text: row.text, secondary: false, streaming: row.streaming, width: max(1, width - 32))
       return ChatPlanCell.height(body: body, expanded: expandedPlans.contains(row.id), review: !row.planPermissionItemID.isEmpty, decision: row.planDecision)

@@ -52,6 +52,16 @@ jobs:
       - name: Provide Lody mobile shared files
         run: /bin/bash .github/scripts/link-lody-mobile.sh
 
+      - name: Select Xcode 27 on GitHub-hosted runner
+        if: ${{ runner.environment == 'github-hosted' }}
+        run: |
+          for app in /Applications/Xcode_27.2.app /Applications/Xcode_27.1.app /Applications/Xcode_27.app; do
+            if [ -d "$app" ]; then
+              sudo xcode-select -s "$app"
+              break
+            fi
+          done
+
       - name: Record Xcode and SDK versions
         run: |
           xcodebuild -version

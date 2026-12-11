@@ -1,4 +1,5 @@
 import { projectAgentUsage, legacyAgentQuotas } from './agent-usage.ts';
+import { classifyLanHubHosting, isEligiblePaHostMachine } from './hebi8-pa.ts';
 import { pullRequestLinks, pullRequestReferences } from './pull-request.ts';
 import { projectRunOf } from './project-run.ts';
 import type { Catalog, Project, Session } from '../models/catalog.ts';
@@ -114,7 +115,10 @@ export function projectRows(
     machineLanSimulators: NonNullable<Catalog['machineLanSimulators']> = {},
     machineEmulators: NonNullable<Catalog['machineEmulators']> = {},
     machineCapabilities: NonNullable<Catalog['machineCapabilities']> = {},
-    machineOwners: NonNullable<Catalog['machineOwners']> = {};
+    machineOwners: NonNullable<Catalog['machineOwners']> = {},
+    machinePaHostEligible: NonNullable<Catalog['machinePaHostEligible']> = {},
+    machineLanAgentCounts: NonNullable<Catalog['machineLanAgentCounts']> = {},
+    machineLanHubHosting: NonNullable<Catalog['machineLanHubHosting']> = {};
   if (mode !== 'meta') {
     for (const row of rows) {
       if (row.key[0] !== 'localProject' || row.value === undefined) continue;
@@ -168,6 +172,24 @@ export function projectRows(
       if (os) machineOs[machineId] = os;
       const owner = text(value.ownerUserId);
       if (owner) machineOwners[machineId] = owner;
+      const lanAgents = Array.isArray(value.lanAgents)
+        ? value.lanAgents
+        : undefined;
+      const lanAgentCount = lanAgents ? lanAgents.length : 0;
+      if (lanAgents !== undefined) {
+        machineLanAgentCounts[machineId] = lanAgentCount;
+      }
+      const lanHubHosting = classifyLanHubHosting(
+        value.lanHubRole,
+        lanAgentCount,
+        0,
+      );
+      if (lanHubHosting) machineLanHubHosting[machineId] = lanHubHosting;
+      machinePaHostEligible[machineId] = isEligiblePaHostMachine({
+        lanHubHosting,
+        lanAgentCount,
+        syncedConfigCount: 0,
+      });
       const caps = object(value.protocolCapabilities);
       const numericCaps: Record<string, number> = {};
       for (const [capKey, capValue] of Object.entries(caps)) {
@@ -330,6 +352,13 @@ export function projectRows(
     machineEmulators,
     machineCapabilities,
     machineOwners,
+    machinePaHostEligible,
+    ...(Object.keys(machineLanAgentCounts).length
+      ? { machineLanAgentCounts }
+      : {}),
+    ...(Object.keys(machineLanHubHosting).length
+      ? { machineLanHubHosting }
+      : {}),
     agentUsage,
   };
 }

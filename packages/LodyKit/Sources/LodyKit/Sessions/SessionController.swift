@@ -90,7 +90,12 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
   private var listed = false
   private let moreButton = SessionMoreMenuButton(type: .system)
   private let moreMenuAnchor = UIView()
+  private let paTreeButton = UIButton(type: .system)
+  private let paSettingsButton = UIButton(type: .system)
   private let backButton = UIButton(type: .system)
+  var paService: PaService = .live
+  var paSettingOverride: WorkspaceHebi8PaSetting?
+  var paOptimisticReactions: [String: [String: Bool]] = [:]
   private let sidebarButton = UIButton(type: .system)
   private var sidebarAction: UIAction?
   private let pageHeader = UIStackView()
@@ -271,6 +276,7 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
     find(query: findQuery, keyboard: false)
     if let initialTurnID, !initialTurnID.isEmpty { chat.targetTurnID = initialTurnID }
     wireSendEvents()
+    wirePaEvents()
     wireDecisionEvents()
     wireRouteEvents()
     chat.onPreview = { [weak self] body in
@@ -453,6 +459,7 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
       }
     }
     renderMentions(state, session)
+    renderPaState(state)
     renderFeed(session)
     updateHeaderButtons()
   }
@@ -642,6 +649,9 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
   }
 
   private func updateHeaderButtons() {
+    let showPaButtons = isPaSession && !isDraftTab
+    paTreeButton.isHidden = !showPaButtons
+    paSettingsButton.isHidden = !showPaButtons
     moreButton.isHidden = isDraftTab && closedDirectoryTabs.isEmpty
     tabsButton.isHidden = directoryTabs.count <= 1
     tabsButton.largeContentTitle = tabsButton.accessibilityLabel
@@ -667,7 +677,11 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
 
   private func updateSideRail() {
     guard isViewLoaded else { return }
-    let visibleCount = (backButton.isHidden ? 0 : 1) + (tabsButton.isHidden ? 0 : 1) + (moreButton.isHidden ? 0 : 1)
+    let visibleCount = (backButton.isHidden ? 0 : 1)
+      + (tabsButton.isHidden ? 0 : 1)
+      + (paTreeButton.isHidden ? 0 : 1)
+      + (paSettingsButton.isHidden ? 0 : 1)
+      + (moreButton.isHidden ? 0 : 1)
     let env: LodyVerticalBarRail.Environment
     if let sideRailEnvironment {
       env = sideRailEnvironment()
@@ -740,7 +754,7 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
     let shouldUseRail = placement != nil
     if shouldUseRail != usingSideRail {
       usingSideRail = shouldUseRail
-      let railControls: [UIButton] = [backButton, tabsButton, moreButton]
+      let railControls: [UIButton] = [backButton, tabsButton, paTreeButton, paSettingsButton, moreButton]
       if shouldUseRail {
         for button in railControls {
           pageHeader.removeArrangedSubview(button)
@@ -752,8 +766,8 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
           sideRail.removeArrangedSubview(button)
           button.removeFromSuperview()
         }
-        // Restore canonical header order: sidebar, back, title, tabs, more.
-        let ordered: [UIView] = [sidebarButton, backButton, chat.titleButton, tabsButton, moreButton]
+        // Restore canonical header order: sidebar, back, title, tabs, paTree, paSettings, more.
+        let ordered: [UIView] = [sidebarButton, backButton, chat.titleButton, tabsButton, paTreeButton, paSettingsButton, moreButton]
         for control in pageHeader.arrangedSubviews {
           pageHeader.removeArrangedSubview(control)
           control.removeFromSuperview()
@@ -772,7 +786,10 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
       }
       let safeFrame = view.safeAreaLayoutGuide.layoutFrame
       let itemSize = LodyVerticalBarRail.itemSize
-      let aboveMoreCount = (backButton.isHidden ? 0 : 1) + (tabsButton.isHidden ? 0 : 1)
+      let aboveMoreCount = (backButton.isHidden ? 0 : 1)
+        + (tabsButton.isHidden ? 0 : 1)
+        + (paTreeButton.isHidden ? 0 : 1)
+        + (paSettingsButton.isHidden ? 0 : 1)
       let moreY = placement.frame.minY + CGFloat(aboveMoreCount) * (itemSize + LodyVerticalBarRail.spacing)
       let anchorX = placement.edge == .left
         ? safeFrame.minX + 16
@@ -871,7 +888,12 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
     pageHeader.alignment = .center
     pageHeader.spacing = 8
     pageHeader.accessibilityIdentifier = "chat-page-header"
-    for (button, symbol) in [(backButton, "chevron.backward"), (moreButton, "ellipsis")] {
+    for (button, symbol) in [
+      (backButton, "chevron.backward"),
+      (paTreeButton, "list.bullet.indent"),
+      (paSettingsButton, "slider.horizontal.3"),
+      (moreButton, "ellipsis"),
+    ] {
       var configuration = UIButton.Configuration.lodyGlass()
       configuration.image = UIImage(systemName: symbol)
       configuration.baseForegroundColor = .label
@@ -879,6 +901,23 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
       button.configuration = configuration
       NSLayoutConstraint.activate([button.widthAnchor.constraint(equalToConstant: 44), button.heightAnchor.constraint(equalToConstant: 44)])
     }
+    paTreeButton.accessibilityIdentifier = "pa-context-tree-button"
+    paTreeButton.accessibilityLabel = String(localized: "pa.tree.title", bundle: .lody)
+    paTreeButton.showsLargeContentViewer = true
+    paTreeButton.scalesLargeContentImage = true
+    paTreeButton.largeContentTitle = paTreeButton.accessibilityLabel
+    paTreeButton.largeContentImage = UIImage(systemName: "list.bullet.indent")
+    paTreeButton.isHidden = true
+    paTreeButton.addAction(UIAction { [weak self] _ in self?.presentPaContextTree() }, for: .touchUpInside)
+
+    paSettingsButton.accessibilityIdentifier = "pa-settings-button"
+    paSettingsButton.accessibilityLabel = String(localized: "pa.settings.title", bundle: .lody)
+    paSettingsButton.showsLargeContentViewer = true
+    paSettingsButton.scalesLargeContentImage = true
+    paSettingsButton.largeContentTitle = paSettingsButton.accessibilityLabel
+    paSettingsButton.largeContentImage = UIImage(systemName: "slider.horizontal.3")
+    paSettingsButton.isHidden = true
+    paSettingsButton.addAction(UIAction { [weak self] _ in self?.presentPaSettings() }, for: .touchUpInside)
     backButton.accessibilityIdentifier = "BackButton"
     backButton.accessibilityLabel = String(localized: "common.back", bundle: .lody)
     backButton.showsLargeContentViewer = true
@@ -908,7 +947,7 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
     tabsButton.largeContentImage = tabsConfiguration.image
     sidebarButton.isHidden = sidebarAction == nil
     NSLayoutConstraint.activate([sidebarButton.widthAnchor.constraint(equalToConstant: 44), sidebarButton.heightAnchor.constraint(equalToConstant: 44)])
-    for control in [sidebarButton, backButton, chat.titleButton, tabsButton, moreButton] { pageHeader.addArrangedSubview(control) }
+    for control in [sidebarButton, backButton, chat.titleButton, tabsButton, paTreeButton, paSettingsButton, moreButton] { pageHeader.addArrangedSubview(control) }
     sideRail.axis = .vertical
     sideRail.alignment = .center
     sideRail.spacing = LodyVerticalBarRail.spacing

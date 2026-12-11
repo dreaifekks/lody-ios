@@ -3,7 +3,7 @@ import Foundation
 
 extension RuntimeContract {
   public static let version = 1
-  public static let runtimeMethods: [String] = ["agentProviderAuth","agentProviderDetail","agentProviderOperation","agentProviderProbe","agentProviders","agentRoles","androidEmulatorControl","archiveSession","checkTurnQuota","closeSession","confirmSessionCreation","confirmSessionTurn","controlTurn","conversationMarkdown","conversationShareMessages","createSession","createTab","creationOptions","decideProposal","deleteSession","downloadFileChunk","editSession","ensureSession","fileDiff","forgetPendingInput","forkSession","generateSessionTitle","hello","inspectProposal","iosSimulatorControl","itemDetail","lanFileTarget","listDir","loadOlderSession","localProjects","machineStatus","manageMessageQueue","markSessionRead","markSessionUnread","mcpCatalog","mentionCatalog","openSession","ping","pinSession","probeSchema","projectGroups","promptShortcuts","readFile","releaseReserve","remoteSettings","renameSession","respondPermission","restoreSessions","retryPendingInput","scheduleCommand","scheduleDetail","schedules","sendTurn","sessionLiveStatus","sessionPreview","sessionSharing","sessionWorkspacePath","setActive","setSessionOwner","setTabClosed","snoozePresets","start","statusViewCommand","todayAppendSession","todayCloseAll","todayClosePage","todayCommand","todayExtract","todayGetSubtree","todayListDates","todayOpenPage","turnDiff","unlinkPullRequest","workspaceChanges"]
+  public static let runtimeMethods: [String] = ["agentProviderAuth","agentProviderDetail","agentProviderOperation","agentProviderProbe","agentProviders","agentRoles","androidEmulatorControl","archiveSession","checkTurnQuota","closeSession","confirmSessionCreation","confirmSessionTurn","controlTurn","conversationMarkdown","conversationShareMessages","createSession","createTab","creationOptions","decideProposal","deleteSession","downloadFileChunk","editSession","ensureSession","fileDiff","forgetPendingInput","forkSession","generateSessionTitle","hello","inspectProposal","iosSimulatorControl","itemDetail","lanFileTarget","listDir","loadOlderSession","localProjects","machineStatus","manageMessageQueue","markSessionRead","markSessionUnread","mcpCatalog","mentionCatalog","openSession","paEnsure","paFlushHold","paLineExpand","paLineFold","paLinePin","paLineTree","paReact","paSwitchHost","paUpdateSettings","ping","pinSession","probeSchema","projectGroups","promptShortcuts","readFile","releaseReserve","remoteSettings","renameSession","respondPermission","restoreSessions","retryPendingInput","scheduleCommand","scheduleDetail","schedules","sendTurn","sessionLiveStatus","sessionPreview","sessionSharing","sessionWorkspacePath","setActive","setSessionOwner","setTabClosed","snoozePresets","start","statusViewCommand","todayAppendSession","todayCloseAll","todayClosePage","todayCommand","todayExtract","todayGetSubtree","todayListDates","todayOpenPage","turnDiff","unlinkPullRequest","workspaceChanges"]
 
   public struct AgentProviderAuthParamsStart: Codable, Sendable, Equatable {
     public var workspaceId: String
@@ -6151,6 +6151,862 @@ extension RuntimeContract {
     }
   }
 
+  public enum PaAttentionPromptScope: String, Codable, Sendable, Equatable, CaseIterable {
+    case lowStimulus = "low_stimulus"
+    case blockersOnly = "blockers_only"
+    case off = "off"
+  }
+
+  public struct PaEnsureParams: Codable, Sendable, Equatable {
+    public var hostMachineId: String?
+    public var agentConfigId: String?
+    public var modelId: String?
+    public var modeId: String?
+    public var legacyBoardsMode: PaLegacyBoardsMode?
+    public var holdMs: Int?
+    public init(hostMachineId: String? = nil, agentConfigId: String? = nil, modelId: String? = nil, modeId: String? = nil, legacyBoardsMode: PaLegacyBoardsMode? = nil, holdMs: Int? = nil) {
+      self.hostMachineId = hostMachineId
+      self.agentConfigId = agentConfigId
+      self.modelId = modelId
+      self.modeId = modeId
+      self.legacyBoardsMode = legacyBoardsMode
+      self.holdMs = holdMs
+    }
+    public init(from decoder: any Decoder) throws {
+      let c = try decoder.container(keyedBy: Key.self)
+      self.hostMachineId = try c.decodeIfPresent(String.self, forKey: Key("hostMachineId"))
+      self.agentConfigId = try c.decodeIfPresent(String.self, forKey: Key("agentConfigId"))
+      self.modelId = try c.decodeIfPresent(String.self, forKey: Key("modelId"))
+      self.modeId = try c.decodeIfPresent(String.self, forKey: Key("modeId"))
+      self.legacyBoardsMode = try c.decodeIfPresent(PaLegacyBoardsMode.self, forKey: Key("legacyBoardsMode"))
+      self.holdMs = try c.decodeIfPresent(Int.self, forKey: Key("holdMs"))
+    }
+    public func encode(to encoder: any Encoder) throws {
+      var c = encoder.container(keyedBy: Key.self)
+      try c.encodeIfPresent(self.hostMachineId, forKey: Key("hostMachineId"))
+      try c.encodeIfPresent(self.agentConfigId, forKey: Key("agentConfigId"))
+      try c.encodeIfPresent(self.modelId, forKey: Key("modelId"))
+      try c.encodeIfPresent(self.modeId, forKey: Key("modeId"))
+      try c.encodeIfPresent(self.legacyBoardsMode, forKey: Key("legacyBoardsMode"))
+      try c.encodeIfPresent(self.holdMs, forKey: Key("holdMs"))
+    }
+  }
+
+  public struct PaEnsureResult: Codable, Sendable, Equatable {
+    public var paSessionId: String
+    public var hostMachineId: String
+    public var created: Bool
+    public var setting: PaSetting
+    public init(paSessionId: String, hostMachineId: String, created: Bool, setting: PaSetting) {
+      self.paSessionId = paSessionId
+      self.hostMachineId = hostMachineId
+      self.created = created
+      self.setting = setting
+    }
+    public init(from decoder: any Decoder) throws {
+      let c = try decoder.container(keyedBy: Key.self)
+      self.paSessionId = try c.decode(String.self, forKey: Key("paSessionId"))
+      self.hostMachineId = try c.decode(String.self, forKey: Key("hostMachineId"))
+      self.created = try c.decode(Bool.self, forKey: Key("created"))
+      self.setting = try c.decode(PaSetting.self, forKey: Key("setting"))
+    }
+    public func encode(to encoder: any Encoder) throws {
+      var c = encoder.container(keyedBy: Key.self)
+      try c.encode(self.paSessionId, forKey: Key("paSessionId"))
+      try c.encode(self.hostMachineId, forKey: Key("hostMachineId"))
+      try c.encode(self.created, forKey: Key("created"))
+      try c.encode(self.setting, forKey: Key("setting"))
+    }
+  }
+
+  public enum PaExpandedFoldChildKind: String, Codable, Sendable, Equatable, CaseIterable {
+    case segment = "segment"
+    case fold = "fold"
+  }
+
+  public enum PaExpandedFoldChildSummaryQuality: String, Codable, Sendable, Equatable, CaseIterable {
+    case written = "written"
+    case fallback = "fallback"
+  }
+
+  public struct PaExpandedFoldChild: Codable, Sendable, Equatable {
+    public var id: String
+    public var missing: Bool?
+    public var kind: PaExpandedFoldChildKind?
+    public var seq: Int?
+    public var level: Int?
+    public var coversFrom: String?
+    public var coversTo: String?
+    public var title: String?
+    public var tags: [String]?
+    public var summaryQuality: PaExpandedFoldChildSummaryQuality?
+    public var pinned: Bool?
+    public var summary: String?
+    public var summaryTruncated: Bool?
+    public init(id: String, missing: Bool? = nil, kind: PaExpandedFoldChildKind? = nil, seq: Int? = nil, level: Int? = nil, coversFrom: String? = nil, coversTo: String? = nil, title: String? = nil, tags: [String]? = nil, summaryQuality: PaExpandedFoldChildSummaryQuality? = nil, pinned: Bool? = nil, summary: String? = nil, summaryTruncated: Bool? = nil) {
+      self.id = id
+      self.missing = missing
+      self.kind = kind
+      self.seq = seq
+      self.level = level
+      self.coversFrom = coversFrom
+      self.coversTo = coversTo
+      self.title = title
+      self.tags = tags
+      self.summaryQuality = summaryQuality
+      self.pinned = pinned
+      self.summary = summary
+      self.summaryTruncated = summaryTruncated
+    }
+    public init(from decoder: any Decoder) throws {
+      let c = try decoder.container(keyedBy: Key.self)
+      self.id = try c.decode(String.self, forKey: Key("id"))
+      self.missing = try c.decodeIfPresent(Bool.self, forKey: Key("missing"))
+      self.kind = try c.decodeIfPresent(PaExpandedFoldChildKind.self, forKey: Key("kind"))
+      self.seq = try c.decodeIfPresent(Int.self, forKey: Key("seq"))
+      self.level = try c.decodeIfPresent(Int.self, forKey: Key("level"))
+      self.coversFrom = try c.decodeIfPresent(String.self, forKey: Key("coversFrom"))
+      self.coversTo = try c.decodeIfPresent(String.self, forKey: Key("coversTo"))
+      self.title = try c.decodeIfPresent(String.self, forKey: Key("title"))
+      self.tags = try c.decodeIfPresent([String].self, forKey: Key("tags"))
+      self.summaryQuality = try c.decodeIfPresent(PaExpandedFoldChildSummaryQuality.self, forKey: Key("summaryQuality"))
+      self.pinned = try c.decodeIfPresent(Bool.self, forKey: Key("pinned"))
+      self.summary = try c.decodeIfPresent(String.self, forKey: Key("summary"))
+      self.summaryTruncated = try c.decodeIfPresent(Bool.self, forKey: Key("summaryTruncated"))
+    }
+    public func encode(to encoder: any Encoder) throws {
+      var c = encoder.container(keyedBy: Key.self)
+      try c.encode(self.id, forKey: Key("id"))
+      try c.encodeIfPresent(self.missing, forKey: Key("missing"))
+      try c.encodeIfPresent(self.kind, forKey: Key("kind"))
+      try c.encodeIfPresent(self.seq, forKey: Key("seq"))
+      try c.encodeIfPresent(self.level, forKey: Key("level"))
+      try c.encodeIfPresent(self.coversFrom, forKey: Key("coversFrom"))
+      try c.encodeIfPresent(self.coversTo, forKey: Key("coversTo"))
+      try c.encodeIfPresent(self.title, forKey: Key("title"))
+      try c.encodeIfPresent(self.tags, forKey: Key("tags"))
+      try c.encodeIfPresent(self.summaryQuality, forKey: Key("summaryQuality"))
+      try c.encodeIfPresent(self.pinned, forKey: Key("pinned"))
+      try c.encodeIfPresent(self.summary, forKey: Key("summary"))
+      try c.encodeIfPresent(self.summaryTruncated, forKey: Key("summaryTruncated"))
+    }
+  }
+
+  public enum PaExpandedSegmentTurnRole: String, Codable, Sendable, Equatable, CaseIterable {
+    case user = "user"
+    case assistant = "assistant"
+    case system = "system"
+  }
+
+  public struct PaExpandedSegmentTurn: Codable, Sendable, Equatable {
+    public var id: String
+    public var role: PaExpandedSegmentTurnRole
+    public var timestamp: String
+    public var userTurnId: String?
+    public var text: String
+    public var truncated: Bool?
+    public var charOffset: Int?
+    public var nextCharOffset: Int?
+    public var totalChars: Int?
+    public var hint: String?
+    public init(id: String, role: PaExpandedSegmentTurnRole, timestamp: String, userTurnId: String? = nil, text: String, truncated: Bool? = nil, charOffset: Int? = nil, nextCharOffset: Int? = nil, totalChars: Int? = nil, hint: String? = nil) {
+      self.id = id
+      self.role = role
+      self.timestamp = timestamp
+      self.userTurnId = userTurnId
+      self.text = text
+      self.truncated = truncated
+      self.charOffset = charOffset
+      self.nextCharOffset = nextCharOffset
+      self.totalChars = totalChars
+      self.hint = hint
+    }
+    public init(from decoder: any Decoder) throws {
+      let c = try decoder.container(keyedBy: Key.self)
+      self.id = try c.decode(String.self, forKey: Key("id"))
+      self.role = try c.decode(PaExpandedSegmentTurnRole.self, forKey: Key("role"))
+      self.timestamp = try c.decode(String.self, forKey: Key("timestamp"))
+      self.userTurnId = try c.decodeIfPresent(String.self, forKey: Key("userTurnId"))
+      self.text = try c.decode(String.self, forKey: Key("text"))
+      self.truncated = try c.decodeIfPresent(Bool.self, forKey: Key("truncated"))
+      self.charOffset = try c.decodeIfPresent(Int.self, forKey: Key("charOffset"))
+      self.nextCharOffset = try c.decodeIfPresent(Int.self, forKey: Key("nextCharOffset"))
+      self.totalChars = try c.decodeIfPresent(Int.self, forKey: Key("totalChars"))
+      self.hint = try c.decodeIfPresent(String.self, forKey: Key("hint"))
+    }
+    public func encode(to encoder: any Encoder) throws {
+      var c = encoder.container(keyedBy: Key.self)
+      try c.encode(self.id, forKey: Key("id"))
+      try c.encode(self.role, forKey: Key("role"))
+      try c.encode(self.timestamp, forKey: Key("timestamp"))
+      try c.encodeIfPresent(self.userTurnId, forKey: Key("userTurnId"))
+      try c.encode(self.text, forKey: Key("text"))
+      try c.encodeIfPresent(self.truncated, forKey: Key("truncated"))
+      try c.encodeIfPresent(self.charOffset, forKey: Key("charOffset"))
+      try c.encodeIfPresent(self.nextCharOffset, forKey: Key("nextCharOffset"))
+      try c.encodeIfPresent(self.totalChars, forKey: Key("totalChars"))
+      try c.encodeIfPresent(self.hint, forKey: Key("hint"))
+    }
+  }
+
+  public struct PaFlushHoldParams: Codable, Sendable, Equatable {
+    public init() {
+    }
+    public init(from decoder: any Decoder) throws {
+      _ = try decoder.container(keyedBy: Key.self)
+    }
+    public func encode(to encoder: any Encoder) throws {
+      _ = encoder.container(keyedBy: Key.self)
+    }
+  }
+
+  public struct PaFlushHoldResult: Codable, Sendable, Equatable {
+    public var ok: Bool
+    public var flushedCount: Int
+    public init(ok: Bool, flushedCount: Int) {
+      self.ok = ok
+      self.flushedCount = flushedCount
+    }
+    public init(from decoder: any Decoder) throws {
+      let c = try decoder.container(keyedBy: Key.self)
+      self.ok = try c.decode(Bool.self, forKey: Key("ok"))
+      self.flushedCount = try c.decode(Int.self, forKey: Key("flushedCount"))
+    }
+    public func encode(to encoder: any Encoder) throws {
+      var c = encoder.container(keyedBy: Key.self)
+      try c.encode(self.ok, forKey: Key("ok"))
+      try c.encode(self.flushedCount, forKey: Key("flushedCount"))
+    }
+  }
+
+  public enum PaLegacyBoardsMode: String, Codable, Sendable, Equatable, CaseIterable {
+    case readonly = "readonly"
+    case hidden = "hidden"
+    case active = "active"
+  }
+
+  public struct PaLineExpandParams: Codable, Sendable, Equatable {
+    public var nodeId: String
+    public var offset: Int?
+    public var limit: Int?
+    public var charOffset: Int?
+    public init(nodeId: String, offset: Int? = nil, limit: Int? = nil, charOffset: Int? = nil) {
+      self.nodeId = nodeId
+      self.offset = offset
+      self.limit = limit
+      self.charOffset = charOffset
+    }
+    public init(from decoder: any Decoder) throws {
+      let c = try decoder.container(keyedBy: Key.self)
+      self.nodeId = try c.decode(String.self, forKey: Key("nodeId"))
+      self.offset = try c.decodeIfPresent(Int.self, forKey: Key("offset"))
+      self.limit = try c.decodeIfPresent(Int.self, forKey: Key("limit"))
+      self.charOffset = try c.decodeIfPresent(Int.self, forKey: Key("charOffset"))
+    }
+    public func encode(to encoder: any Encoder) throws {
+      var c = encoder.container(keyedBy: Key.self)
+      try c.encode(self.nodeId, forKey: Key("nodeId"))
+      try c.encodeIfPresent(self.offset, forKey: Key("offset"))
+      try c.encodeIfPresent(self.limit, forKey: Key("limit"))
+      try c.encodeIfPresent(self.charOffset, forKey: Key("charOffset"))
+    }
+  }
+
+  public struct PaLineExpandResult: Codable, Sendable, Equatable {
+    public var paSessionId: String
+    public var summary: String?
+    public var summaryTruncated: Bool?
+    public var pinned: Bool
+    public var offset: Int
+    public var limit: Int
+    public var totalChildren: Int?
+    public var children: [PaExpandedFoldChild]?
+    public var totalTurns: Int?
+    public var turns: [PaExpandedSegmentTurn]?
+    public var hasMore: Bool
+    public var nextOffset: Int?
+    public var nextCharOffset: Int?
+    public var truncatedByBytes: Bool?
+    public init(paSessionId: String, summary: String? = nil, summaryTruncated: Bool? = nil, pinned: Bool, offset: Int, limit: Int, totalChildren: Int? = nil, children: [PaExpandedFoldChild]? = nil, totalTurns: Int? = nil, turns: [PaExpandedSegmentTurn]? = nil, hasMore: Bool, nextOffset: Int? = nil, nextCharOffset: Int? = nil, truncatedByBytes: Bool? = nil) {
+      self.paSessionId = paSessionId
+      self.summary = summary
+      self.summaryTruncated = summaryTruncated
+      self.pinned = pinned
+      self.offset = offset
+      self.limit = limit
+      self.totalChildren = totalChildren
+      self.children = children
+      self.totalTurns = totalTurns
+      self.turns = turns
+      self.hasMore = hasMore
+      self.nextOffset = nextOffset
+      self.nextCharOffset = nextCharOffset
+      self.truncatedByBytes = truncatedByBytes
+    }
+    public init(from decoder: any Decoder) throws {
+      let c = try decoder.container(keyedBy: Key.self)
+      self.paSessionId = try c.decode(String.self, forKey: Key("paSessionId"))
+      self.summary = try c.decodeIfPresent(String.self, forKey: Key("summary"))
+      self.summaryTruncated = try c.decodeIfPresent(Bool.self, forKey: Key("summaryTruncated"))
+      self.pinned = try c.decode(Bool.self, forKey: Key("pinned"))
+      self.offset = try c.decode(Int.self, forKey: Key("offset"))
+      self.limit = try c.decode(Int.self, forKey: Key("limit"))
+      self.totalChildren = try c.decodeIfPresent(Int.self, forKey: Key("totalChildren"))
+      self.children = try c.decodeIfPresent([PaExpandedFoldChild].self, forKey: Key("children"))
+      self.totalTurns = try c.decodeIfPresent(Int.self, forKey: Key("totalTurns"))
+      self.turns = try c.decodeIfPresent([PaExpandedSegmentTurn].self, forKey: Key("turns"))
+      self.hasMore = try c.decode(Bool.self, forKey: Key("hasMore"))
+      self.nextOffset = try c.decodeIfPresent(Int.self, forKey: Key("nextOffset"))
+      self.nextCharOffset = try c.decodeIfPresent(Int.self, forKey: Key("nextCharOffset"))
+      self.truncatedByBytes = try c.decodeIfPresent(Bool.self, forKey: Key("truncatedByBytes"))
+    }
+    public func encode(to encoder: any Encoder) throws {
+      var c = encoder.container(keyedBy: Key.self)
+      try c.encode(self.paSessionId, forKey: Key("paSessionId"))
+      try c.encodeIfPresent(self.summary, forKey: Key("summary"))
+      try c.encodeIfPresent(self.summaryTruncated, forKey: Key("summaryTruncated"))
+      try c.encode(self.pinned, forKey: Key("pinned"))
+      try c.encode(self.offset, forKey: Key("offset"))
+      try c.encode(self.limit, forKey: Key("limit"))
+      try c.encodeIfPresent(self.totalChildren, forKey: Key("totalChildren"))
+      try c.encodeIfPresent(self.children, forKey: Key("children"))
+      try c.encodeIfPresent(self.totalTurns, forKey: Key("totalTurns"))
+      try c.encodeIfPresent(self.turns, forKey: Key("turns"))
+      try c.encode(self.hasMore, forKey: Key("hasMore"))
+      try c.encodeIfPresent(self.nextOffset, forKey: Key("nextOffset"))
+      try c.encodeIfPresent(self.nextCharOffset, forKey: Key("nextCharOffset"))
+      try c.encodeIfPresent(self.truncatedByBytes, forKey: Key("truncatedByBytes"))
+    }
+  }
+
+  public enum PaLineFoldParamsTrigger: String, Codable, Sendable, Equatable, CaseIterable {
+    case manual = "manual"
+    case auto = "auto"
+  }
+
+  public struct PaLineFoldParams: Codable, Sendable, Equatable {
+    public var trigger: PaLineFoldParamsTrigger?
+    public init(trigger: PaLineFoldParamsTrigger? = nil) {
+      self.trigger = trigger
+    }
+    public init(from decoder: any Decoder) throws {
+      let c = try decoder.container(keyedBy: Key.self)
+      self.trigger = try c.decodeIfPresent(PaLineFoldParamsTrigger.self, forKey: Key("trigger"))
+    }
+    public func encode(to encoder: any Encoder) throws {
+      var c = encoder.container(keyedBy: Key.self)
+      try c.encodeIfPresent(self.trigger, forKey: Key("trigger"))
+    }
+  }
+
+  public struct PaLineFoldResult: Codable, Sendable, Equatable {
+    public var ok: Bool
+    public var nodeId: String?
+    public var foldId: String?
+    public var foldedCount: Int?
+    public var usedBefore: Double?
+    public var usedAfter: Double?
+    public var reason: String?
+    public init(ok: Bool, nodeId: String? = nil, foldId: String? = nil, foldedCount: Int? = nil, usedBefore: Double? = nil, usedAfter: Double? = nil, reason: String? = nil) {
+      self.ok = ok
+      self.nodeId = nodeId
+      self.foldId = foldId
+      self.foldedCount = foldedCount
+      self.usedBefore = usedBefore
+      self.usedAfter = usedAfter
+      self.reason = reason
+    }
+    public init(from decoder: any Decoder) throws {
+      let c = try decoder.container(keyedBy: Key.self)
+      self.ok = try c.decode(Bool.self, forKey: Key("ok"))
+      self.nodeId = try c.decodeIfPresent(String.self, forKey: Key("nodeId"))
+      self.foldId = try c.decodeIfPresent(String.self, forKey: Key("foldId"))
+      self.foldedCount = try c.decodeIfPresent(Int.self, forKey: Key("foldedCount"))
+      self.usedBefore = try c.decodeIfPresent(Double.self, forKey: Key("usedBefore"))
+      self.usedAfter = try c.decodeIfPresent(Double.self, forKey: Key("usedAfter"))
+      self.reason = try c.decodeIfPresent(String.self, forKey: Key("reason"))
+    }
+    public func encode(to encoder: any Encoder) throws {
+      var c = encoder.container(keyedBy: Key.self)
+      try c.encode(self.ok, forKey: Key("ok"))
+      try c.encodeIfPresent(self.nodeId, forKey: Key("nodeId"))
+      try c.encodeIfPresent(self.foldId, forKey: Key("foldId"))
+      try c.encodeIfPresent(self.foldedCount, forKey: Key("foldedCount"))
+      try c.encodeIfPresent(self.usedBefore, forKey: Key("usedBefore"))
+      try c.encodeIfPresent(self.usedAfter, forKey: Key("usedAfter"))
+      try c.encodeIfPresent(self.reason, forKey: Key("reason"))
+    }
+  }
+
+  public struct PaLinePinParams: Codable, Sendable, Equatable {
+    public var nodeId: String
+    public var pinned: Bool
+    public init(nodeId: String, pinned: Bool) {
+      self.nodeId = nodeId
+      self.pinned = pinned
+    }
+    public init(from decoder: any Decoder) throws {
+      let c = try decoder.container(keyedBy: Key.self)
+      self.nodeId = try c.decode(String.self, forKey: Key("nodeId"))
+      self.pinned = try c.decode(Bool.self, forKey: Key("pinned"))
+    }
+    public func encode(to encoder: any Encoder) throws {
+      var c = encoder.container(keyedBy: Key.self)
+      try c.encode(self.nodeId, forKey: Key("nodeId"))
+      try c.encode(self.pinned, forKey: Key("pinned"))
+    }
+  }
+
+  public struct PaLinePinResult: Codable, Sendable, Equatable {
+    public var ok: Bool
+    public var nodeId: String
+    public var pinned: Bool
+    public var pins: [String]
+    public var maxPins: Int
+    public var pinnedCount: Int
+    public init(ok: Bool, nodeId: String, pinned: Bool, pins: [String], maxPins: Int, pinnedCount: Int) {
+      self.ok = ok
+      self.nodeId = nodeId
+      self.pinned = pinned
+      self.pins = pins
+      self.maxPins = maxPins
+      self.pinnedCount = pinnedCount
+    }
+    public init(from decoder: any Decoder) throws {
+      let c = try decoder.container(keyedBy: Key.self)
+      self.ok = try c.decode(Bool.self, forKey: Key("ok"))
+      self.nodeId = try c.decode(String.self, forKey: Key("nodeId"))
+      self.pinned = try c.decode(Bool.self, forKey: Key("pinned"))
+      self.pins = try c.decode([String].self, forKey: Key("pins"))
+      self.maxPins = try c.decode(Int.self, forKey: Key("maxPins"))
+      self.pinnedCount = try c.decode(Int.self, forKey: Key("pinnedCount"))
+    }
+    public func encode(to encoder: any Encoder) throws {
+      var c = encoder.container(keyedBy: Key.self)
+      try c.encode(self.ok, forKey: Key("ok"))
+      try c.encode(self.nodeId, forKey: Key("nodeId"))
+      try c.encode(self.pinned, forKey: Key("pinned"))
+      try c.encode(self.pins, forKey: Key("pins"))
+      try c.encode(self.maxPins, forKey: Key("maxPins"))
+      try c.encode(self.pinnedCount, forKey: Key("pinnedCount"))
+    }
+  }
+
+  public enum PaLineTreeNodeKind: String, Codable, Sendable, Equatable, CaseIterable {
+    case segment = "segment"
+    case fold = "fold"
+  }
+
+  public enum PaLineTreeNodeSummaryQuality: String, Codable, Sendable, Equatable, CaseIterable {
+    case written = "written"
+    case fallback = "fallback"
+  }
+
+  public struct PaLineTreeNode: Codable, Sendable, Equatable {
+    public var id: String
+    public var kind: PaLineTreeNodeKind
+    public var seq: Int
+    public var level: Int
+    public var coversFrom: String
+    public var coversTo: String
+    public var title: String
+    public var tags: [String]
+    public var summary: String
+    public var summaryQuality: PaLineTreeNodeSummaryQuality
+    public var pinned: Bool
+    public var parentFoldId: String?
+    public var turnCount: Int?
+    public var covers: [String]?
+    public var coveredTurns: Int?
+    public var coveredSegments: Int?
+    public init(id: String, kind: PaLineTreeNodeKind, seq: Int, level: Int, coversFrom: String, coversTo: String, title: String, tags: [String], summary: String, summaryQuality: PaLineTreeNodeSummaryQuality, pinned: Bool, parentFoldId: String? = nil, turnCount: Int? = nil, covers: [String]? = nil, coveredTurns: Int? = nil, coveredSegments: Int? = nil) {
+      self.id = id
+      self.kind = kind
+      self.seq = seq
+      self.level = level
+      self.coversFrom = coversFrom
+      self.coversTo = coversTo
+      self.title = title
+      self.tags = tags
+      self.summary = summary
+      self.summaryQuality = summaryQuality
+      self.pinned = pinned
+      self.parentFoldId = parentFoldId
+      self.turnCount = turnCount
+      self.covers = covers
+      self.coveredTurns = coveredTurns
+      self.coveredSegments = coveredSegments
+    }
+    public init(from decoder: any Decoder) throws {
+      let c = try decoder.container(keyedBy: Key.self)
+      self.id = try c.decode(String.self, forKey: Key("id"))
+      self.kind = try c.decode(PaLineTreeNodeKind.self, forKey: Key("kind"))
+      self.seq = try c.decode(Int.self, forKey: Key("seq"))
+      self.level = try c.decode(Int.self, forKey: Key("level"))
+      self.coversFrom = try c.decode(String.self, forKey: Key("coversFrom"))
+      self.coversTo = try c.decode(String.self, forKey: Key("coversTo"))
+      self.title = try c.decode(String.self, forKey: Key("title"))
+      self.tags = try c.decode([String].self, forKey: Key("tags"))
+      self.summary = try c.decode(String.self, forKey: Key("summary"))
+      self.summaryQuality = try c.decode(PaLineTreeNodeSummaryQuality.self, forKey: Key("summaryQuality"))
+      self.pinned = try c.decode(Bool.self, forKey: Key("pinned"))
+      self.parentFoldId = try c.decodeIfPresent(String.self, forKey: Key("parentFoldId"))
+      self.turnCount = try c.decodeIfPresent(Int.self, forKey: Key("turnCount"))
+      self.covers = try c.decodeIfPresent([String].self, forKey: Key("covers"))
+      self.coveredTurns = try c.decodeIfPresent(Int.self, forKey: Key("coveredTurns"))
+      self.coveredSegments = try c.decodeIfPresent(Int.self, forKey: Key("coveredSegments"))
+    }
+    public func encode(to encoder: any Encoder) throws {
+      var c = encoder.container(keyedBy: Key.self)
+      try c.encode(self.id, forKey: Key("id"))
+      try c.encode(self.kind, forKey: Key("kind"))
+      try c.encode(self.seq, forKey: Key("seq"))
+      try c.encode(self.level, forKey: Key("level"))
+      try c.encode(self.coversFrom, forKey: Key("coversFrom"))
+      try c.encode(self.coversTo, forKey: Key("coversTo"))
+      try c.encode(self.title, forKey: Key("title"))
+      try c.encode(self.tags, forKey: Key("tags"))
+      try c.encode(self.summary, forKey: Key("summary"))
+      try c.encode(self.summaryQuality, forKey: Key("summaryQuality"))
+      try c.encode(self.pinned, forKey: Key("pinned"))
+      try c.encodeIfPresent(self.parentFoldId, forKey: Key("parentFoldId"))
+      try c.encodeIfPresent(self.turnCount, forKey: Key("turnCount"))
+      try c.encodeIfPresent(self.covers, forKey: Key("covers"))
+      try c.encodeIfPresent(self.coveredTurns, forKey: Key("coveredTurns"))
+      try c.encodeIfPresent(self.coveredSegments, forKey: Key("coveredSegments"))
+    }
+  }
+
+  public struct PaLineTreeParams: Codable, Sendable, Equatable {
+    public init() {
+    }
+    public init(from decoder: any Decoder) throws {
+      _ = try decoder.container(keyedBy: Key.self)
+    }
+    public func encode(to encoder: any Encoder) throws {
+      _ = encoder.container(keyedBy: Key.self)
+    }
+  }
+
+  public struct PaLineTreeResult: Codable, Sendable, Equatable {
+    public var hostMachineId: String
+    public var paSessionId: String
+    public var headTurns: Int
+    public var maxPins: Int
+    public var pins: [String]
+    public var nodes: [PaLineTreeNode]
+    public var inRound: Bool
+    public init(hostMachineId: String, paSessionId: String, headTurns: Int, maxPins: Int, pins: [String], nodes: [PaLineTreeNode], inRound: Bool) {
+      self.hostMachineId = hostMachineId
+      self.paSessionId = paSessionId
+      self.headTurns = headTurns
+      self.maxPins = maxPins
+      self.pins = pins
+      self.nodes = nodes
+      self.inRound = inRound
+    }
+    public init(from decoder: any Decoder) throws {
+      let c = try decoder.container(keyedBy: Key.self)
+      self.hostMachineId = try c.decode(String.self, forKey: Key("hostMachineId"))
+      self.paSessionId = try c.decode(String.self, forKey: Key("paSessionId"))
+      self.headTurns = try c.decode(Int.self, forKey: Key("headTurns"))
+      self.maxPins = try c.decode(Int.self, forKey: Key("maxPins"))
+      self.pins = try c.decode([String].self, forKey: Key("pins"))
+      self.nodes = try c.decode([PaLineTreeNode].self, forKey: Key("nodes"))
+      self.inRound = try c.decode(Bool.self, forKey: Key("inRound"))
+    }
+    public func encode(to encoder: any Encoder) throws {
+      var c = encoder.container(keyedBy: Key.self)
+      try c.encode(self.hostMachineId, forKey: Key("hostMachineId"))
+      try c.encode(self.paSessionId, forKey: Key("paSessionId"))
+      try c.encode(self.headTurns, forKey: Key("headTurns"))
+      try c.encode(self.maxPins, forKey: Key("maxPins"))
+      try c.encode(self.pins, forKey: Key("pins"))
+      try c.encode(self.nodes, forKey: Key("nodes"))
+      try c.encode(self.inRound, forKey: Key("inRound"))
+    }
+  }
+
+  public enum PaMessageStyle: String, Codable, Sendable, Equatable, CaseIterable {
+    case lody = "lody"
+    case telegram = "telegram"
+  }
+
+  public enum PaReactionWakeMode: String, Codable, Sendable, Equatable, CaseIterable {
+    case silent = "silent"
+    case confirmOnly = "confirm_only"
+    case always = "always"
+  }
+
+  public struct PaReactParams: Codable, Sendable, Equatable {
+    public var turnId: String?
+    public var targetId: String
+    public var quote: String?
+    public var emoji: String
+    public var active: Bool
+    public init(turnId: String? = nil, targetId: String, quote: String? = nil, emoji: String, active: Bool) {
+      self.turnId = turnId
+      self.targetId = targetId
+      self.quote = quote
+      self.emoji = emoji
+      self.active = active
+    }
+    public init(from decoder: any Decoder) throws {
+      let c = try decoder.container(keyedBy: Key.self)
+      self.turnId = try c.decodeIfPresent(String.self, forKey: Key("turnId"))
+      self.targetId = try c.decode(String.self, forKey: Key("targetId"))
+      self.quote = try c.decodeIfPresent(String.self, forKey: Key("quote"))
+      self.emoji = try c.decode(String.self, forKey: Key("emoji"))
+      self.active = try c.decode(Bool.self, forKey: Key("active"))
+    }
+    public func encode(to encoder: any Encoder) throws {
+      var c = encoder.container(keyedBy: Key.self)
+      try c.encodeIfPresent(self.turnId, forKey: Key("turnId"))
+      try c.encode(self.targetId, forKey: Key("targetId"))
+      try c.encodeIfPresent(self.quote, forKey: Key("quote"))
+      try c.encode(self.emoji, forKey: Key("emoji"))
+      try c.encode(self.active, forKey: Key("active"))
+    }
+  }
+
+  public struct PaReactResult: Codable, Sendable, Equatable {
+    public var ok: Bool
+    public var queued: Bool
+    public var woke: Bool
+    public init(ok: Bool, queued: Bool, woke: Bool) {
+      self.ok = ok
+      self.queued = queued
+      self.woke = woke
+    }
+    public init(from decoder: any Decoder) throws {
+      let c = try decoder.container(keyedBy: Key.self)
+      self.ok = try c.decode(Bool.self, forKey: Key("ok"))
+      self.queued = try c.decode(Bool.self, forKey: Key("queued"))
+      self.woke = try c.decode(Bool.self, forKey: Key("woke"))
+    }
+    public func encode(to encoder: any Encoder) throws {
+      var c = encoder.container(keyedBy: Key.self)
+      try c.encode(self.ok, forKey: Key("ok"))
+      try c.encode(self.queued, forKey: Key("queued"))
+      try c.encode(self.woke, forKey: Key("woke"))
+    }
+  }
+
+  public enum PaReplyToFrom: String, Codable, Sendable, Equatable, CaseIterable {
+    case pa = "pa"
+    case user = "user"
+    case sessionCard = "session_card"
+  }
+
+  public struct PaReplyTo: Codable, Sendable, Equatable {
+    public var targetId: String
+    public var from: PaReplyToFrom
+    public var linkedSessionId: String?
+    public var quote: String
+    public init(targetId: String, from: PaReplyToFrom, linkedSessionId: String? = nil, quote: String) {
+      self.targetId = targetId
+      self.from = from
+      self.linkedSessionId = linkedSessionId
+      self.quote = quote
+    }
+    public init(from decoder: any Decoder) throws {
+      let c = try decoder.container(keyedBy: Key.self)
+      self.targetId = try c.decode(String.self, forKey: Key("targetId"))
+      self.from = try c.decode(PaReplyToFrom.self, forKey: Key("from"))
+      self.linkedSessionId = try c.decodeIfPresent(String.self, forKey: Key("linkedSessionId"))
+      self.quote = try c.decode(String.self, forKey: Key("quote"))
+    }
+    public func encode(to encoder: any Encoder) throws {
+      var c = encoder.container(keyedBy: Key.self)
+      try c.encode(self.targetId, forKey: Key("targetId"))
+      try c.encode(self.from, forKey: Key("from"))
+      try c.encodeIfPresent(self.linkedSessionId, forKey: Key("linkedSessionId"))
+      try c.encode(self.quote, forKey: Key("quote"))
+    }
+  }
+
+  public struct PaSetting: Codable, Sendable, Equatable {
+    public var v: Int
+    public var paSessionId: String
+    public var hostMachineId: String
+    public var legacyBoardsMode: PaLegacyBoardsMode
+    public var holdMs: Int
+    public var messageStyle: PaMessageStyle
+    public var messageStyleExplicit: Bool
+    public var displayName: String
+    public var avatar: String
+    public var quickReactions: [String]
+    public var reactionWakeMode: PaReactionWakeMode
+    public var attentionPromptScope: PaAttentionPromptScope
+    public init(v: Int, paSessionId: String, hostMachineId: String, legacyBoardsMode: PaLegacyBoardsMode, holdMs: Int, messageStyle: PaMessageStyle, messageStyleExplicit: Bool, displayName: String, avatar: String, quickReactions: [String], reactionWakeMode: PaReactionWakeMode, attentionPromptScope: PaAttentionPromptScope) {
+      self.v = v
+      self.paSessionId = paSessionId
+      self.hostMachineId = hostMachineId
+      self.legacyBoardsMode = legacyBoardsMode
+      self.holdMs = holdMs
+      self.messageStyle = messageStyle
+      self.messageStyleExplicit = messageStyleExplicit
+      self.displayName = displayName
+      self.avatar = avatar
+      self.quickReactions = quickReactions
+      self.reactionWakeMode = reactionWakeMode
+      self.attentionPromptScope = attentionPromptScope
+    }
+    public init(from decoder: any Decoder) throws {
+      let c = try decoder.container(keyedBy: Key.self)
+      self.v = try c.decode(Int.self, forKey: Key("v"))
+      self.paSessionId = try c.decode(String.self, forKey: Key("paSessionId"))
+      self.hostMachineId = try c.decode(String.self, forKey: Key("hostMachineId"))
+      self.legacyBoardsMode = try c.decode(PaLegacyBoardsMode.self, forKey: Key("legacyBoardsMode"))
+      self.holdMs = try c.decode(Int.self, forKey: Key("holdMs"))
+      self.messageStyle = try c.decode(PaMessageStyle.self, forKey: Key("messageStyle"))
+      self.messageStyleExplicit = try c.decode(Bool.self, forKey: Key("messageStyleExplicit"))
+      self.displayName = try c.decode(String.self, forKey: Key("displayName"))
+      self.avatar = try c.decode(String.self, forKey: Key("avatar"))
+      self.quickReactions = try c.decode([String].self, forKey: Key("quickReactions"))
+      self.reactionWakeMode = try c.decode(PaReactionWakeMode.self, forKey: Key("reactionWakeMode"))
+      self.attentionPromptScope = try c.decode(PaAttentionPromptScope.self, forKey: Key("attentionPromptScope"))
+    }
+    public func encode(to encoder: any Encoder) throws {
+      var c = encoder.container(keyedBy: Key.self)
+      try c.encode(self.v, forKey: Key("v"))
+      try c.encode(self.paSessionId, forKey: Key("paSessionId"))
+      try c.encode(self.hostMachineId, forKey: Key("hostMachineId"))
+      try c.encode(self.legacyBoardsMode, forKey: Key("legacyBoardsMode"))
+      try c.encode(self.holdMs, forKey: Key("holdMs"))
+      try c.encode(self.messageStyle, forKey: Key("messageStyle"))
+      try c.encode(self.messageStyleExplicit, forKey: Key("messageStyleExplicit"))
+      try c.encode(self.displayName, forKey: Key("displayName"))
+      try c.encode(self.avatar, forKey: Key("avatar"))
+      try c.encode(self.quickReactions, forKey: Key("quickReactions"))
+      try c.encode(self.reactionWakeMode, forKey: Key("reactionWakeMode"))
+      try c.encode(self.attentionPromptScope, forKey: Key("attentionPromptScope"))
+    }
+  }
+
+  public struct PaSettingsPatch: Codable, Sendable, Equatable {
+    public var hostMachineId: String?
+    public var legacyBoardsMode: PaLegacyBoardsMode?
+    public var holdMs: Int?
+    public var messageStyle: PaMessageStyle?
+    public var displayName: String?
+    public var avatar: String?
+    public var quickReactions: [String]?
+    public var reactionWakeMode: PaReactionWakeMode?
+    public var attentionPromptScope: PaAttentionPromptScope?
+    public init(hostMachineId: String? = nil, legacyBoardsMode: PaLegacyBoardsMode? = nil, holdMs: Int? = nil, messageStyle: PaMessageStyle? = nil, displayName: String? = nil, avatar: String? = nil, quickReactions: [String]? = nil, reactionWakeMode: PaReactionWakeMode? = nil, attentionPromptScope: PaAttentionPromptScope? = nil) {
+      self.hostMachineId = hostMachineId
+      self.legacyBoardsMode = legacyBoardsMode
+      self.holdMs = holdMs
+      self.messageStyle = messageStyle
+      self.displayName = displayName
+      self.avatar = avatar
+      self.quickReactions = quickReactions
+      self.reactionWakeMode = reactionWakeMode
+      self.attentionPromptScope = attentionPromptScope
+    }
+    public init(from decoder: any Decoder) throws {
+      let c = try decoder.container(keyedBy: Key.self)
+      self.hostMachineId = try c.decodeIfPresent(String.self, forKey: Key("hostMachineId"))
+      self.legacyBoardsMode = try c.decodeIfPresent(PaLegacyBoardsMode.self, forKey: Key("legacyBoardsMode"))
+      self.holdMs = try c.decodeIfPresent(Int.self, forKey: Key("holdMs"))
+      self.messageStyle = try c.decodeIfPresent(PaMessageStyle.self, forKey: Key("messageStyle"))
+      self.displayName = try c.decodeIfPresent(String.self, forKey: Key("displayName"))
+      self.avatar = try c.decodeIfPresent(String.self, forKey: Key("avatar"))
+      self.quickReactions = try c.decodeIfPresent([String].self, forKey: Key("quickReactions"))
+      self.reactionWakeMode = try c.decodeIfPresent(PaReactionWakeMode.self, forKey: Key("reactionWakeMode"))
+      self.attentionPromptScope = try c.decodeIfPresent(PaAttentionPromptScope.self, forKey: Key("attentionPromptScope"))
+    }
+    public func encode(to encoder: any Encoder) throws {
+      var c = encoder.container(keyedBy: Key.self)
+      try c.encodeIfPresent(self.hostMachineId, forKey: Key("hostMachineId"))
+      try c.encodeIfPresent(self.legacyBoardsMode, forKey: Key("legacyBoardsMode"))
+      try c.encodeIfPresent(self.holdMs, forKey: Key("holdMs"))
+      try c.encodeIfPresent(self.messageStyle, forKey: Key("messageStyle"))
+      try c.encodeIfPresent(self.displayName, forKey: Key("displayName"))
+      try c.encodeIfPresent(self.avatar, forKey: Key("avatar"))
+      try c.encodeIfPresent(self.quickReactions, forKey: Key("quickReactions"))
+      try c.encodeIfPresent(self.reactionWakeMode, forKey: Key("reactionWakeMode"))
+      try c.encodeIfPresent(self.attentionPromptScope, forKey: Key("attentionPromptScope"))
+    }
+  }
+
+  public struct PaSwitchHostParams: Codable, Sendable, Equatable {
+    public var targetMachineId: String
+    public init(targetMachineId: String) {
+      self.targetMachineId = targetMachineId
+    }
+    public init(from decoder: any Decoder) throws {
+      let c = try decoder.container(keyedBy: Key.self)
+      self.targetMachineId = try c.decode(String.self, forKey: Key("targetMachineId"))
+    }
+    public func encode(to encoder: any Encoder) throws {
+      var c = encoder.container(keyedBy: Key.self)
+      try c.encode(self.targetMachineId, forKey: Key("targetMachineId"))
+    }
+  }
+
+  public struct PaSwitchHostResult: Codable, Sendable, Equatable {
+    public var ok: Bool
+    public var hostMachineId: String
+    public var syncedFiles: Int
+    public var setting: PaSetting
+    public init(ok: Bool, hostMachineId: String, syncedFiles: Int, setting: PaSetting) {
+      self.ok = ok
+      self.hostMachineId = hostMachineId
+      self.syncedFiles = syncedFiles
+      self.setting = setting
+    }
+    public init(from decoder: any Decoder) throws {
+      let c = try decoder.container(keyedBy: Key.self)
+      self.ok = try c.decode(Bool.self, forKey: Key("ok"))
+      self.hostMachineId = try c.decode(String.self, forKey: Key("hostMachineId"))
+      self.syncedFiles = try c.decode(Int.self, forKey: Key("syncedFiles"))
+      self.setting = try c.decode(PaSetting.self, forKey: Key("setting"))
+    }
+    public func encode(to encoder: any Encoder) throws {
+      var c = encoder.container(keyedBy: Key.self)
+      try c.encode(self.ok, forKey: Key("ok"))
+      try c.encode(self.hostMachineId, forKey: Key("hostMachineId"))
+      try c.encode(self.syncedFiles, forKey: Key("syncedFiles"))
+      try c.encode(self.setting, forKey: Key("setting"))
+    }
+  }
+
+  public struct PaUpdateSettingsParams: Codable, Sendable, Equatable {
+    public var patch: PaSettingsPatch
+    public init(patch: PaSettingsPatch) {
+      self.patch = patch
+    }
+    public init(from decoder: any Decoder) throws {
+      let c = try decoder.container(keyedBy: Key.self)
+      self.patch = try c.decode(PaSettingsPatch.self, forKey: Key("patch"))
+    }
+    public func encode(to encoder: any Encoder) throws {
+      var c = encoder.container(keyedBy: Key.self)
+      try c.encode(self.patch, forKey: Key("patch"))
+    }
+  }
+
+  public struct PaUpdateSettingsResult: Codable, Sendable, Equatable {
+    public var ok: Bool
+    public var setting: PaSetting
+    public init(ok: Bool, setting: PaSetting) {
+      self.ok = ok
+      self.setting = setting
+    }
+    public init(from decoder: any Decoder) throws {
+      let c = try decoder.container(keyedBy: Key.self)
+      self.ok = try c.decode(Bool.self, forKey: Key("ok"))
+      self.setting = try c.decode(PaSetting.self, forKey: Key("setting"))
+    }
+    public func encode(to encoder: any Encoder) throws {
+      var c = encoder.container(keyedBy: Key.self)
+      try c.encode(self.ok, forKey: Key("ok"))
+      try c.encode(self.setting, forKey: Key("setting"))
+    }
+  }
+
   public struct PinSection: Codable, Sendable, Equatable {
     public var id: String
     public var name: String
@@ -9114,8 +9970,12 @@ extension RuntimeContract {
     public var configOptionValues: [String: JSONValue]?
     public var agentRoleId: ClearableString?
     public var mcpServerIds: [String]?
+    public var isPaSession: Bool?
+    public var paHoldMs: Int?
+    public var paImmediate: Bool?
+    public var paReplyTo: PaReplyTo?
     public var billingEntitlement: BillingEntitlement?
-    public init(sessionId: String, id: String? = nil, backgroundTaskId: String? = nil, queue: Bool? = nil, guide: Bool? = nil, deliveryKind: String? = nil, machineId: String, userId: String? = nil, text: String, attachmentBlocks: [[String: JSONValue]]? = nil, quotes: [MessageQuoteInput]? = nil, cliType: String? = nil, agentType: String? = nil, resume: String? = nil, modelId: ClearableString? = nil, modeId: String? = nil, reasoningEffort: ClearableString? = nil, reasoningEffortConfigId: String? = nil, configOptionValues: [String: JSONValue]? = nil, agentRoleId: ClearableString? = nil, mcpServerIds: [String]? = nil, billingEntitlement: BillingEntitlement?) {
+    public init(sessionId: String, id: String? = nil, backgroundTaskId: String? = nil, queue: Bool? = nil, guide: Bool? = nil, deliveryKind: String? = nil, machineId: String, userId: String? = nil, text: String, attachmentBlocks: [[String: JSONValue]]? = nil, quotes: [MessageQuoteInput]? = nil, cliType: String? = nil, agentType: String? = nil, resume: String? = nil, modelId: ClearableString? = nil, modeId: String? = nil, reasoningEffort: ClearableString? = nil, reasoningEffortConfigId: String? = nil, configOptionValues: [String: JSONValue]? = nil, agentRoleId: ClearableString? = nil, mcpServerIds: [String]? = nil, isPaSession: Bool? = nil, paHoldMs: Int? = nil, paImmediate: Bool? = nil, paReplyTo: PaReplyTo? = nil, billingEntitlement: BillingEntitlement?) {
       self.sessionId = sessionId
       self.id = id
       self.backgroundTaskId = backgroundTaskId
@@ -9137,6 +9997,10 @@ extension RuntimeContract {
       self.configOptionValues = configOptionValues
       self.agentRoleId = agentRoleId
       self.mcpServerIds = mcpServerIds
+      self.isPaSession = isPaSession
+      self.paHoldMs = paHoldMs
+      self.paImmediate = paImmediate
+      self.paReplyTo = paReplyTo
       self.billingEntitlement = billingEntitlement
     }
     public init(from decoder: any Decoder) throws {
@@ -9162,6 +10026,10 @@ extension RuntimeContract {
       self.configOptionValues = try c.decodeIfPresent([String: JSONValue].self, forKey: Key("configOptionValues"))
       self.agentRoleId = try c.decodeIfPresent(ClearableString.self, forKey: Key("agentRoleId"))
       self.mcpServerIds = try c.decodeIfPresent([String].self, forKey: Key("mcpServerIds"))
+      self.isPaSession = try c.decodeIfPresent(Bool.self, forKey: Key("isPaSession"))
+      self.paHoldMs = try c.decodeIfPresent(Int.self, forKey: Key("paHoldMs"))
+      self.paImmediate = try c.decodeIfPresent(Bool.self, forKey: Key("paImmediate"))
+      self.paReplyTo = try c.decodeIfPresent(PaReplyTo.self, forKey: Key("paReplyTo"))
       self.billingEntitlement = try c.decode(BillingEntitlement?.self, forKey: Key("billingEntitlement"))
     }
     public func encode(to encoder: any Encoder) throws {
@@ -9187,6 +10055,10 @@ extension RuntimeContract {
       try c.encodeIfPresent(self.configOptionValues, forKey: Key("configOptionValues"))
       try c.encodeIfPresent(self.agentRoleId, forKey: Key("agentRoleId"))
       try c.encodeIfPresent(self.mcpServerIds, forKey: Key("mcpServerIds"))
+      try c.encodeIfPresent(self.isPaSession, forKey: Key("isPaSession"))
+      try c.encodeIfPresent(self.paHoldMs, forKey: Key("paHoldMs"))
+      try c.encodeIfPresent(self.paImmediate, forKey: Key("paImmediate"))
+      try c.encodeIfPresent(self.paReplyTo, forKey: Key("paReplyTo"))
       try c.encode(self.billingEntitlement, forKey: Key("billingEntitlement"))
     }
   }
@@ -12890,6 +13762,96 @@ extension RuntimeContract {
         return nil
       }
     }
+    public enum PaEnsure: RuntimeCall {
+      public typealias Params = RuntimeContract.PaEnsureParams
+      public typealias Result = RuntimeContract.PaEnsureResult
+      public static let method = "paEnsure"
+      public static let timeout: Double = 45
+      public static func result(_ value: RuntimeContract.CallResult) -> Result? {
+        if case .paEnsure(let result) = value { return result }
+        return nil
+      }
+    }
+    public enum PaFlushHold: RuntimeCall {
+      public typealias Params = RuntimeContract.PaFlushHoldParams
+      public typealias Result = RuntimeContract.PaFlushHoldResult
+      public static let method = "paFlushHold"
+      public static let timeout: Double = 30
+      public static func result(_ value: RuntimeContract.CallResult) -> Result? {
+        if case .paFlushHold(let result) = value { return result }
+        return nil
+      }
+    }
+    public enum PaLineExpand: RuntimeCall {
+      public typealias Params = RuntimeContract.PaLineExpandParams
+      public typealias Result = RuntimeContract.PaLineExpandResult
+      public static let method = "paLineExpand"
+      public static let timeout: Double = 30
+      public static func result(_ value: RuntimeContract.CallResult) -> Result? {
+        if case .paLineExpand(let result) = value { return result }
+        return nil
+      }
+    }
+    public enum PaLineFold: RuntimeCall {
+      public typealias Params = RuntimeContract.PaLineFoldParams
+      public typealias Result = RuntimeContract.PaLineFoldResult
+      public static let method = "paLineFold"
+      public static let timeout: Double = 120
+      public static func result(_ value: RuntimeContract.CallResult) -> Result? {
+        if case .paLineFold(let result) = value { return result }
+        return nil
+      }
+    }
+    public enum PaLinePin: RuntimeCall {
+      public typealias Params = RuntimeContract.PaLinePinParams
+      public typealias Result = RuntimeContract.PaLinePinResult
+      public static let method = "paLinePin"
+      public static let timeout: Double = 30
+      public static func result(_ value: RuntimeContract.CallResult) -> Result? {
+        if case .paLinePin(let result) = value { return result }
+        return nil
+      }
+    }
+    public enum PaLineTree: RuntimeCall {
+      public typealias Params = RuntimeContract.PaLineTreeParams
+      public typealias Result = RuntimeContract.PaLineTreeResult
+      public static let method = "paLineTree"
+      public static let timeout: Double = 30
+      public static func result(_ value: RuntimeContract.CallResult) -> Result? {
+        if case .paLineTree(let result) = value { return result }
+        return nil
+      }
+    }
+    public enum PaReact: RuntimeCall {
+      public typealias Params = RuntimeContract.PaReactParams
+      public typealias Result = RuntimeContract.PaReactResult
+      public static let method = "paReact"
+      public static let timeout: Double = 30
+      public static func result(_ value: RuntimeContract.CallResult) -> Result? {
+        if case .paReact(let result) = value { return result }
+        return nil
+      }
+    }
+    public enum PaSwitchHost: RuntimeCall {
+      public typealias Params = RuntimeContract.PaSwitchHostParams
+      public typealias Result = RuntimeContract.PaSwitchHostResult
+      public static let method = "paSwitchHost"
+      public static let timeout: Double = 90
+      public static func result(_ value: RuntimeContract.CallResult) -> Result? {
+        if case .paSwitchHost(let result) = value { return result }
+        return nil
+      }
+    }
+    public enum PaUpdateSettings: RuntimeCall {
+      public typealias Params = RuntimeContract.PaUpdateSettingsParams
+      public typealias Result = RuntimeContract.PaUpdateSettingsResult
+      public static let method = "paUpdateSettings"
+      public static let timeout: Double = 30
+      public static func result(_ value: RuntimeContract.CallResult) -> Result? {
+        if case .paUpdateSettings(let result) = value { return result }
+        return nil
+      }
+    }
     public enum Ping: RuntimeCall {
       public typealias Params = RuntimeContract.Empty
       public typealias Result = RuntimeContract.Empty
@@ -13332,6 +14294,15 @@ extension RuntimeContract {
     case mcpCatalog(RuntimeContract.McpCatalogResult)
     case mentionCatalog(RuntimeContract.MentionCatalog)
     case openSession(RuntimeContract.Empty)
+    case paEnsure(RuntimeContract.PaEnsureResult)
+    case paFlushHold(RuntimeContract.PaFlushHoldResult)
+    case paLineExpand(RuntimeContract.PaLineExpandResult)
+    case paLineFold(RuntimeContract.PaLineFoldResult)
+    case paLinePin(RuntimeContract.PaLinePinResult)
+    case paLineTree(RuntimeContract.PaLineTreeResult)
+    case paReact(RuntimeContract.PaReactResult)
+    case paSwitchHost(RuntimeContract.PaSwitchHostResult)
+    case paUpdateSettings(RuntimeContract.PaUpdateSettingsResult)
     case ping(RuntimeContract.Empty)
     case pinSession(RuntimeContract.Empty)
     case probeSchema(RuntimeContract.ProbeSchemaReport)
@@ -13480,6 +14451,15 @@ extension RuntimeContract {
         case "mcpCatalog": message = .result(id: id, .mcpCatalog(try c.decode(RuntimeContract.McpCatalogResult.self, forKey: Key("payload"))))
         case "mentionCatalog": message = .result(id: id, .mentionCatalog(try c.decode(RuntimeContract.MentionCatalog.self, forKey: Key("payload"))))
         case "openSession": message = .result(id: id, .openSession(try c.decode(RuntimeContract.Empty.self, forKey: Key("payload"))))
+        case "paEnsure": message = .result(id: id, .paEnsure(try c.decode(RuntimeContract.PaEnsureResult.self, forKey: Key("payload"))))
+        case "paFlushHold": message = .result(id: id, .paFlushHold(try c.decode(RuntimeContract.PaFlushHoldResult.self, forKey: Key("payload"))))
+        case "paLineExpand": message = .result(id: id, .paLineExpand(try c.decode(RuntimeContract.PaLineExpandResult.self, forKey: Key("payload"))))
+        case "paLineFold": message = .result(id: id, .paLineFold(try c.decode(RuntimeContract.PaLineFoldResult.self, forKey: Key("payload"))))
+        case "paLinePin": message = .result(id: id, .paLinePin(try c.decode(RuntimeContract.PaLinePinResult.self, forKey: Key("payload"))))
+        case "paLineTree": message = .result(id: id, .paLineTree(try c.decode(RuntimeContract.PaLineTreeResult.self, forKey: Key("payload"))))
+        case "paReact": message = .result(id: id, .paReact(try c.decode(RuntimeContract.PaReactResult.self, forKey: Key("payload"))))
+        case "paSwitchHost": message = .result(id: id, .paSwitchHost(try c.decode(RuntimeContract.PaSwitchHostResult.self, forKey: Key("payload"))))
+        case "paUpdateSettings": message = .result(id: id, .paUpdateSettings(try c.decode(RuntimeContract.PaUpdateSettingsResult.self, forKey: Key("payload"))))
         case "ping": message = .result(id: id, .ping(try c.decode(RuntimeContract.Empty.self, forKey: Key("payload"))))
         case "pinSession": message = .result(id: id, .pinSession(try c.decode(RuntimeContract.Empty.self, forKey: Key("payload"))))
         case "probeSchema": message = .result(id: id, .probeSchema(try c.decode(RuntimeContract.ProbeSchemaReport.self, forKey: Key("payload"))))

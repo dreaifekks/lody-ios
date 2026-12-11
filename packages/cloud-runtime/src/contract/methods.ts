@@ -112,6 +112,26 @@ import {
   StatusViewCommandResult,
 } from './status-view.ts';
 import {
+  PaEnsureParams,
+  PaEnsureResult,
+  PaFlushHoldParams,
+  PaFlushHoldResult,
+  PaLineExpandParams,
+  PaLineExpandResult,
+  PaLineFoldParams,
+  PaLineFoldResult,
+  PaLinePinParams,
+  PaLinePinResult,
+  PaLineTreeParams,
+  PaLineTreeResult,
+  PaReactParams,
+  PaReactResult,
+  PaSwitchHostParams,
+  PaSwitchHostResult,
+  PaUpdateSettingsParams,
+  PaUpdateSettingsResult,
+} from './pa.ts';
+import {
   TodayAppendSessionParams,
   TodayAppendSessionResult,
   TodayClosePageParams,
@@ -556,6 +576,51 @@ export const runtimeCalls = {
   todayAppendSession: {
     params: TodayAppendSessionParams,
     result: TodayAppendSessionResult,
+    timeoutMs: 30_000,
+  },
+  paEnsure: {
+    params: PaEnsureParams,
+    result: PaEnsureResult,
+    timeoutMs: 45_000,
+  },
+  paLineTree: {
+    params: PaLineTreeParams,
+    result: PaLineTreeResult,
+    timeoutMs: 30_000,
+  },
+  paLineExpand: {
+    params: PaLineExpandParams,
+    result: PaLineExpandResult,
+    timeoutMs: 30_000,
+  },
+  paLinePin: {
+    params: PaLinePinParams,
+    result: PaLinePinResult,
+    timeoutMs: 30_000,
+  },
+  paLineFold: {
+    params: PaLineFoldParams,
+    result: PaLineFoldResult,
+    timeoutMs: 120_000,
+  },
+  paSwitchHost: {
+    params: PaSwitchHostParams,
+    result: PaSwitchHostResult,
+    timeoutMs: 90_000,
+  },
+  paFlushHold: {
+    params: PaFlushHoldParams,
+    result: PaFlushHoldResult,
+    timeoutMs: 30_000,
+  },
+  paUpdateSettings: {
+    params: PaUpdateSettingsParams,
+    result: PaUpdateSettingsResult,
+    timeoutMs: 30_000,
+  },
+  paReact: {
+    params: PaReactParams,
+    result: PaReactResult,
     timeoutMs: 30_000,
   },
 } satisfies Record<string, CallSpec>;

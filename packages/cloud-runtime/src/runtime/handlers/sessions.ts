@@ -920,6 +920,13 @@ export function registerSessions(
           { cliType: wire.cliType, agentType: wire.agentType },
         )
       : undefined;
+    const paSetting = state.hebi8Pa;
+    const isPaSession =
+      wire.isPaSession === true ||
+      (Boolean(paSetting?.paSessionId) &&
+        wire.sessionId === paSetting?.paSessionId);
+    const paHoldMs =
+      wire.paHoldMs !== undefined ? wire.paHoldMs : paSetting?.holdMs;
     const args = {
       ...wire,
       modelId: cleared(wire.modelId),
@@ -927,6 +934,8 @@ export function registerSessions(
       agentRoleId: cleared(wire.agentRoleId),
       agentConfigId,
       roleCapability,
+      isPaSession,
+      paHoldMs,
     };
     const sourceWorkspace = state.workspace;
     const source = {

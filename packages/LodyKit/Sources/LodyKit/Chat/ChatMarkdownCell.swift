@@ -150,6 +150,7 @@ final class ChatTableSelectionDelegate: TextSelectionGroupDelegate {
 extension LodyChatView: TextSelectionGroupDelegate {
   func collectionView(_ collectionView: UICollectionView, willDisplay cell: UICollectionViewCell, forItemAt indexPath: IndexPath) {
     (cell as? ChatMarkdownCell)?.setDisplayActive(true)
+    (cell as? PaBubbleCell)?.setDisplayActive(true)
     if let chatCell = cell as? ChatCell {
       if let id = dataSource.itemIdentifier(for: indexPath), let row = rows[id], row.kind == "duration", chatCell.row?.text != row.text {
         chatCell.updateDuration(row)
@@ -163,6 +164,7 @@ extension LodyChatView: TextSelectionGroupDelegate {
       (cell as? ChatMarkdownCell)?.clearSelection()
       (cell as? ChatPlanCell)?.clearSelection()
       (cell as? ChatMarkdownCell)?.setDisplayActive(false)
+      (cell as? PaBubbleCell)?.setDisplayActive(false)
       (cell as? ChatCell)?.setDisplayActive(false)
     }
   }

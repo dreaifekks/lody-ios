@@ -7,6 +7,7 @@ struct OutboxForeground: Equatable, Sendable {
   var overflow = false
   var serverCreated = false
   var steerable = false
+  var isPaSession = false
   var promptBusy = false
   var queuedMessageBehavior = "queue"
   var transcript = SessionTranscriptFacts()
@@ -18,6 +19,12 @@ struct OutboxForeground: Equatable, Sendable {
   }
 
   func plan(_ send: [String: OutboxValue]) -> (queue: Bool, guide: Bool) {
+    if isPaSession || send["isPaSession"] == .bool(true) {
+      // Hebi8 PA never enters the normal movableList message queue (`mq`).
+      // During an active round, send through `guide` (`session/steer`); when idle
+      // (including inside a `holdMs` coalescing window), append directly to `history`.
+      return (false, transcript.unfinishedTurnId != nil)
+    }
     let busy = send["queue"] == .bool(true) || promptBusy
     let route = Self.route(promptBusy: busy, unfinishedTurn: transcript.unfinishedTurnId != nil, behavior: queuedMessageBehavior)
     var requested = route == .guide

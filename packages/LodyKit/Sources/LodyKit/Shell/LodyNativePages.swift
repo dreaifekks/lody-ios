@@ -105,6 +105,7 @@ enum LodyNativePages {
     "permission-sheet-preview": { params in PermissionSheetPreviewController(scenario: params["scenario"] as! String) },
     "permission-native-preview": { params in PermissionPreviewController(waiting: params["waiting"] as? Bool == true) },
     "session-preview": { params in SessionPreviewController(scenario: params["scenario"] as? String ?? "live") },
+    "hebi8-pa-preview": { _ in Hebi8PaPreviewController() },
     "send-preview": { params in SendPreviewController(params: params) },
     "agent-error-preview": { _ in AgentErrorPreviewController() },
     "machine-settings": { params in RemoteSettingsController(kind: "machine", scope: .live(params)) },

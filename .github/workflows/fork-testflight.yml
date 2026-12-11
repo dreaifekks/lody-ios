@@ -11,6 +11,10 @@ on:
         description: 'Optional TestFlight notes'
         required: false
         type: string
+      runs_on:
+        description: 'Optional JSON runner label override (defaults to hosted xcode-27)'
+        required: false
+        type: string
 
 # A newer push replaces a still-pending one; a running archive is never cancelled.
 concurrency:
@@ -27,9 +31,8 @@ jobs:
     uses: ./.github/workflows/release.yml
     with:
       notes: ${{ inputs.notes }}
-      # The fork owner's Mac mini, a self-hosted runner (mirroring Lody's
-      # lan-build.yml): hosted xcode-27 runners kept failing to acquire
-      # capacity. This workflow runs only on pushed tf-* tags or manual
-      # dispatch, never on pull requests.
-      runs_on: '["self-hosted","macOS","ARM64","lody-mini"]'
+      # Official GitHub-hosted ARM64 `xcode-27` image (macOS 27 with Xcode 27.1
+      # and 27.2 preinstalled), overridable via workflow input or repository
+      # variable LODY_TESTFLIGHT_RUNS_ON (for example a self-hosted Mac mini).
+      runs_on: ${{ inputs.runs_on || vars.LODY_TESTFLIGHT_RUNS_ON || '["xcode-27"]' }}
     secrets: inherit

@@ -91,8 +91,16 @@ extension SessionController {
         self.submitDraftTab(body)
         return
       }
+      var submitBody = body
+      if self.isPaSession {
+        submitBody["isPaSession"] = true
+        submitBody["queue"] = false
+        if let holdMs = self.activePaSetting?.holdMs {
+          submitBody["paHoldMs"] = holdMs
+        }
+      }
       self.sender?.submit(
-        body,
+        submitBody,
         choice: self.composerModel.sendChoice,
         role: self.composerModel.sendRole,
         mcpServerIds: self.composerModel.sendMcpServerIds
@@ -339,6 +347,7 @@ extension SessionController {
     let behavior = queuedMessageBehavior
     let context = OutboxForeground(
       live: feed.sendReady, overflow: feed.overflow, serverCreated: environment.serverCreated(sessionId), steerable: steerable,
+      isPaSession: isPaSession,
       promptBusy: OutboxDispatcher.busy.contains(session.status), queuedMessageBehavior: behavior, transcript: feed.transcript
     )
     let inputs = SessionSender.Inputs(
@@ -362,6 +371,7 @@ extension SessionController {
       "canStop": control.canStop, "stopping": control.stopping, "controlling": control.controlling,
       "steerID": control.steerID, "steerInterrupts": control.steerInterrupts,
       "queuedMessageBehavior": behavior,
+      "isPaSession": isPaSession,
       "notice": feed.overflow ? String(localized: "chat.notice.syncStopped", bundle: .lody) : "",
       "quotaNotice": locked ? "" : quotaNotice(feed.billableTurnCount, live: live),
       "quotaLocked": locked,

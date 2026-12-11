@@ -31,6 +31,7 @@ private struct ChatComposerState: Decodable {
   var steerID: String?
   var steerInterrupts: Bool?
   var queuedMessageBehavior: String?
+  var isPaSession: Bool?
   var notice = ""
   var quotaNotice: String?
   var reconnect = false
@@ -717,6 +718,14 @@ final class ChatComposerView: UIView, UITextViewDelegate {
   private var queueGap: NSLayoutConstraint!
   private let queueEditBanner = ChatQueueEditBannerView()
   private var queueEditBannerHeight: NSLayoutConstraint!
+#if !LODY_SHARE_EXTENSION
+  private let paReplyBar = PaReplyBarView(frame: .zero)
+  private var paReplyBarHeight: NSLayoutConstraint!
+  private(set) var paReplyTo: ChatPaReplyTo?
+  private var pendingPaReplyTo: ChatPaReplyTo?
+  private var paDisplayName: String = "Hebi8"
+  var onPaReplyClear: (() -> Void)?
+#endif
   private var queueEdit: ChatComposerQueueEdit?
   private var queueEditSaving = false
   private var queueEditStash: (text: String, attachments: [ChatAttachment], state: String?, quotes: [ChatMessageQuote])?
@@ -782,10 +791,12 @@ final class ChatComposerView: UIView, UITextViewDelegate {
   var onQueueEditSave: (([String: Any]) -> Void)?
   var onQueueEditCancel: ((String) -> Void)?
   var guidesSubmission: Bool {
-    state.queuedMessageBehavior == "guide" && state.running == true && state.steerInterrupts != true
+    if state.isPaSession == true { return state.running == true }
+    return state.queuedMessageBehavior == "guide" && state.running == true && state.steerInterrupts != true
   }
   var queuesSubmission: Bool {
-    !guidesSubmission && (state.running == true || !queuedDrafts.isEmpty)
+    if state.isPaSession == true { return false }
+    return !guidesSubmission && (state.running == true || !queuedDrafts.isEmpty)
   }
   var onReconnect: (() -> Void)?
   var onPreview: ((String) -> Void)?
@@ -1043,6 +1054,15 @@ final class ChatComposerView: UIView, UITextViewDelegate {
     for view in [composer, mentionPanel, mentionButton, permissionButton, queueView, queueEditBanner, actionBar, inputSurface, attachmentStack, notice, attachmentBar, quotaNotice, editorView, hint, accessoryBar, send, attach, modelButton, controls, collapsedMark, usageButton, grabber] {
       view.translatesAutoresizingMaskIntoConstraints = false
     }
+#if !LODY_SHARE_EXTENSION
+    paReplyBar.translatesAutoresizingMaskIntoConstraints = false
+    paReplyBar.onClear = { [weak self] in
+      self?.setPaReplyTo(nil, paDisplayName: self?.paDisplayName ?? "Hebi8")
+      self?.onPaReplyClear?()
+    }
+    inputSurface.contentView.addSubview(paReplyBar)
+    paReplyBarHeight = paReplyBar.heightAnchor.constraint(equalToConstant: 0)
+#endif
     usageWidth = usageButton.widthAnchor.constraint(equalToConstant: 0)
     usageWidth.isActive = true
     usageButton.isHidden = true
@@ -1060,7 +1080,11 @@ final class ChatComposerView: UIView, UITextViewDelegate {
     queueEditBannerHeight = queueEditBanner.heightAnchor.constraint(equalToConstant: 0)
     attachmentHeight = attachmentBar.heightAnchor.constraint(equalToConstant: 0)
     grabberHeight = grabber.heightAnchor.constraint(equalToConstant: 0)
+#if !LODY_SHARE_EXTENSION
+    attachmentTop = attachmentBar.topAnchor.constraint(equalTo: paReplyBar.bottomAnchor)
+#else
     attachmentTop = attachmentBar.topAnchor.constraint(equalTo: queueEditBanner.bottomAnchor)
+#endif
     queueHeight = queueView.heightAnchor.constraint(equalToConstant: 0)
     queueGap = queueView.topAnchor.constraint(equalTo: actionBar.bottomAnchor)
     actionBarHeight = actionBar.heightAnchor.constraint(equalToConstant: 0)
@@ -1124,8 +1148,29 @@ final class ChatComposerView: UIView, UITextViewDelegate {
     ])
     attachLeading = attach.leadingAnchor.constraint(equalTo: inputSurface.contentView.leadingAnchor, constant: 2)
     attachLeading.isActive = true
+#if !LODY_SHARE_EXTENSION
+    NSLayoutConstraint.activate([
+      paReplyBar.topAnchor.constraint(equalTo: queueEditBanner.bottomAnchor),
+      paReplyBar.leadingAnchor.constraint(equalTo: inputSurface.contentView.leadingAnchor),
+      paReplyBar.trailingAnchor.constraint(equalTo: inputSurface.contentView.trailingAnchor),
+      paReplyBarHeight,
+    ])
+#endif
     updateComposer()
   }
+
+#if !LODY_SHARE_EXTENSION
+  func setPaReplyTo(_ reply: ChatPaReplyTo?, paDisplayName: String, focus: Bool = false) {
+    self.paDisplayName = paDisplayName
+    paReplyTo = reply
+    paReplyBar.configure(reply, paDisplayName: paDisplayName)
+    paReplyBarHeight.constant = reply != nil ? PaReplyBarView.barHeight : 0
+    if focus && reply != nil && state.editable {
+      _ = input.becomeFirstResponder()
+    }
+    updateComposer()
+  }
+#endif
 
   func setInitialDraft(_ text: String) {
     guard !hasInitialDraft else { return }
@@ -1248,6 +1293,9 @@ final class ChatComposerView: UIView, UITextViewDelegate {
     pendingSendID.map { sentStates[$0] = nil }
     pendingDraft = nil
     pendingSendID = nil
+#if !LODY_SHARE_EXTENSION
+    pendingPaReplyTo = nil
+#endif
     updateComposer()
     saveDraft()
   }
@@ -1257,6 +1305,9 @@ final class ChatComposerView: UIView, UITextViewDelegate {
     sentStates[id] = nil
     pendingDraft = nil
     pendingSendID = nil
+#if !LODY_SHARE_EXTENSION
+    pendingPaReplyTo = nil
+#endif
     updateComposer()
     saveDraft()
   }
@@ -1272,6 +1323,12 @@ final class ChatComposerView: UIView, UITextViewDelegate {
         attachments = draft.attachments
         // A rejected send keeps its cards exactly as they were.
         quotes = draft.quotes
+#if !LODY_SHARE_EXTENSION
+        if let restoredReply = pendingPaReplyTo {
+          setPaReplyTo(restoredReply, paDisplayName: paDisplayName)
+          pendingPaReplyTo = nil
+        }
+#endif
       } else {
         failedDraft = ChatPendingSend(id: id, text: draft.text, attachments: draft.attachments.map { item in
           ChatPendingSend.Attachment(id: item.id, name: item.name, uri: item.url.absoluteString, kind: item.isImage ? "image" : "file")
@@ -2019,7 +2076,12 @@ final class ChatComposerView: UIView, UITextViewDelegate {
     hintLeading.constant = leadingInset + input.textContainer.lineFragmentPadding
     hintTop.constant = topInset
     let height = input.sizeThatFits(CGSize(width: max(1, input.bounds.width), height: .greatestFiniteMagnitude)).height
-    let others = queueHeight.constant + queueGap.constant + actionBarHeight.constant + noticeHeight.constant + queueEditBannerHeight.constant + attachmentTop.constant + attachmentHeight.constant + quotaNoticeHeight.constant + accessoryHeight.constant + grabberHeight.constant + (expanded ? 8 : 16)
+#if !LODY_SHARE_EXTENSION
+    let paReplyExtra = paReplyBarHeight.constant
+#else
+    let paReplyExtra: CGFloat = 0
+#endif
+    let others = queueHeight.constant + queueGap.constant + actionBarHeight.constant + noticeHeight.constant + queueEditBannerHeight.constant + paReplyExtra + attachmentTop.constant + attachmentHeight.constant + quotaNoticeHeight.constant + accessoryHeight.constant + grabberHeight.constant + (expanded ? 8 : 16)
     // Attached media takes the third line's room so larger previews grow upward
     // without adding an empty writing line. Typed text can still grow naturally.
     var minimumHeight: CGFloat = 132
@@ -2489,6 +2551,17 @@ final class ChatComposerView: UIView, UITextViewDelegate {
       },
     ]
     if !quotes.isEmpty { payload["quotes"] = quotes.map(\.json) }
+    if state.isPaSession == true {
+      payload["isPaSession"] = true
+      payload["queue"] = false
+    }
+#if !LODY_SHARE_EXTENSION
+    if let reply = paReplyTo {
+      payload["paReplyTo"] = reply.wireDictionary
+      pendingPaReplyTo = reply
+      setPaReplyTo(nil, paDisplayName: paDisplayName)
+    }
+#endif
     if relaying || prepareSend?(payload) == true { return }
     commitSend(payload)
     onSend?(payload)

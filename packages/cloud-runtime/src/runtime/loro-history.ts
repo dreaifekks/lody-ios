@@ -51,6 +51,11 @@ const SHALLOW_INPUT_CONFIG_KEYS = [
   '_lodyDeliveryKind',
   '_lodySteerTarget',
   '_lodySteerMode',
+  '_lodyAutomation',
+  '_lodyInputOrigin',
+  'scheduleRun',
+  'paReplyTo',
+  '_paImmediate',
   'resume',
 ] as const;
 

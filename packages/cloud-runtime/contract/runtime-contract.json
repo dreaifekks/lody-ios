@@ -211,6 +211,51 @@
       "result": "Empty",
       "timeoutMs": 10000
     },
+    "paEnsure": {
+      "params": "PaEnsureParams",
+      "result": "PaEnsureResult",
+      "timeoutMs": 45000
+    },
+    "paFlushHold": {
+      "params": "PaFlushHoldParams",
+      "result": "PaFlushHoldResult",
+      "timeoutMs": 30000
+    },
+    "paLineExpand": {
+      "params": "PaLineExpandParams",
+      "result": "PaLineExpandResult",
+      "timeoutMs": 30000
+    },
+    "paLineFold": {
+      "params": "PaLineFoldParams",
+      "result": "PaLineFoldResult",
+      "timeoutMs": 120000
+    },
+    "paLinePin": {
+      "params": "PaLinePinParams",
+      "result": "PaLinePinResult",
+      "timeoutMs": 30000
+    },
+    "paLineTree": {
+      "params": "PaLineTreeParams",
+      "result": "PaLineTreeResult",
+      "timeoutMs": 30000
+    },
+    "paReact": {
+      "params": "PaReactParams",
+      "result": "PaReactResult",
+      "timeoutMs": 30000
+    },
+    "paSwitchHost": {
+      "params": "PaSwitchHostParams",
+      "result": "PaSwitchHostResult",
+      "timeoutMs": 90000
+    },
+    "paUpdateSettings": {
+      "params": "PaUpdateSettingsParams",
+      "result": "PaUpdateSettingsResult",
+      "timeoutMs": 30000
+    },
     "ping": { "params": "Empty", "result": "Empty", "timeoutMs": 5000 },
     "pinSession": {
       "params": "PinSessionParams",
@@ -3165,6 +3210,437 @@
       },
       "required": ["sessionId"]
     },
+    "PaAttentionPromptScope": {
+      "type": "string",
+      "enum": ["low_stimulus", "blockers_only", "off"]
+    },
+    "PaEnsureParams": {
+      "type": "object",
+      "properties": {
+        "hostMachineId": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "agentConfigId": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "modelId": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "modeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "legacyBoardsMode": { "$ref": "PaLegacyBoardsMode" },
+        "holdMs": { "type": "integer", "minimum": 0, "maximum": 10000 }
+      }
+    },
+    "PaEnsureResult": {
+      "type": "object",
+      "properties": {
+        "paSessionId": { "type": "string", "minLength": 1 },
+        "hostMachineId": { "type": "string", "minLength": 1 },
+        "created": { "type": "boolean" },
+        "setting": { "$ref": "PaSetting" }
+      },
+      "required": ["paSessionId", "hostMachineId", "created", "setting"]
+    },
+    "PaExpandedFoldChild": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "missing": { "type": "boolean" },
+        "kind": { "type": "string", "enum": ["segment", "fold"] },
+        "seq": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "level": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "coversFrom": { "type": "string" },
+        "coversTo": { "type": "string" },
+        "title": { "type": "string" },
+        "tags": { "type": "array", "items": { "type": "string" } },
+        "summaryQuality": { "type": "string", "enum": ["written", "fallback"] },
+        "pinned": { "type": "boolean" },
+        "summary": { "type": "string" },
+        "summaryTruncated": { "type": "boolean" }
+      },
+      "required": ["id"]
+    },
+    "PaExpandedSegmentTurn": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "role": { "type": "string", "enum": ["user", "assistant", "system"] },
+        "timestamp": { "type": "string" },
+        "userTurnId": { "type": "string" },
+        "text": { "type": "string" },
+        "truncated": { "type": "boolean" },
+        "charOffset": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "nextCharOffset": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "totalChars": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "hint": { "type": "string" }
+      },
+      "required": ["id", "role", "timestamp", "text"]
+    },
+    "PaFlushHoldParams": { "type": "object", "properties": {} },
+    "PaFlushHoldResult": {
+      "type": "object",
+      "properties": {
+        "ok": { "type": "boolean" },
+        "flushedCount": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": ["ok", "flushedCount"]
+    },
+    "PaLegacyBoardsMode": {
+      "type": "string",
+      "enum": ["readonly", "hidden", "active"]
+    },
+    "PaLineExpandParams": {
+      "type": "object",
+      "properties": {
+        "nodeId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+        "charOffset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": ["nodeId"]
+    },
+    "PaLineExpandResult": {
+      "type": "object",
+      "properties": {
+        "paSessionId": { "type": "string" },
+        "summary": { "type": "string" },
+        "summaryTruncated": { "type": "boolean" },
+        "pinned": { "type": "boolean" },
+        "offset": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "totalChildren": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "children": {
+          "type": "array",
+          "items": { "$ref": "PaExpandedFoldChild" }
+        },
+        "totalTurns": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "turns": {
+          "type": "array",
+          "items": { "$ref": "PaExpandedSegmentTurn" }
+        },
+        "hasMore": { "type": "boolean" },
+        "nextOffset": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "nextCharOffset": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "truncatedByBytes": { "type": "boolean" }
+      },
+      "required": ["paSessionId", "pinned", "offset", "limit", "hasMore"]
+    },
+    "PaLineFoldParams": {
+      "type": "object",
+      "properties": {
+        "trigger": { "type": "string", "enum": ["manual", "auto"] }
+      }
+    },
+    "PaLineFoldResult": {
+      "type": "object",
+      "properties": {
+        "ok": { "type": "boolean" },
+        "nodeId": { "type": "string" },
+        "foldId": { "type": "string" },
+        "foldedCount": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "usedBefore": { "type": "number" },
+        "usedAfter": { "type": "number" },
+        "reason": { "type": "string" }
+      },
+      "required": ["ok"]
+    },
+    "PaLinePinParams": {
+      "type": "object",
+      "properties": {
+        "nodeId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "pinned": { "type": "boolean" }
+      },
+      "required": ["nodeId", "pinned"]
+    },
+    "PaLinePinResult": {
+      "type": "object",
+      "properties": {
+        "ok": { "type": "boolean" },
+        "nodeId": { "type": "string" },
+        "pinned": { "type": "boolean" },
+        "pins": { "type": "array", "items": { "type": "string" } },
+        "maxPins": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "pinnedCount": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": ["ok", "nodeId", "pinned", "pins", "maxPins", "pinnedCount"]
+    },
+    "PaLineTreeNode": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string", "enum": ["segment", "fold"] },
+        "seq": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "level": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "coversFrom": { "type": "string" },
+        "coversTo": { "type": "string" },
+        "title": { "type": "string" },
+        "tags": { "type": "array", "items": { "type": "string" } },
+        "summary": { "type": "string" },
+        "summaryQuality": { "type": "string", "enum": ["written", "fallback"] },
+        "pinned": { "type": "boolean" },
+        "parentFoldId": { "type": "string" },
+        "turnCount": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "covers": { "type": "array", "items": { "type": "string" } },
+        "coveredTurns": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "coveredSegments": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "seq",
+        "level",
+        "coversFrom",
+        "coversTo",
+        "title",
+        "tags",
+        "summary",
+        "summaryQuality",
+        "pinned"
+      ]
+    },
+    "PaLineTreeParams": { "type": "object", "properties": {} },
+    "PaLineTreeResult": {
+      "type": "object",
+      "properties": {
+        "hostMachineId": { "type": "string" },
+        "paSessionId": { "type": "string" },
+        "headTurns": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "maxPins": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "pins": { "type": "array", "items": { "type": "string" } },
+        "nodes": { "type": "array", "items": { "$ref": "PaLineTreeNode" } },
+        "inRound": { "type": "boolean" }
+      },
+      "required": [
+        "hostMachineId",
+        "paSessionId",
+        "headTurns",
+        "maxPins",
+        "pins",
+        "nodes",
+        "inRound"
+      ]
+    },
+    "PaMessageStyle": { "type": "string", "enum": ["lody", "telegram"] },
+    "PaReactionWakeMode": {
+      "type": "string",
+      "enum": ["silent", "confirm_only", "always"]
+    },
+    "PaReactParams": {
+      "type": "object",
+      "properties": {
+        "turnId": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "targetId": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "quote": { "type": "string", "maxLength": 1000 },
+        "emoji": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "active": { "type": "boolean" }
+      },
+      "required": ["targetId", "emoji", "active"]
+    },
+    "PaReactResult": {
+      "type": "object",
+      "properties": {
+        "ok": { "type": "boolean" },
+        "queued": { "type": "boolean" },
+        "woke": { "type": "boolean" }
+      },
+      "required": ["ok", "queued", "woke"]
+    },
+    "PaReplyTo": {
+      "type": "object",
+      "properties": {
+        "targetId": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "from": { "type": "string", "enum": ["pa", "user", "session_card"] },
+        "linkedSessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "quote": { "type": "string", "maxLength": 1000 }
+      },
+      "required": ["targetId", "from", "quote"]
+    },
+    "PaSetting": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "paSessionId": { "type": "string", "minLength": 1 },
+        "hostMachineId": { "type": "string", "minLength": 1 },
+        "legacyBoardsMode": { "$ref": "PaLegacyBoardsMode" },
+        "holdMs": { "type": "integer", "minimum": 0, "maximum": 10000 },
+        "messageStyle": { "$ref": "PaMessageStyle" },
+        "messageStyleExplicit": { "type": "boolean" },
+        "displayName": { "type": "string" },
+        "avatar": { "type": "string" },
+        "quickReactions": { "type": "array", "items": { "type": "string" } },
+        "reactionWakeMode": { "$ref": "PaReactionWakeMode" },
+        "attentionPromptScope": { "$ref": "PaAttentionPromptScope" }
+      },
+      "required": [
+        "v",
+        "paSessionId",
+        "hostMachineId",
+        "legacyBoardsMode",
+        "holdMs",
+        "messageStyle",
+        "messageStyleExplicit",
+        "displayName",
+        "avatar",
+        "quickReactions",
+        "reactionWakeMode",
+        "attentionPromptScope"
+      ]
+    },
+    "PaSettingsPatch": {
+      "type": "object",
+      "properties": {
+        "hostMachineId": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "legacyBoardsMode": { "$ref": "PaLegacyBoardsMode" },
+        "holdMs": { "type": "integer", "minimum": 0, "maximum": 10000 },
+        "messageStyle": { "$ref": "PaMessageStyle" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "avatar": { "type": "string", "maxLength": 512 },
+        "quickReactions": {
+          "minItems": 1,
+          "maxItems": 12,
+          "type": "array",
+          "items": { "type": "string", "minLength": 1, "maxLength": 16 }
+        },
+        "reactionWakeMode": { "$ref": "PaReactionWakeMode" },
+        "attentionPromptScope": { "$ref": "PaAttentionPromptScope" }
+      }
+    },
+    "PaSwitchHostParams": {
+      "type": "object",
+      "properties": {
+        "targetMachineId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      },
+      "required": ["targetMachineId"]
+    },
+    "PaSwitchHostResult": {
+      "type": "object",
+      "properties": {
+        "ok": { "type": "boolean" },
+        "hostMachineId": { "type": "string" },
+        "syncedFiles": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "setting": { "$ref": "PaSetting" }
+      },
+      "required": ["ok", "hostMachineId", "syncedFiles", "setting"]
+    },
+    "PaUpdateSettingsParams": {
+      "type": "object",
+      "properties": { "patch": { "$ref": "PaSettingsPatch" } },
+      "required": ["patch"]
+    },
+    "PaUpdateSettingsResult": {
+      "type": "object",
+      "properties": {
+        "ok": { "type": "boolean" },
+        "setting": { "$ref": "PaSetting" }
+      },
+      "required": ["ok", "setting"]
+    },
     "PinSection": {
       "type": "object",
       "properties": {
@@ -4579,6 +5055,10 @@
           "type": "array",
           "items": { "type": "string", "minLength": 1, "maxLength": 256 }
         },
+        "isPaSession": { "type": "boolean" },
+        "paHoldMs": { "type": "integer", "minimum": 0, "maximum": 10000 },
+        "paImmediate": { "type": "boolean" },
+        "paReplyTo": { "$ref": "PaReplyTo" },
         "billingEntitlement": {
           "anyOf": [{ "$ref": "BillingEntitlement" }, { "type": "null" }]
         }

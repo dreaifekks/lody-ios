@@ -109,6 +109,10 @@ struct ChatEntry: Decodable {
   var delivered: Bool? = nil
   var holdOpen: Bool? = nil
   var canSteer: Bool? = nil
+  var paDelivery: String? = nil
+  var paReplyTo: ChatPaReplyTo? = nil
+  var paReactions: [String: [String]]? = nil
+  var paWakeup: ChatPaWakeup? = nil
   var isRunning: Bool { role == "assistant" && !finished }
   var isQueued: Bool { role == "user" && status == "queued" }
   /// A later visible process settles earlier prose, even while the turn runs.
@@ -429,6 +433,180 @@ struct ChatItem: Decodable {
   var images: [ChatImage]? = nil
   var isImage: Bool { type == "image" || type == "image_group" }
   var isAttachment: Bool { isImage || type == "file" || type == "local_attachment" }
+  var toolName: String? = nil
+  var isPaSay: Bool? = nil
+  var paSay: ChatPaSay? = nil
+  var paDelegationCards: [ChatPaDelegationCard]? = nil
+}
+
+struct ChatPaReplyTo: Codable, Equatable, Sendable {
+  let targetId: String
+  let from: String
+  var linkedSessionId: String? = nil
+  let quote: String
+
+  var wireDictionary: [String: Any] {
+    var dict: [String: Any] = [
+      "targetId": targetId,
+      "from": from,
+      "quote": quote,
+    ]
+    if let linkedSessionId, !linkedSessionId.isEmpty {
+      dict["linkedSessionId"] = linkedSessionId
+    }
+    return dict
+  }
+
+  func authorLabel(paDisplayName: String) -> String {
+    switch from {
+    case "user":
+      return String(localized: "pa.reply.authorYou", bundle: .lody)
+    case "session_card":
+      return String(localized: "pa.reply.authorSession", bundle: .lody)
+    default:
+      let trimmed = paDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
+      return trimmed.isEmpty ? "Hebi8" : trimmed
+    }
+  }
+}
+
+enum ChatPaSayReplyRef: Decodable, Equatable, Sendable {
+  case targetId(String)
+  case full(ChatPaReplyTo)
+
+  var resolvedTargetId: String? {
+    switch self {
+    case .targetId(let id):
+      let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+      return trimmed.isEmpty ? nil : trimmed
+    case .full(let reply):
+      let trimmed = reply.targetId.trimmingCharacters(in: .whitespacesAndNewlines)
+      return trimmed.isEmpty ? nil : trimmed
+    }
+  }
+
+  init(from decoder: any Decoder) throws {
+    if let single = try? decoder.singleValueContainer(), let id = try? single.decode(String.self) {
+      self = .targetId(id)
+      return
+    }
+    self = .full(try ChatPaReplyTo(from: decoder))
+  }
+}
+
+struct ChatPaSay: Decodable, Equatable, Sendable {
+  struct React: Decodable, Equatable, Sendable {
+    let emoji: String
+    var targetId: String? = nil
+
+    enum CodingKeys: String, CodingKey { case emoji, targetId }
+
+    init(emoji: String, targetId: String? = nil) {
+      self.emoji = emoji
+      self.targetId = targetId
+    }
+
+    init(from decoder: any Decoder) throws {
+      if let single = try? decoder.singleValueContainer(), let emoji = try? single.decode(String.self) {
+        self.emoji = emoji
+        self.targetId = nil
+        return
+      }
+      let container = try decoder.container(keyedBy: CodingKeys.self)
+      self.emoji = try container.decode(String.self, forKey: .emoji)
+      self.targetId = try container.decodeIfPresent(String.self, forKey: .targetId)
+    }
+  }
+
+  let spokeId: String
+  let parts: [String]
+  var replyTo: ChatPaSayReplyRef? = nil
+  var react: React? = nil
+  var streaming: Bool = false
+  var authoritative: Bool? = nil
+  var provisional: Bool? = nil
+  var end: Bool? = nil
+  var timestampMs: Double? = nil
+
+  var isProvisional: Bool {
+    if let provisional { return provisional }
+    return authoritative == false
+  }
+}
+
+struct ChatPaDelegationCard: Decodable, Equatable, Sendable {
+  var kind: String? = nil
+  let sessionId: String
+  var operationId: String? = nil
+  var title: String? = nil
+  var status: String? = nil
+  var detail: String? = nil
+  var summary: String? = nil
+
+  var resolvedDetail: String {
+    if let detail, !detail.isEmpty { return detail }
+    return summary ?? ""
+  }
+}
+
+struct ChatPaWakeup: Decodable, Equatable, Sendable {
+  let kind: String
+  var source: String? = nil
+  var summary: String? = nil
+  var detail: String? = nil
+}
+
+struct ChatPaReactionPill: Equatable, Sendable {
+  let emoji: String
+  var fromUser: Bool
+  var fromPa: Bool
+  var count: Int
+}
+
+enum ChatPaBubbleGroupPosition: String, Equatable, Sendable {
+  case single
+  case first
+  case middle
+  case last
+}
+
+struct ChatPaBubbleData: Equatable, Sendable {
+  let isFromUser: Bool
+  let targetId: String
+  let turnId: String
+  let spokeId: String?
+  let partIndex: Int
+  let displayName: String
+  let avatar: String
+  let timeLabel: String
+  let timestampMs: Double
+  let delivery: String?
+  let replyTo: ChatPaReplyTo?
+  let reactions: [ChatPaReactionPill]
+  let quickReactions: [String]
+  var groupPosition: ChatPaBubbleGroupPosition
+  let style: String
+  let streaming: Bool
+}
+
+struct ChatPaConfig: Equatable, Sendable {
+  static let defaultQuickReactions: [String] = [
+    "\u{1F44D}",
+    "\u{2764}\u{FE0F}",
+    "\u{1F602}",
+    "\u{1F389}",
+    "\u{1F440}",
+    "\u{1F914}",
+  ]
+
+  var enabled = false
+  var style = "telegram"
+  var displayName = "Hebi8"
+  var avatar = ""
+  var holdMs = 1800
+  var quickReactions: [String] = defaultQuickReactions
+  /// Optimistic local reaction toggles keyed by `[targetId: [emoji: active]]`.
+  var optimisticReactions: [String: [String: Bool]] = [:]
 }
 
 struct ChatSubagentRun: Decodable {
@@ -501,6 +679,9 @@ struct ChatRow: Equatable {
   var agentAuthor: ChatMessageAuthor? = nil
   var authorSourceNavigable = false
   var authorSourceTitle = ""
+  var paBubble: ChatPaBubbleData? = nil
+  var paWakeup: ChatPaWakeup? = nil
+  var paFoldMeta: ChatItem.NoticeMeta? = nil
 }
 
 /// Formatting shared by user-turn headers and local sends.

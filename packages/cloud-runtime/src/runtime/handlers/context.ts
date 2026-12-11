@@ -3,6 +3,7 @@ import type { StreamsClient } from '@loro-dev/streams-client';
 import type { Catalog, Project } from '../../models/catalog.ts';
 import type { MachinePresence } from '../../models/machines.ts';
 import type { PinSection } from '../../contract/status-view.ts';
+import type { WorkspaceHebi8PaSetting } from '../../protocol/hebi8-pa.ts';
 import type { Grant, SessionRuntimeEvent } from '../../contract/methods.ts';
 import type { createChannel } from '../channel.ts';
 import type { FileContext } from '../files';
@@ -37,6 +38,8 @@ export type RuntimeState = {
     (MetaReplica & { missing?: boolean; synced?: boolean }) | undefined;
   /** Last read `pinSection` rows; `loaded` is false until the first read. */
   pinSections: { sections: PinSection[]; loaded: boolean };
+  /** Workspace singleton Hebi8 PA setting (`['setting', 'hebi8Pa']`). */
+  hebi8Pa?: WorkspaceHebi8PaSetting;
 };
 
 export type MetaObserverBatch = {

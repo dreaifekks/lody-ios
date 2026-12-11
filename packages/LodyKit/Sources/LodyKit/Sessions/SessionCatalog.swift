@@ -1,5 +1,160 @@
 import Foundation
 
+enum PaMessageStyleOption: String, Codable, Equatable, Sendable {
+  case lody
+  case telegram
+}
+
+enum PaLegacyBoardsModeOption: String, Codable, Equatable, Sendable {
+  case readonly
+  case hidden
+  case active
+}
+
+enum PaReactionWakeModeOption: String, Codable, Equatable, Sendable {
+  case silent
+  case confirmOnly = "confirm_only"
+  case always
+}
+
+/// Device-local PA message style override per workspace (`lody.pa.messageStyle.<workspaceId>`).
+/// Because desktop CLI persists `'lody'` on `pa/ensure` and `pa/update-settings`, mobile defaults
+/// to Telegram bubbles until the user explicitly picks a style in iOS PA Settings.
+enum PaLocalStylePreference {
+  private static func key(workspaceId: String) -> String {
+    let trimmed = workspaceId.trimmingCharacters(in: .whitespacesAndNewlines)
+    let scope = trimmed.isEmpty ? "default" : trimmed
+    return "lody.pa.messageStyle." + scope
+  }
+
+  static func stored(
+    for workspaceId: String,
+    defaults: UserDefaults = .standard
+  ) -> PaMessageStyleOption? {
+    guard let raw = defaults.string(forKey: key(workspaceId: workspaceId)) else { return nil }
+    return PaMessageStyleOption(rawValue: raw)
+  }
+
+  static func save(
+    _ style: PaMessageStyleOption,
+    for workspaceId: String,
+    defaults: UserDefaults = .standard
+  ) {
+    defaults.set(style.rawValue, forKey: key(workspaceId: workspaceId))
+  }
+
+  static func clear(
+    for workspaceId: String,
+    defaults: UserDefaults = .standard
+  ) {
+    defaults.removeObject(forKey: key(workspaceId: workspaceId))
+  }
+
+  static func resolve(
+    workspaceId: String,
+    setting: WorkspaceHebi8PaSetting?,
+    defaults: UserDefaults = .standard
+  ) -> PaMessageStyleOption {
+    if let local = stored(for: workspaceId, defaults: defaults) {
+      return local
+    }
+    if setting?.messageStyle == .telegram {
+      return .telegram
+    }
+    return .telegram
+  }
+}
+
+struct WorkspaceHebi8PaSetting: Decodable, Equatable, Sendable {
+  static let defaultDisplayName = "Hebi8"
+  static let defaultHoldMs = 1800
+  static let defaultQuickReactions = [
+    "\u{1F44D}", "\u{1F44C}", "\u{2764}\u{FE0F}", "\u{1F914}", "\u{1F440}", "\u{1F389}",
+  ]
+
+  var v: Int = 1
+  var paSessionId: String
+  var hostMachineId: String
+  var legacyBoardsMode: PaLegacyBoardsModeOption = .readonly
+  var holdMs: Int = defaultHoldMs
+  var messageStyle: PaMessageStyleOption = .telegram
+  var messageStyleExplicit = false
+  var displayName: String = defaultDisplayName
+  var avatar = ""
+  var quickReactions: [String] = defaultQuickReactions
+  var reactionWakeMode: PaReactionWakeModeOption = .silent
+  var attentionPromptScope = "low_stimulus"
+
+  /// Mobile defaults to Telegram bubble layout unless the workspace explicitly set a style.
+  var effectiveMessageStyle: PaMessageStyleOption {
+    messageStyleExplicit ? messageStyle : .telegram
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case v, paSessionId, hostMachineId, legacyBoardsMode, holdMs
+    case messageStyle, messageStyleExplicit, displayName, avatar
+    case quickReactions, reactionWakeMode, attentionPromptScope
+  }
+
+  init(
+    v: Int = 1,
+    paSessionId: String,
+    hostMachineId: String,
+    legacyBoardsMode: PaLegacyBoardsModeOption = .readonly,
+    holdMs: Int = WorkspaceHebi8PaSetting.defaultHoldMs,
+    messageStyle: PaMessageStyleOption = .telegram,
+    messageStyleExplicit: Bool = false,
+    displayName: String = WorkspaceHebi8PaSetting.defaultDisplayName,
+    avatar: String = "",
+    quickReactions: [String] = WorkspaceHebi8PaSetting.defaultQuickReactions,
+    reactionWakeMode: PaReactionWakeModeOption = .silent,
+    attentionPromptScope: String = "low_stimulus"
+  ) {
+    self.v = v
+    self.paSessionId = paSessionId
+    self.hostMachineId = hostMachineId
+    self.legacyBoardsMode = legacyBoardsMode
+    self.holdMs = holdMs
+    self.messageStyle = messageStyle
+    self.messageStyleExplicit = messageStyleExplicit
+    self.displayName = displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      ? Self.defaultDisplayName
+      : displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+    self.avatar = avatar.trimmingCharacters(in: .whitespacesAndNewlines)
+    self.quickReactions = quickReactions.isEmpty ? Self.defaultQuickReactions : quickReactions
+    self.reactionWakeMode = reactionWakeMode
+    self.attentionPromptScope = attentionPromptScope
+  }
+
+  init(from decoder: any Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    v = (try? values.decodeIfPresent(Int.self, forKey: .v)) ?? 1
+    paSessionId = try values.decode(String.self, forKey: .paSessionId)
+    hostMachineId = try values.decode(String.self, forKey: .hostMachineId)
+    legacyBoardsMode = (try? values.decodeIfPresent(PaLegacyBoardsModeOption.self, forKey: .legacyBoardsMode)) ?? .readonly
+    holdMs = (try? values.decodeIfPresent(Int.self, forKey: .holdMs)) ?? Self.defaultHoldMs
+    let decodedStyle = try? values.decodeIfPresent(PaMessageStyleOption.self, forKey: .messageStyle)
+    let explicitFlag = try? values.decodeIfPresent(Bool.self, forKey: .messageStyleExplicit)
+    if let explicitFlag {
+      messageStyleExplicit = explicitFlag
+      messageStyle = decodedStyle ?? .telegram
+    } else if let decodedStyle {
+      messageStyleExplicit = true
+      messageStyle = decodedStyle
+    } else {
+      messageStyleExplicit = false
+      messageStyle = .telegram
+    }
+    let rawName = ((try? values.decodeIfPresent(String.self, forKey: .displayName)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    displayName = rawName.isEmpty ? Self.defaultDisplayName : rawName
+    avatar = ((try? values.decodeIfPresent(String.self, forKey: .avatar)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let decodedReactions = (try? values.decodeIfPresent([String].self, forKey: .quickReactions)) ?? []
+    quickReactions = decodedReactions.isEmpty ? Self.defaultQuickReactions : decodedReactions
+    reactionWakeMode = (try? values.decodeIfPresent(PaReactionWakeModeOption.self, forKey: .reactionWakeMode)) ?? .silent
+    attentionPromptScope = (try? values.decodeIfPresent(String.self, forKey: .attentionPromptScope)) ?? "low_stimulus"
+  }
+}
+
 struct SessionPullRequest: Decodable, Equatable, Sendable {
   var repository: String
   var number: Int
@@ -276,10 +431,25 @@ struct SessionCatalog: Equatable, Sendable {
   var machineEmulators: [String: String] = [:]
   /// Computer id to numeric protocol capability versions advertised by its CLI.
   var machineCapabilities: [String: [String: Int]] = [:]
+  /// Per-machine PA host eligibility (excludes `--no-agent` hub-only machines).
+  var machinePaHostEligible: [String: Bool] = [:]
+  /// Per-machine LAN hub hosting mode (`hub_only` or `hub_and_agent`).
+  var machineLanHubHosting: [String: String] = [:]
+  /// Workspace singleton Hebi8 PA setting.
+  var hebi8Pa: WorkspaceHebi8PaSetting? = nil
   /// The shared runtime's Status view and pin layout; nil from a runtime or cache older than it.
   var statusView: StatusViewLayouts?
   /// Pin section definitions in display order.
   var pinSections: [StatusViewPinSection] = []
+
+  func isPaHostEligible(_ machineId: String) -> Bool {
+    machinePaHostEligible[machineId] ?? true
+  }
+
+  func isPaSession(_ sessionId: String) -> Bool {
+    guard let paId = hebi8Pa?.paSessionId, !paId.isEmpty else { return false }
+    return paId == sessionId
+  }
 
   func simulatorAvailability(for session: SessionItem, lan: Bool) -> String? {
     if !lan { return machineSimulators[session.machineId] }
@@ -321,6 +491,9 @@ struct SessionCatalog: Equatable, Sendable {
       var machineLanSimulators: Lossy<[String: String]>?
       var machineEmulators: Lossy<[String: String]>?
       var machineCapabilities: Lossy<[String: [String: Int]]>?
+      var machinePaHostEligible: Lossy<[String: Bool]>?
+      var machineLanHubHosting: Lossy<[String: String]>?
+      var hebi8Pa: Lossy<WorkspaceHebi8PaSetting>?
       var statusView: Lossy<StatusViewLayouts>?
       var pinSections: [Lossy<StatusViewPinSection>]?
     }
@@ -340,6 +513,9 @@ struct SessionCatalog: Equatable, Sendable {
       machineOs: shape.machineOs?.value ?? [:], machineSimulators: shape.machineSimulators?.value ?? [:],
       machineLanSimulators: shape.machineLanSimulators?.value ?? [:],
       machineEmulators: shape.machineEmulators?.value ?? [:], machineCapabilities: shape.machineCapabilities?.value ?? [:],
+      machinePaHostEligible: shape.machinePaHostEligible?.value ?? [:],
+      machineLanHubHosting: shape.machineLanHubHosting?.value ?? [:],
+      hebi8Pa: shape.hebi8Pa?.value,
       statusView: statusView, pinSections: (shape.pinSections ?? []).compactMap(\.value)
     )
   }

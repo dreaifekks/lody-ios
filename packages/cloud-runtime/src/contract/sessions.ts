@@ -1,4 +1,5 @@
 import { z } from 'zod/v4';
+import { PaReplyTo } from './pa.ts';
 import { ScheduleRule as ScheduleRuleRef } from './schedules.ts';
 
 const workspaceId = z.string().min(1);
@@ -353,6 +354,11 @@ export const SendTurnParams = z
      * Omitted uses the session's persisted selection or project/workspace defaults.
      */
     mcpServerIds: z.array(z.string().min(1).max(256)).max(256).optional(),
+    /** Hebi8 PA send options: never queues to `mq`; supports HoldMS burst and reply quotes. */
+    isPaSession: z.boolean().optional(),
+    paHoldMs: z.number().int().min(0).max(10_000).optional(),
+    paImmediate: z.boolean().optional(),
+    paReplyTo: PaReplyTo.optional(),
     billingEntitlement: BillingEntitlement.nullable(),
   })
   .meta({ id: 'SendTurnParams' });

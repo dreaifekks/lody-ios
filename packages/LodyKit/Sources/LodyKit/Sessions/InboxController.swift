@@ -1,3 +1,4 @@
+import LodyCore
 import UIKit
 
 @MainActor
@@ -76,6 +77,7 @@ final class InboxController: UIViewController {
   private var onboardingSettledKey: String?
   private var leaving = false
   private var needsRender = false
+  private var ensuringPa = false
 
   init(
     source: SessionSource = .live,
@@ -250,10 +252,13 @@ final class InboxController: UIViewController {
     }
     // Every size class groups by the view menu's choice (time / project / status).
     let owner = HomeScope.stored == .mine ? state.userId : nil
+    let hasEligiblePaHost = catalog.machineIds.contains { catalog.isPaHostEligible($0) }
+    let includePaEntry = !state.workspaceId.isEmpty && (catalog.hebi8Pa != nil || hasEligiblePaHost)
     // Layout times are on the server clock, so its rows age and count down against it.
     setSections(InboxSections.home(
       catalog, grouping: HomeGrouping.stored, owner: owner, layout: layout, settledExpanded: settledExpanded,
-      now: layout == nil ? LodyRelativeTime.now() : StatusViewActions.now
+      now: layout == nil ? LodyRelativeTime.now() : StatusViewActions.now,
+      includePaEntry: includePaEntry, ensuringPa: ensuringPa
     ), for: state)
   }
 
@@ -502,6 +507,14 @@ final class InboxController: UIViewController {
     guard let id = body["id"] as? String else { return }
     switch name {
     case "rowPress":
+      if InboxSections.isHebi8PaRow(id) {
+        openHebi8Pa(rowId: id)
+        DispatchQueue.main.async { [weak self] in
+          guard let self, !self.leaving else { return }
+          self.list.clearSelection()
+        }
+        return
+      }
       if consume(id) { return }
       let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
       actions.open(id, findQuery: term.isEmpty ? nil : term, from: self)
@@ -519,6 +532,54 @@ final class InboxController: UIViewController {
       status.performSection(action, section: id, from: self)
     default:
       break
+    }
+  }
+
+  private func openHebi8Pa(rowId: String) {
+    let state = source.state
+    if let paSessionId = InboxSections.hebi8PaSessionId(ofRow: rowId),
+      state.catalog.session(paSessionId) != nil
+    {
+      actions.open(paSessionId, from: self)
+      return
+    }
+    guard !ensuringPa, !state.workspaceId.isEmpty else { return }
+    let workspaceId = state.workspaceId
+    ensuringPa = true
+    render()
+    Task { [weak self] in
+      defer {
+        self?.ensuringPa = false
+        self?.render()
+      }
+      do {
+        let result = try await PaService.live.ensure(RuntimeContract.PaEnsureParams())
+        guard let self, self.source.state.workspaceId == workspaceId else { return }
+        if self.source.state.catalog.session(result.paSessionId) != nil {
+          self.actions.open(result.paSessionId, from: self)
+          return
+        }
+        let payload: [String: Any] = [
+          "id": result.paSessionId,
+          "machineId": result.hostMachineId,
+          "title": result.setting.displayName,
+          "status": "idle",
+          "archived": false,
+          "pinned": false,
+          "projectId": "\(result.hostMachineId):unassigned",
+          "createdAt": "",
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: payload),
+          let raw = String(data: data, encoding: .utf8)
+        {
+          LodyShell.shared.sessionIntent("open", ["workspaceId": workspaceId, "session": raw])
+        }
+      } catch {
+        LodyToastOverlay.shared.show(
+          message: String(localized: "pa.ensure.failed", bundle: .lody),
+          kind: .error
+        )
+      }
     }
   }
 

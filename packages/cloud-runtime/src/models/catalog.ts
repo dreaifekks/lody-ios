@@ -118,6 +118,17 @@ export type Catalog = {
   machineCapabilities?: Record<string, Record<string, number>>;
   /** Each machine's owner (machine meta `ownerUserId`). */
   machineOwners?: Record<string, string>;
+  /** Whether each machine is eligible to host Hebi8 PA (excludes `--no-agent` hub-only and 0-agent machines). */
+  machinePaHostEligible?: Record<string, boolean>;
+  /** Active `lanAgents` count advertised by each machine in workspace metadata (when present). */
+  machineLanAgentCounts?: Record<string, number>;
+  /** LAN hub hosting mode per machine (`hub_only` or `hub_and_agent`). */
+  machineLanHubHosting?: Record<
+    string,
+    import('../protocol/hebi8-pa.ts').LanHubHostingKind
+  >;
+  /** Workspace singleton Hebi8 PA setting (`wf:workspace` `['setting', 'hebi8Pa']`). */
+  hebi8Pa?: import('../protocol/hebi8-pa.ts').WorkspaceHebi8PaSetting;
   /** Workspace pin sections (`wf:workspace` `pinSection` rows) in render order. */
   pinSections?: import('../contract/status-view.ts').PinSection[];
   /** Status view layouts computed by the shared planner; native clients only render them. */

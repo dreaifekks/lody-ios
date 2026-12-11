@@ -704,16 +704,29 @@ final class OutboxDispatcher {
 
   static func turn(_ record: OutboxRecord, userId: String, plan: (queue: Bool, guide: Bool)? = nil) -> String {
     let session = record.session, send = record.send
+    let isPa = send["isPaSession"] == .bool(true)
     let busy = send["queue"] == .bool(true) || Self.busy.contains(session["status"]?.string ?? "")
-    let plan = plan ?? (send["guide"]?.truthy != true && busy, send["guide"] == .bool(true))
+    let resolvedPlan: (queue: Bool, guide: Bool)
+    if let plan {
+      resolvedPlan = (isPa ? false : plan.queue, plan.guide)
+    } else if isPa {
+      resolvedPlan = (false, send["guide"] == .bool(true))
+    } else {
+      resolvedPlan = (send["guide"]?.truthy != true && busy, send["guide"] == .bool(true))
+    }
     var payload: [String: OutboxValue] = [
       "userId": .string(userId),
-      "guide": .bool(plan.guide),
-      "queue": .bool(plan.queue),
+      "guide": .bool(resolvedPlan.guide),
+      "queue": .bool(resolvedPlan.queue),
     ]
     payload["sessionId"] = session["id"]
     for key in ["machineId", "cliType", "agentType", "resume"] { payload[key] = session[key] }
-    for key in ["id", "text", "attachments", "agentRoleId", "quotes", "mcpServerIds"] { payload[key] = send[key] }
+    for key in [
+      "id", "text", "attachments", "agentRoleId", "quotes", "mcpServerIds",
+      "isPaSession", "paHoldMs", "paImmediate", "paReplyTo",
+    ] {
+      payload[key] = send[key]
+    }
     let choice = send["choice"]?.object ?? [:]
     for (from, to) in [("modelId", "modelId"), ("modeId", "modeId"), ("effort", "reasoningEffort"),
                        ("reasoningEffortConfigId", "reasoningEffortConfigId"), ("configOptionValues", "configOptionValues")] {

@@ -164,6 +164,7 @@ extension LodyChatView {
     if !hasPositionedContent {
       // The first snapshot belongs to this layout transaction, not a later timer.
       transcript.entries = entries
+      reconcilePaOptimisticReactions(with: entries)
       renderedSnapshotEpoch = max(renderedSnapshotEpoch, epoch)
       snapshotEntries.formUnion(snapshots)
       applyRows()
@@ -181,13 +182,20 @@ extension LodyChatView {
     let prepareIDs = Set(entries.suffix(2).map(\.id)).union(catchingUpEntries)
     preparation.async { [weak self] in
       for entry in entries where prepareIDs.contains(entry.id) && !deferred.contains(entry.id) {
-        for item in entry.items where item.type == "text" || item.type == "thought" {
-          _ = parser.parse(item.text ?? "", streaming: entry.isRunning && item.itemId == entry.textTailID)
+        for item in entry.items {
+          if item.type == "text" || item.type == "thought" {
+            _ = parser.parse(item.text ?? "", streaming: entry.isRunning && item.itemId == entry.textTailID)
+          } else if let say = item.paSay {
+            for (partIdx, partText) in say.parts.enumerated() {
+              _ = parser.parse(partText, streaming: say.streaming && partIdx == say.parts.count - 1)
+            }
+          }
         }
       }
       DispatchQueue.main.async { [weak self] in
         guard let self else { return }
         self.transcript.entries = entries
+        self.reconcilePaOptimisticReactions(with: entries)
         self.renderedSnapshotEpoch = max(self.renderedSnapshotEpoch, epoch)
         self.snapshotEntries.formUnion(snapshots)
         self.applyRows()
@@ -199,6 +207,16 @@ extension LodyChatView {
         }
       }
     }
+  }
+
+  private func reconcilePaOptimisticReactions(with entries: [ChatEntry]) {
+    guard paConfig.enabled, !paConfig.optimisticReactions.isEmpty else { return }
+    let reconciled = PaTranscript.reconcileOptimisticReactions(paConfig.optimisticReactions, entries: entries)
+    guard reconciled != paConfig.optimisticReactions else { return }
+    suppressPaConfigApply = true
+    paConfig.optimisticReactions = reconciled
+    suppressPaConfigApply = false
+    onPaOptimisticReactionsReconciled(reconciled)
   }
 
   func text(for row: ChatRow) -> NSAttributedString {
@@ -314,12 +332,24 @@ extension LodyChatView {
     let now = Date().timeIntervalSince1970 * 1000
     transcript.expandedWork = expandedWork
     transcript.expandedThoughts = expandedThoughts
-    var projected = transcript.rows(
-      processEntryID: processEntryID,
-      processStartID: processStartID,
-      now: now,
-      turnStartedAt: turnStartedAt
-    )
+    var projected: [ChatRow]
+    if paConfig.enabled && processEntryID.isEmpty {
+      projected = PaTranscript.rows(
+        entries: transcript.entries,
+        config: paConfig,
+        expandedWork: expandedWork,
+        expandedThoughts: expandedThoughts,
+        now: now,
+        turnStartedAt: turnStartedAt
+      )
+    } else {
+      projected = transcript.rows(
+        processEntryID: processEntryID,
+        processStartID: processStartID,
+        now: now,
+        turnStartedAt: turnStartedAt
+      )
+    }
     deferredRows = deferredRows.filter { id, _ in transcript.entries.contains { $0.id == id } }
     if !deferredRows.isEmpty {
       let byEntry = Dictionary(grouping: projected, by: \.entryID)
@@ -368,11 +398,86 @@ extension LodyChatView {
       }
     }
     if processEntryID.isEmpty, let pendingSend {
-      for row in pendingSend.rows(entries: transcript.entries) {
-        if row.kind == "delivery", let index = projected.lastIndex(where: { $0.entryID == row.entryID }) {
-          projected.insert(row, at: index + 1)
-        } else {
-          projected.append(row)
+      if paConfig.enabled {
+        let alreadyInEntries = transcript.entries.contains { $0.id == pendingSend.id }
+        if !alreadyInEntries {
+          let media = pendingSend.attachments.compactMap { attachment -> ChatMessageAttachment? in
+            guard URL(string: attachment.uri)?.isFileURL == true else { return nil }
+            let image = attachment.kind == "image"
+              ? ChatImage(id: attachment.id, fileName: attachment.name, storageSessionId: nil, width: nil, height: nil)
+              : nil
+            return ChatMessageAttachment(id: attachment.id, fileName: attachment.name, image: image, localURI: attachment.uri)
+          }
+          if !media.isEmpty {
+            projected.append(ChatRow(
+              id: pendingSend.id + ":attachments",
+              entryID: pendingSend.id,
+              kind: "attachments",
+              text: pendingSend.status,
+              running: pendingSend.failed != true && pendingSend.reconnect != true && !["accepted", "uploaded", "unknown"].contains(pendingSend.phase ?? ""),
+              attachments: media,
+              uploadProgress: pendingSend.uploadProgress ?? [:]
+            ))
+          }
+          let trimmedText = pendingSend.text.trimmingCharacters(in: .whitespacesAndNewlines)
+          let bodyText = (pendingSend.displayText ?? pendingSend.text).trimmingCharacters(in: .whitespacesAndNewlines)
+          if !bodyText.isEmpty {
+            let pendingTime = pendingSend.startedAt ?? now
+            let pendingDelivery: String
+            if pendingSend.guide == true {
+              pendingDelivery = "queued_mid_round"
+            } else if paConfig.holdMs > 0 && !trimmedText.hasPrefix("/") {
+              pendingDelivery = "holding"
+            } else {
+              pendingDelivery = "delivered"
+            }
+            let bubble = ChatPaBubbleData(
+              isFromUser: true,
+              targetId: pendingSend.id,
+              turnId: pendingSend.id,
+              spokeId: nil,
+              partIndex: 0,
+              displayName: String(localized: "pa.reply.authorYou", bundle: .lody),
+              avatar: "",
+              timeLabel: PaTranscript.formatShortTime(pendingTime),
+              timestampMs: pendingTime,
+              delivery: pendingDelivery,
+              replyTo: nil,
+              reactions: [],
+              quickReactions: paConfig.quickReactions,
+              groupPosition: .single,
+              style: paConfig.style,
+              streaming: false
+            )
+            projected.append(ChatRow(
+              id: pendingSend.id + ":user",
+              entryID: pendingSend.id,
+              kind: "pa_bubble",
+              text: pendingSend.displayText ?? pendingSend.text,
+              references: pendingSend.references ?? [],
+              paBubble: bubble
+            ))
+            PaTranscript.assignBubbleGroupPositions(&projected)
+          }
+        }
+        if pendingSend.failed == true {
+          let reason = pendingSend.status.isEmpty ? String(localized: "native.chat.message.retry", bundle: .lody) : pendingSend.status
+          projected.append(ChatRow(
+            id: pendingSend.id + ":pending",
+            entryID: pendingSend.id,
+            kind: "pending",
+            text: reason,
+            actionable: true,
+            attention: true
+          ))
+        }
+      } else {
+        for row in pendingSend.rows(entries: transcript.entries) {
+          if row.kind == "delivery", let index = projected.lastIndex(where: { $0.entryID == row.entryID }) {
+            projected.insert(row, at: index + 1)
+          } else {
+            projected.append(row)
+          }
         }
       }
     }
@@ -564,27 +669,54 @@ extension LodyChatView {
     measurements = measurements.filter { retainedIDs.contains($0.key) }
     store.retain(retainedIDs)
     var snapshot = NSDiffableDataSourceSnapshot<String, String>()
-    let grouped = Dictionary(grouping: projected, by: \.entryID)
-    var seenEntryIDs = Set<String>()
-    var entryIDs = projected.map(\.entryID).filter { seenEntryIDs.insert($0).inserted }
-    if let pendingSend, !entryIDs.contains(pendingSend.id) { entryIDs.append(pendingSend.id) }
-    for id in entryIDs {
-      guard let entryRows = grouped[id], !entryRows.isEmpty else { continue }
+    // Preserve contiguous runs of rows by entryID so interleaved PA timelines
+    // (`a1[say_1]`, `u2[user_2]`, `a1[say_2]`) never collapse back into one section.
+    var runs: [(entryID: String, rows: [ChatRow])] = []
+    for row in projected {
+      if let last = runs.last, last.entryID == row.entryID {
+        runs[runs.count - 1].rows.append(row)
+      } else {
+        runs.append((row.entryID, [row]))
+      }
+    }
+    var sectionOccurrences: [String: Int] = [:]
+    var nextSectionBounds: [(first: String, last: String)] = []
+    nextSectionBounds.reserveCapacity(runs.count)
+    for run in runs {
+      let id = run.entryID
+      let entryRows = run.rows
+      guard !entryRows.isEmpty else { continue }
+      let occurrence = sectionOccurrences[id, default: 0]
+      sectionOccurrences[id] = occurrence + 1
+      let sectionID = occurrence == 0 ? id : "\(id)#\(occurrence)"
       if let duration = entryRows.firstIndex(where: { $0.kind == "duration" }) {
         // The local timer already occupies the reply section. Server takeover
         // replaces its contents without moving the timer across section insets.
         if duration > 0 {
-          snapshot.appendSections([id])
-          snapshot.appendItems(entryRows[..<duration].map(\.id), toSection: id)
+          let headIds = entryRows[..<duration].map(\.id)
+          snapshot.appendSections([sectionID])
+          snapshot.appendItems(headIds, toSection: sectionID)
+          if let first = headIds.first, let last = headIds.last {
+            nextSectionBounds.append((first: first, last: last))
+          }
         }
+        let tailIds = entryRows[duration...].map(\.id)
         let replySection = entryRows[duration].id
         snapshot.appendSections([replySection])
-        snapshot.appendItems(entryRows[duration...].map(\.id), toSection: replySection)
+        snapshot.appendItems(tailIds, toSection: replySection)
+        if let first = tailIds.first, let last = tailIds.last {
+          nextSectionBounds.append((first: first, last: last))
+        }
       } else {
-        snapshot.appendSections([id])
-        snapshot.appendItems(entryRows.map(\.id), toSection: id)
+        let itemIds = entryRows.map(\.id)
+        snapshot.appendSections([sectionID])
+        snapshot.appendItems(itemIds, toSection: sectionID)
+        if let first = itemIds.first, let last = itemIds.last {
+          nextSectionBounds.append((first: first, last: last))
+        }
       }
     }
+    paSectionBounds = nextSectionBounds
     let previousIDs = Set(previousSnapshot.itemIdentifiers)
     var toReload: [String] = []
     var toReconfigure: [String] = []

@@ -18,7 +18,7 @@ import UIKit.UIGestureRecognizerSubclass
 // and the list keeps incoming layouts back until the drag ends.
 @MainActor
 final class ChatListView: UIView, UICollectionViewDelegate {
-  private enum Kind { case header, link, session, more }
+  private enum Kind { case header, link, pa, session, more }
 
   private struct Item: Hashable {
     let section: String
@@ -95,7 +95,11 @@ final class ChatListView: UIView, UICollectionViewDelegate {
     didSet {
       guard selectedRowId != oldValue else { return }
       var snapshot = dataSource.snapshot()
-      let affected = snapshot.itemIdentifiers.filter { $0.row == selectedRowId || $0.row == oldValue }
+      let affected = snapshot.itemIdentifiers.filter { item in
+        let matchedNew = item.row == selectedRowId || InboxSections.hebi8PaSessionId(ofRow: item.row) == selectedRowId
+        let matchedOld = item.row == oldValue || InboxSections.hebi8PaSessionId(ofRow: item.row) == oldValue
+        return matchedNew || matchedOld
+      }
       guard !affected.isEmpty else { return }
       snapshot.reconfigureItems(affected)
       dataSource.apply(snapshot, animatingDifferences: false)
@@ -313,6 +317,8 @@ final class ChatListView: UIView, UICollectionViewDelegate {
           entry = Entry(kind: .header, row: row, expanded: section.headerExpanded, canToggle: section.headerExpanded != nil && children)
         } else if section.headerExpanded == false {
           continue
+        } else if InboxSections.isHebi8PaRow(row.id) {
+          entry = Entry(kind: .pa, row: row, expanded: nil, canToggle: false)
         } else if row.image == "folder" {
           entry = Entry(kind: .link, row: row, expanded: nil, canToggle: false)
         } else if row.id.hasPrefix("project:") || row.id.hasPrefix("view:") {
@@ -470,7 +476,7 @@ final class ChatListView: UIView, UICollectionViewDelegate {
   }
 
   private static func same(_ a: LodyListRow, _ b: LodyListRow, _ ea: Bool?, _ eb: Bool?) -> Bool {
-    a.title == b.title && a.subtitle == b.subtitle && a.unread == b.unread && a.imageTint == b.imageTint
+    a.title == b.title && a.subtitle == b.subtitle && a.unread == b.unread && a.image == b.image && a.emoji == b.emoji && a.status == b.status && a.imageTint == b.imageTint
       && a.value == b.value && a.place == b.place && a.placeIsRepo == b.placeIsRepo && a.placeIsChat == b.placeIsChat && a.repository == b.repository && a.branch == b.branch && a.prStatus == b.prStatus && a.prCI == b.prCI
       && a.collapsedImageTint == b.collapsedImageTint && a.collapsedBadge == b.collapsedBadge
       && a.valueSymbol == b.valueSymbol && a.accessibilityValue == b.accessibilityValue && a.menuActions == b.menuActions
@@ -487,7 +493,8 @@ final class ChatListView: UIView, UICollectionViewDelegate {
   private func configure(_ cell: UICollectionViewListCell, _ item: Item) {
     guard let entry = entries[item] else { return }
     let muted = archivedStyle
-    let current = entry.kind == .session && entry.row.id == selectedRowId
+    let paMatchesSelected = entry.kind == .pa && InboxSections.hebi8PaSessionId(ofRow: entry.row.id) == selectedRowId && !selectedRowId.isEmpty
+    let current = (entry.kind == .session && entry.row.id == selectedRowId) || paMatchesSelected
     let emit: (String) -> Void = { [weak self] action in
       self?.forwarded?("rowAction", ["id": entry.row.id, "actionId": action])
     }
@@ -499,6 +506,10 @@ final class ChatListView: UIView, UICollectionViewDelegate {
           .accessibilityIdentifier(entry.row.id)
       case .link:
         GroupHeader(row: entry.row, expanded: nil, canToggle: false, onAction: emit)
+          .accessibilityIdentifier(entry.row.id)
+      case .pa:
+        Hebi8PaRowContent(row: entry.row, selected: current)
+          .accessibilityAddTraits(current ? .isSelected : [])
           .accessibilityIdentifier(entry.row.id)
       case .session:
         ChatRowContent(
@@ -526,7 +537,15 @@ final class ChatListView: UIView, UICollectionViewDelegate {
     cell.isAccessibilityElement = false
     cell.configurationUpdateHandler = { cell, state in
       var background = UIBackgroundConfiguration.clear()
-      background.backgroundColor = state.isHighlighted || state.isSelected ? pressed : current ? LodyUIColor.fillSelected : .clear
+      let color: UIColor
+      if state.isHighlighted || state.isSelected {
+        color = pressed
+      } else if current {
+        color = LodyUIColor.fillSelected
+      } else {
+        color = .clear
+      }
+      background.backgroundColor = color
       cell.backgroundConfiguration = background
     }
   }
@@ -545,7 +564,7 @@ final class ChatListView: UIView, UICollectionViewDelegate {
       collectionView.deselectItem(at: indexPath, animated: true)
       return
     }
-    if entry.kind != .session { collectionView.deselectItem(at: indexPath, animated: true) }
+    if entry.kind != .session && entry.kind != .pa { collectionView.deselectItem(at: indexPath, animated: true) }
     if entry.kind == .header, entry.canToggle, let expanded = entry.expanded {
       forwarded?("rowPress", ["id": entry.row.id, "expanded": !expanded])
     } else {
@@ -1419,5 +1438,104 @@ struct ChatOwnerAvatar: View {
         loadedURL = url; loaded = image
       }) { loadedURL = url; loaded = image }
     }
+  }
+}
+
+/// Pinned top entry for the workspace's Hebi8 global PA session.
+struct Hebi8PaRowContent: View {
+  let row: LodyListRow
+  let selected: Bool
+  @State private var loaded: UIImage?
+  @State private var loadedURL: URL?
+
+  private var attention: Attention? {
+    Attention(tint: row.imageTint, unread: row.unread)
+  }
+
+  private var remoteAvatarURL: URL? {
+    guard row.image.hasPrefix("https://") || row.image.hasPrefix("http://") else { return nil }
+    return URL(string: row.image)
+  }
+
+  private var inlineDataImage: UIImage? {
+    guard row.image.hasPrefix("data:"), let comma = row.image.firstIndex(of: ",") else { return nil }
+    let payload = String(row.image[row.image.index(after: comma)...])
+    guard let data = Data(base64Encoded: payload) else { return nil }
+    return UIImage(data: data)
+  }
+
+  var body: some View {
+    HStack(alignment: .center, spacing: LodySpacing.md) {
+      avatarBadge
+      VStack(alignment: .leading, spacing: LodySpacing.xxs) {
+        HStack(alignment: .center, spacing: LodySpacing.sm) {
+          Text(row.title)
+            .lodyTextStyle(row.unread ? .bodyEmphasis : .body)
+            .fontWeight(.semibold)
+            .foregroundStyle(LodyColor.textPrimary)
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .leading)
+          if row.status == "ensuring" {
+            ProgressView()
+              .controlSize(.small)
+          } else if let attention {
+            AttentionGlyph(attention: attention).frame(width: LodyIconSize.md, height: LodyIconSize.md)
+          } else if !row.value.isEmpty {
+            Text(row.value)
+              .lodyTextStyle(.footnote)
+              .foregroundStyle(LodyColor.textTertiary)
+              .monospacedDigit()
+              .fixedSize()
+          }
+        }
+        if !row.subtitle.isEmpty {
+          Text(row.subtitle)
+            .lodyTextStyle(.footnote)
+            .foregroundStyle(LodyColor.textSecondary)
+            .lineLimit(1)
+        }
+      }
+    }
+    .padding(.horizontal, LodyLayout.listEdgeX)
+    .padding(.vertical, LodySpacing.sm)
+    .frame(maxWidth: .infinity, minHeight: LodySize.listRow, alignment: .leading)
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(row.title)
+    .accessibilityValue([row.subtitle, row.badge, row.accessibilityValue].filter { !$0.isEmpty }.joined(separator: ", "))
+    .accessibilityAddTraits(.isButton)
+    .task(id: remoteAvatarURL) {
+      guard let url = remoteAvatarURL else { return }
+      if let image = LodyListPhoto.image(for: url, shape: .original, ready: { image in
+        loadedURL = url
+        loaded = image
+      }) {
+        loadedURL = url
+        loaded = image
+      }
+    }
+  }
+
+  @ViewBuilder
+  private var avatarBadge: some View {
+    Group {
+      if let inline = inlineDataImage {
+        Image(uiImage: inline).resizable().scaledToFill()
+      } else if let url = remoteAvatarURL, loadedURL == url, let loaded {
+        Image(uiImage: loaded).resizable().scaledToFill()
+      } else if !row.emoji.isEmpty {
+        Text(String(row.emoji.prefix(2)))
+          .font(.system(size: 15))
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+          .background(LodyColor.fillSecondary)
+      } else {
+        Image(systemName: "sparkles")
+          .font(.system(size: 13, weight: .semibold))
+          .foregroundStyle(LodyColor.accentDefault)
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+          .background(LodyColor.accentDefault.opacity(0.12))
+      }
+    }
+    .frame(width: 28, height: 28)
+    .clipShape(Circle())
   }
 }

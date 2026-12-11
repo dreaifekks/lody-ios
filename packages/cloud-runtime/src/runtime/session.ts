@@ -30,6 +30,12 @@ import {
   readString,
 } from './loro-history.ts';
 import { resolveSessionComposerState } from '../protocol/session-composer.ts';
+import {
+  normalizePaReplyTo,
+  normalizeWorkspaceHebi8PaSetting,
+  type PaDeliveryState,
+  type PaReplyTo,
+} from '../protocol/hebi8-pa.ts';
 import type { SteerReceipt } from './execution';
 import { machineRpc, prepareRpcReply, type RpcReply } from './machine-rpc';
 import {
@@ -3306,6 +3312,7 @@ export function appendUserTurn(
   config: Record<string, any>,
   timestamp: string,
   status = 'pending',
+  paMeta?: { paDelivery?: PaDeliveryState; paReplyTo?: PaReplyTo },
 ) {
   const history = doc.getList('history');
   const entry = history.pushContainer(new LoroMap());
@@ -3320,6 +3327,8 @@ export function appendUserTurn(
     read: false,
     finished: true,
     fileDiff: [],
+    ...(paMeta?.paDelivery ? { paDelivery: paMeta.paDelivery } : {}),
+    ...(paMeta?.paReplyTo ? { paReplyTo: paMeta.paReplyTo } : {}),
   }))
     entry.set(key, value);
   const items = entry.setContainer('items', new LoroList());
@@ -3393,6 +3402,11 @@ export async function sendTurn(
     roleCapability?: RoleRunConfigCapability;
     /** Explicit per-turn MCP server selection; [] disables all servers. */
     mcpServerIds?: string[];
+    /** Hebi8 PA send options: never queues to `mq`; supports HoldMS burst and reply quotes. */
+    isPaSession?: boolean;
+    paHoldMs?: number;
+    paImmediate?: boolean;
+    paReplyTo?: PaReplyTo;
     billingEntitlement?: BillingEntitlement | null;
   },
   expand: (
@@ -3786,7 +3800,21 @@ export async function sendTurn(
       ...(args.deliveryKind === 'continue'
         ? { _lodyDeliveryKind: 'continue' }
         : {}),
-    };
+    } as Record<string, any>;
+    const workspacePaSetting = normalizeWorkspaceHebi8PaSetting(
+      workspaceReplica?.()?.flock.get(['setting', 'hebi8Pa']),
+    );
+    const isPaSession =
+      args.isPaSession === true ||
+      (workspacePaSetting !== null &&
+        workspacePaSetting.paSessionId === args.sessionId);
+    const normalizedPaReplyTo = isPaSession
+      ? normalizePaReplyTo(args.paReplyTo)
+      : undefined;
+    if (isPaSession) {
+      if (normalizedPaReplyTo) inputConfig.paReplyTo = normalizedPaReplyTo;
+      if (args.paImmediate === true) inputConfig._paImmediate = true;
+    }
     if (args.agentRoleId === null) {
       // An explicit None: the conversation no longer runs as its Role.
       inputConfig.agentRoleId = null;
@@ -3886,17 +3914,38 @@ export async function sendTurn(
     // Re-evaluate after attachment upload, mention expansion and MCP selection. A completed
     // target must follow the ordinary dispatch/queue path, never orphan a guide.
     const activeAssistant = activeAssistantTurn(history);
-    const guide = args.guide === true ? activeAssistant : undefined;
-    const queued =
-      !guide &&
-      (args.queue === true ||
-        state.doc.getMovableList('mq').length > 0 ||
-        Boolean(activeAssistant) ||
-        (lastUser >= 0 &&
-          ['pending', 'seen', 'processing'].includes(
-            history[lastUser].status,
-          ) &&
-          !hasReplyAfterLastUser));
+    const guide =
+      isPaSession || args.guide === true ? activeAssistant : undefined;
+    let queued = false;
+    if (!isPaSession) {
+      queued =
+        !guide &&
+        (args.queue === true ||
+          state.doc.getMovableList('mq').length > 0 ||
+          Boolean(activeAssistant) ||
+          (lastUser >= 0 &&
+            ['pending', 'seen', 'processing'].includes(
+              history[lastUser].status,
+            ) &&
+            !hasReplyAfterLastUser));
+    }
+    let paDelivery: PaDeliveryState | undefined;
+    if (isPaSession) {
+      if (guide) {
+        paDelivery = 'queued_mid_round';
+      } else {
+        const effectiveHoldMs =
+          typeof args.paHoldMs === 'number' && Number.isFinite(args.paHoldMs)
+            ? args.paHoldMs
+            : (workspacePaSetting?.holdMs ?? 0);
+        const isControlCmd = text.trim().startsWith('/');
+        if (!args.paImmediate && effectiveHoldMs > 0 && !isControlCmd) {
+          paDelivery = 'holding';
+        } else {
+          paDelivery = 'delivered';
+        }
+      }
+    }
     if (!targetIsCurrent(state))
       return { id, state: 'not_sent', reason: 'workspace_changed' };
     if (state.target?.backend === 'roost') {
@@ -3958,25 +4007,39 @@ export async function sendTurn(
             state: 'confirming',
           });
           sendObserver(state.id);
-          void steerTurn(state, args.machineId, {
-            sessionId: state.id,
-            expectedTurnId: guide.id,
-            userTurnId: id,
-            userId: args.userId,
-            timestamp,
-            inputConfig,
-          })
-            .catch(() => ({ state: 'not_applied' }))
+          void steerTurn(
+            state,
+            args.machineId,
+            {
+              sessionId: state.id,
+              expectedTurnId: guide.id,
+              userTurnId: id,
+              userId: args.userId,
+              timestamp,
+              inputConfig,
+            },
+            isPaSession,
+          )
+            .catch(() => ({ state: 'not_applied' as const, reason: undefined }))
             .then((result) => {
-              if (args.backgroundTaskId)
+              if (args.backgroundTaskId) {
+                const paQueuedBusy =
+                  isPaSession &&
+                  result.state === 'not_applied' &&
+                  result.reason === 'busy';
+                const bgState =
+                  result.state === 'applied' || paQueuedBusy
+                    ? 'completed'
+                    : 'failed';
                 state.emit({
                   type: 'sessionCache',
                   sessionId: state.id,
                   backgroundWork: {
                     id: args.backgroundTaskId,
-                    state: result.state === 'applied' ? 'completed' : 'failed',
+                    state: bgState,
                   },
                 });
+              }
             });
           return { id, state: 'uploaded', awaitingGuide: true };
         }
@@ -4145,6 +4208,14 @@ export async function sendTurn(
         inputConfig,
         timestamp,
         guide ? 'pending_apply' : 'pending',
+        isPaSession
+          ? {
+              paDelivery,
+              ...(normalizedPaReplyTo
+                ? { paReplyTo: normalizedPaReplyTo }
+                : {}),
+            }
+          : undefined,
       );
       update = staged.export({ mode: 'update', from: before });
     } finally {
@@ -4167,25 +4238,39 @@ export async function sendTurn(
       sendObserver(state.id);
       // History is durable; receipt tracking belongs to this message, not the
       // session-wide write lock. A later guide can be persisted while RPC waits.
-      void steerTurn(state, args.machineId, {
-        sessionId: state.id,
-        expectedTurnId: guide.id,
-        userTurnId: id,
-        userId: args.userId,
-        timestamp,
-        inputConfig,
-      })
-        .catch(() => ({ state: 'not_applied' }))
+      void steerTurn(
+        state,
+        args.machineId,
+        {
+          sessionId: state.id,
+          expectedTurnId: guide.id,
+          userTurnId: id,
+          userId: args.userId,
+          timestamp,
+          inputConfig,
+        },
+        isPaSession,
+      )
+        .catch(() => ({ state: 'not_applied' as const, reason: undefined }))
         .then((result) => {
-          if (args.backgroundTaskId)
+          if (args.backgroundTaskId) {
+            const paQueuedBusy =
+              isPaSession &&
+              result.state === 'not_applied' &&
+              result.reason === 'busy';
+            const bgState =
+              result.state === 'applied' || paQueuedBusy
+                ? 'completed'
+                : 'failed';
             state.emit({
               type: 'sessionCache',
               sessionId: state.id,
               backgroundWork: {
                 id: args.backgroundTaskId,
-                state: result.state === 'applied' ? 'completed' : 'failed',
+                state: bgState,
               },
             });
+          }
         });
       return { id, state: 'uploaded', awaitingGuide: true };
     }
@@ -4764,6 +4849,7 @@ async function steerTurn(
   state: SessionState,
   machineId: string,
   params: Record<string, unknown>,
+  isPaSession = false,
 ): Promise<ControlTurnResult> {
   const releaseDoc = holdDoc(state);
   try {
@@ -4810,6 +4896,9 @@ async function steerTurn(
         ['no-active-turn', 'stale-turn', 'unsupported', 'busy'].includes(
           result.disposition ?? '',
         );
+      if (isPaSession && requeued && result?.disposition === 'busy') {
+        markRpcDelivered(state, String(params.userTurnId));
+      }
       record(requeued ? 'waiting' : 'unknown');
       return { state: 'not_applied', reason: result?.disposition ?? 'unknown' };
     }

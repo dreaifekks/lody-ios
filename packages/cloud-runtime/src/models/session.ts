@@ -1,11 +1,26 @@
 import type { OperationPresentation } from '../runtime/operation-presentation.ts';
 import type { AgentMessageAuthorSummary } from '../protocol/message-author.ts';
+import type {
+  PaDelegationCardSummary,
+  PaDeliveryState,
+  PaReplyTo,
+  PaSaySummary,
+  PaUserWakeupSummary,
+} from '../protocol/hebi8-pa.ts';
 import { type SessionUsage } from '../protocol/session-usage.ts';
 import { type TurnMetadata } from '../protocol/turnMetadata.ts';
 export type SystemNoticeMeta = {
   reason?: string;
   code?: string;
   message?: string;
+  kind?: string;
+  trigger?: string;
+  status?: string;
+  nodeId?: string;
+  foldId?: string;
+  foldedCount?: number;
+  usedBefore?: number;
+  usedAfter?: number;
 };
 
 export type ItemSummary =
@@ -42,11 +57,15 @@ export type ItemSummary =
       type: 'tool_call';
       kind: string;
       title: string;
+      toolName?: string;
       status: string;
       path?: string;
       added?: number;
       removed?: number;
       hasDetail: boolean;
+      isPaSay?: boolean;
+      paSay?: PaSaySummary;
+      paDelegationCards?: PaDelegationCardSummary[];
       activityKind?: 'context_compaction' | 'codex_retry';
       permission?: {
         requestId: string;
@@ -117,6 +136,10 @@ export type EntrySummary = TurnMetadata & {
   endedAt?: number;
   permissionWaitMs?: number;
   modelInfo?: { modelId?: string; name?: string; thoughtLevel?: string };
+  paDelivery?: PaDeliveryState;
+  paReplyTo?: PaReplyTo;
+  paReactions?: Record<string, string[]>;
+  paWakeup?: PaUserWakeupSummary;
   items: ItemSummary[];
   fileDiffs?: { path: string; add: number; del: number }[];
 };
