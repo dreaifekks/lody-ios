@@ -6,12 +6,15 @@ import {
   PA_FOLD_TURN_PREFIX,
   classifyPaUserWakeup,
   extractPaDelegationCardsFromToolItem,
+  extractPaSayFirstSeenTimestampMs,
   extractPaSayFromToolItem,
   isPaSayToolItem,
   matchPaDelegationToolItem,
   normalizePaDeliveryState,
   normalizePaReactions,
   normalizePaReplyTo,
+  pickEarlierPaSayTimestampMs,
+  reconcilePaSayToolItems,
   type PaDelegationCardSummary,
   type PaDeliveryState,
   type PaReplyTo,
@@ -1260,15 +1263,25 @@ function summarizeItem(
         : undefined;
     const isPaSay = !parentItemId && isPaSayToolItem(raw);
     let paSay: PaSaySummary | undefined;
-    if (isPaSay) {
+    if (isPaSay && raw.status !== 'failed') {
+      const sayCacheKey = `${entryId}:${localId}`;
+      const explicitFirstSeenMs = extractPaSayFirstSeenTimestampMs(raw);
+      if (explicitFirstSeenMs !== undefined) {
+        const prevCached = projection.paSayFirstSeenMs.get(sayCacheKey);
+        const earlier =
+          pickEarlierPaSayTimestampMs(prevCached, explicitFirstSeenMs) ??
+          explicitFirstSeenMs;
+        projection.paSayFirstSeenMs.set(sayCacheKey, earlier);
+      }
       const extracted = extractPaSayFromToolItem(raw, 0);
       if (extracted) {
-        const sayCacheKey = `${entryId}:${localId}`;
         let resolvedMs = extracted.timestampMs;
         if (resolvedMs > 0) {
-          if (!projection.paSayFirstSeenMs.has(sayCacheKey)) {
-            projection.paSayFirstSeenMs.set(sayCacheKey, resolvedMs);
-          }
+          const prevCached = projection.paSayFirstSeenMs.get(sayCacheKey);
+          const earlier =
+            pickEarlierPaSayTimestampMs(prevCached, resolvedMs) ?? resolvedMs;
+          projection.paSayFirstSeenMs.set(sayCacheKey, earlier);
+          resolvedMs = earlier;
         } else {
           const cachedMs = projection.paSayFirstSeenMs.get(sayCacheKey);
           if (cachedMs !== undefined) {
@@ -1282,12 +1295,28 @@ function summarizeItem(
             } else {
               resolvedMs = Date.now();
             }
-            if (extracted.parts.length > 0 || extracted.react !== undefined) {
+            if (
+              extracted.parts.length > 0 ||
+              extracted.react !== undefined ||
+              extracted.end === true
+            ) {
               projection.paSayFirstSeenMs.set(sayCacheKey, resolvedMs);
             }
           }
         }
         paSay = { ...extracted, timestampMs: resolvedMs };
+      } else if (
+        raw.status !== 'completed' &&
+        !localId.startsWith('pa_say_') &&
+        !projection.paSayFirstSeenMs.has(sayCacheKey)
+      ) {
+        const baseMs = entryTiming?.timestampMs ?? 0;
+        const fallbackMs = entryTiming?.unfinished
+          ? Math.max(baseMs, Date.now())
+          : baseMs > 0
+            ? baseMs
+            : Date.now();
+        projection.paSayFirstSeenMs.set(sayCacheKey, fallbackMs);
       }
     }
     const paDelegationCards =
@@ -1436,6 +1465,58 @@ export function subagentRun(
   );
 }
 
+type ToolCallItemSummary = Extract<
+  ItemSummary,
+  { type: 'tool_call'; kind: string }
+>;
+
+function isToolCallItemSummary(item: ItemSummary): item is ToolCallItemSummary {
+  return item.type === 'tool_call' && 'kind' in item;
+}
+
+function reconcileAssistantPaSayItems(
+  projection: Projection,
+  entryId: string,
+  items: ItemSummary[],
+): ItemSummary[] {
+  if (
+    !items.some((item) => isToolCallItemSummary(item) && item.isPaSay === true)
+  ) {
+    return items;
+  }
+  const overrides = reconcilePaSayToolItems(
+    items.map((item) =>
+      isToolCallItemSummary(item)
+        ? {
+            itemId: item.itemId,
+            status: item.status,
+            isPaSay: item.isPaSay,
+            paSay: item.paSay,
+            firstSeenMs: projection.paSayFirstSeenMs.get(
+              `${entryId}:${item.itemId}`,
+            ),
+          }
+        : { itemId: item.itemId, status: 'completed' },
+    ),
+  );
+  if (!overrides) return items;
+  return items.map((item, idx) => {
+    if (!overrides.has(idx) || !isToolCallItemSummary(item)) return item;
+    const nextSay = overrides.get(idx);
+    const reconcileRev = bump(
+      projection,
+      `${entryId}/pa-reconcile/${item.itemId}`,
+      JSON.stringify(nextSay ?? null),
+    );
+    const { paSay: _prevPaSay, ...rest } = item;
+    return {
+      ...rest,
+      ...(nextSay ? { paSay: nextSay } : {}),
+      rev: item.rev + reconcileRev,
+    };
+  });
+}
+
 function summarizeEntry(
   projection: Projection,
   history: LoroList | undefined,
@@ -1548,6 +1629,10 @@ function summarizeEntry(
       ? ('continue' as const)
       : undefined;
   const entryRole = String(entry?.role ?? 'assistant');
+  const finalSummarizedItems =
+    entryRole === 'assistant'
+      ? reconcileAssistantPaSayItems(projection, id, summarizedItems)
+      : summarizedItems;
   const paDelivery =
     entryRole === 'user'
       ? normalizePaDeliveryState(entry?.paDelivery)
@@ -1566,7 +1651,7 @@ function summarizeEntry(
           scheduleRun: entry?.scheduleRun,
           author: entry?.author,
           inputConfig: entry?.inputConfig,
-          items: summarizedItems as unknown as Record<string, unknown>[],
+          items: finalSummarizedItems as unknown as Record<string, unknown>[],
         }) ?? undefined)
       : undefined;
   const value = {
@@ -1575,7 +1660,7 @@ function summarizeEntry(
     rev: bump(
       projection,
       `entry/${id}`,
-      summarizedItems.map((i) => `${i.itemId}:${i.rev}`).join(',') +
+      finalSummarizedItems.map((i) => `${i.itemId}:${i.rev}`).join(',') +
         `|${entry?.status}|${entryFinished}|${deliveryKind ?? ''}|${paDelivery ?? ''}|${JSON.stringify(paReplyTo)}|${JSON.stringify(paReactions)}|${JSON.stringify(paWakeup)}|${JSON.stringify(fileDiffs)}|${JSON.stringify(modelInfo)}|${JSON.stringify(metadata)}|${JSON.stringify(author)}`,
     ),
     role: entryRole,
@@ -1598,7 +1683,7 @@ function summarizeEntry(
     // Who sent a user turn, for its avatar and name.
     userId: typeof entry?.userId === 'string' ? entry.userId : undefined,
     ...(author ? { author } : {}),
-    items: summarizedItems,
+    items: finalSummarizedItems,
     ...(fileDiffs.length ? { fileDiffs } : {}),
   };
   return value;
@@ -2134,7 +2219,10 @@ function summarizeLoroEntry(
     tokenUsage,
     inputConfig: shallowInput,
   });
-  let finalItems = summarizedItems;
+  let finalItems =
+    role === 'assistant'
+      ? reconcileAssistantPaSayItems(projection, id, summarizedItems)
+      : summarizedItems;
   if (role === 'user') {
     const rawBlocks = readField(container.get('inputConfig'), 'inputBlocks');
     const blocks =
@@ -2202,6 +2290,24 @@ function summarizeLoroEntry(
       ? undefined
       : normalizePaReactions(readContainerValue(rawPaReactions));
   const rawScheduleRun = container.get('scheduleRun');
+  let wakeupInputConfig: Record<string, unknown> | undefined = shallowInput;
+  if (
+    role === 'user' &&
+    !finalItems.some(
+      (item) =>
+        item.type === 'text' &&
+        'text' in item &&
+        typeof item.text === 'string' &&
+        item.text.trim().length > 0,
+    )
+  ) {
+    const fallbackPrompt = readString(
+      readField(container.get('inputConfig'), 'prompt'),
+    );
+    if (fallbackPrompt) {
+      wakeupInputConfig = { ...shallowInput, prompt: fallbackPrompt };
+    }
+  }
   const paWakeup =
     role === 'user'
       ? (classifyPaUserWakeup({
@@ -2213,7 +2319,7 @@ function summarizeLoroEntry(
               ? undefined
               : readContainerValue(rawScheduleRun),
           author: authorValue,
-          inputConfig: shallowInput,
+          inputConfig: wakeupInputConfig,
           items: finalItems as unknown as Record<string, unknown>[],
         }) ?? undefined)
       : undefined;

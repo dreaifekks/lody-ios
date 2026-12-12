@@ -175,11 +175,26 @@ enum PaTranscript {
     return pills
   }
 
+  struct Projection: Equatable {
+    let rows: [ChatRow]
+    let rawRowIds: [String]
+    let duplicateRowIds: [String]
+  }
+
   private struct TimelineUnit {
     let sortTimeMs: Double
     let entryOrder: Int
     let itemOrder: Int
     let row: ChatRow
+  }
+
+  private static func isInlineCardItem(_ item: ChatItem) -> Bool {
+    item.isAttachment
+      || item.type == "proposed_plan"
+      || item.proposal != nil
+      || item.isChatFailure
+      || (item.type == "system_notice" && item.name == "agent_warning")
+      || (item.type == "tool_call" && item.permission?.pending == true)
   }
 
   /// Projects PA entries into chronologically interleaved `ChatRow`s.
@@ -191,8 +206,31 @@ enum PaTranscript {
     now: Double = Date().timeIntervalSince1970 * 1000,
     turnStartedAt: [String: Double] = [:]
   ) -> [ChatRow] {
-    let visibleEntries = entries.filter { !isHiddenInternalEntry($0) }
-    guard !visibleEntries.isEmpty else { return [] }
+    project(
+      entries: entries,
+      config: config,
+      expandedWork: expandedWork,
+      expandedThoughts: expandedThoughts,
+      now: now,
+      turnStartedAt: turnStartedAt
+    ).rows
+  }
+
+  /// Projects PA entries and exposes pre-deduplication row IDs / collisions so unit tests can
+  /// assert genuine row-ID uniqueness while production keeps Pass 4 safety deduplication.
+  static func project(
+    entries: [ChatEntry],
+    config: ChatPaConfig,
+    expandedWork: Set<String> = [],
+    expandedThoughts: Set<String> = [],
+    now: Double = Date().timeIntervalSince1970 * 1000,
+    turnStartedAt: [String: Double] = [:]
+  ) -> Projection {
+    let expandedEntries = ChatEntry.showingCarriedPlans(entries)
+    let visibleEntries = expandedEntries.filter { !isHiddenInternalEntry($0) }
+    guard !visibleEntries.isEmpty else {
+      return Projection(rows: [], rawRowIds: [], duplicateRowIds: [])
+    }
 
     // Pass 1: Gather replied user turn IDs, PA outbound reactions, server reaction maps, and quote index.
     var repliedUserIds = Set<String>()
@@ -212,7 +250,7 @@ enum PaTranscript {
         }
       }
       if entry.role == "user" {
-        if entry.paWakeup?.kind != "wakeup" && !entry.isQueued {
+        if entry.paWakeup?.kind != "wakeup" && !entry.isQueued && entry.deliveryKind != "continue" {
           lastHumanUserId = entry.id
           let (userText, _) = extractUserTextAndReferences(from: entry.items)
           if !userText.isEmpty {
@@ -315,6 +353,17 @@ enum PaTranscript {
 
       if entry.role == "user" {
         if entry.isQueued { continue }
+        if entry.deliveryKind == "continue", entry.delivery == nil, entry.status != "delivery_unknown" {
+          let row = ChatRow(
+            id: "\(entry.id):user",
+            entryID: entry.id,
+            kind: "continued",
+            text: String(localized: "native.chat.message.continued", bundle: .lody),
+            symbol: "play.circle"
+          )
+          units.append(TimelineUnit(sortTimeMs: entryTimeMs, entryOrder: entryIndex, itemOrder: 0, row: row))
+          continue
+        }
         if let wakeup = entry.paWakeup, wakeup.kind == "wakeup" {
           let summary = wakeup.summary?.trimmingCharacters(in: .whitespacesAndNewlines)
           let fallbackSummary = String(localized: "pa.wakeup.defaultSummary", bundle: .lody)
@@ -390,6 +439,7 @@ enum PaTranscript {
         let sayItemIds = Set(resolvedSays.map(\.itemId))
         let hasWorkItems = entry.items.contains { item in
           if sayItemIds.contains(item.itemId) || item.isPaSay == true { return false }
+          if isInlineCardItem(item) { return false }
           if item.type == "thought" { return true }
           if item.type == "tool_call"
             && item.operation == nil
@@ -569,11 +619,7 @@ enum PaTranscript {
             }
             continue
           }
-          if item.isAttachment
-            || item.type == "proposed_plan" || item.proposal != nil
-            || item.isChatFailure || (item.type == "system_notice" && item.name == "agent_warning")
-            || (item.type == "tool_call" && item.permission?.pending == true)
-          {
+          if isInlineCardItem(item) {
             inlineCardItems.append(item)
           }
         }
@@ -581,7 +627,7 @@ enum PaTranscript {
           var cardEntry = entry
           cardEntry.items = inlineCardItems
           let cardRows = ChatTranscript(entries: [cardEntry])
-            .rows(now: now, turnStartedAt: turnStartedAt)
+            .rows(processEntryID: entry.id, processStartID: "__subagent__", now: now, turnStartedAt: turnStartedAt)
             .filter {
               $0.kind != "duration" && $0.kind != "meta"
                 && $0.kind != "changesHeader" && $0.kind != "changes"
@@ -683,14 +729,20 @@ enum PaTranscript {
     }
 
     // Pass 4: Deduplicate row IDs deterministically and compute Telegram consecutive bubble groups.
+    let rawRowIds = units.map(\.row.id)
     var seenRowIds = Set<String>()
+    var duplicateRowIds: [String] = []
     var rows: [ChatRow] = []
     rows.reserveCapacity(units.count)
-    for unit in units where seenRowIds.insert(unit.row.id).inserted {
-      rows.append(unit.row)
+    for unit in units {
+      if seenRowIds.insert(unit.row.id).inserted {
+        rows.append(unit.row)
+      } else {
+        duplicateRowIds.append(unit.row.id)
+      }
     }
     assignBubbleGroupPositions(&rows)
-    return rows
+    return Projection(rows: rows, rawRowIds: rawRowIds, duplicateRowIds: duplicateRowIds)
   }
 
   /// Groups consecutive `pa_bubble` rows on the same side when their gap is within `groupGapMs`.
@@ -797,10 +849,7 @@ enum PaTranscript {
       if excludingSayItemIds.contains(item.itemId) || item.isPaSay == true { return false }
       if !includeDraftText && item.type == "text" { return false }
       if item.operation != nil || !(item.paDelegationCards?.isEmpty ?? true) { return false }
-      if item.isAttachment || item.type == "proposed_plan" || item.proposal != nil || item.isChatFailure {
-        return false
-      }
-      if item.type == "system_notice" && item.name == "agent_warning" { return false }
+      if isInlineCardItem(item) { return false }
       return true
     }
     guard !filtered.items.isEmpty else { return [] }

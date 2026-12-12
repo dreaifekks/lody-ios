@@ -11,11 +11,15 @@ const bundle = await build({
         normalizeWorkspaceHebi8PaSetting,
         classifyLanHubHosting,
         isEligiblePaHostMachine,
+        parseStreamingPaSayInput,
         parseStreamingPaSayParts,
+        splitOversizedPaSayParts,
         extractPaSayFromToolItem,
+        reconcilePaSayToolItems,
         extractPaDelegationCardsFromToolItem,
         paSayPartTargetId,
         provisionalPaSaySpokeId,
+        classifyPaUserTurn,
         classifyPaUserWakeup,
       } from './packages/cloud-runtime/src/protocol/hebi8-pa.ts';
       export { projectRows } from './packages/cloud-runtime/src/protocol/catalog.ts';
@@ -40,10 +44,14 @@ const {
   normalizeWorkspaceHebi8PaSetting,
   classifyLanHubHosting,
   isEligiblePaHostMachine,
+  parseStreamingPaSayInput,
   parseStreamingPaSayParts,
+  splitOversizedPaSayParts,
   extractPaSayFromToolItem,
+  reconcilePaSayToolItems,
   paSayPartTargetId,
   provisionalPaSaySpokeId,
+  classifyPaUserTurn,
   classifyPaUserWakeup,
   projectRows,
   projectSession,
@@ -449,7 +457,7 @@ test('projectSession (Loro incremental) and projectSessionFull (JSON full) produ
         status: 'completed',
         _meta: {
           lody: {
-            paSayTimestamp: 1765447266000,
+            paSayTimestamp: '2026-12-11T10:01:06.000Z',
             paSay: {
               spokeId: 'say_settled',
               parts: ['Checking now.', 'Almost ready.'],
@@ -538,7 +546,7 @@ test('projectSession (Loro incremental) and projectSessionFull (JSON full) produ
       'Almost ready.',
     ]);
     assert.equal(settledItem?.paSay?.authoritative, true);
-    assert.equal(settledItem?.paSay?.timestampMs, 1765447266000);
+    assert.equal(settledItem?.paSay?.timestampMs, 1796983266000);
     assert.equal(settledItem?.paSay?.replyTo, 'u-1');
     assert.equal(settledItem?.paSay?.react, '👀');
 
@@ -935,4 +943,306 @@ test('resolvePaRpcTargetMachineId and registerPa handlers prefer eligible online
   });
   assert.equal(reactRes.ok, true);
   assert.equal(reactRes.woke, true);
+});
+
+test('v3 contract parity: parseStreamingPaSayInput terminates on malformed brackets and isolates Codex toolSummary', () => {
+  assert.deepEqual(parseStreamingPaSayInput('{"parts":["ok", }]}'), {
+    parts: ['ok'],
+  });
+  assert.deepEqual(parseStreamingPaSayInput('{"parts":["ok", ]}'), {
+    parts: ['ok'],
+  });
+  assert.deepEqual(parseStreamingPaSayInput('{"parts":["ok", , }'), {
+    parts: ['ok'],
+  });
+  assert.equal(parseStreamingPaSayInput('{"end":}'), null);
+  assert.equal(parseStreamingPaSayInput('{"unknown":]}'), null);
+
+  assert.deepEqual(
+    parseStreamingPaSayInput(
+      JSON.stringify({
+        server: 'lody',
+        tool: 'lody_pa_say',
+        toolSummary: 'should never become part',
+        arguments: {
+          parts: ['序列化对象包络正文'],
+          toolSummary: 'nested summary ignored',
+        },
+      }),
+    ),
+    { parts: ['序列化对象包络正文'] },
+  );
+
+  assert.deepEqual(
+    parseStreamingPaSayInput(
+      '{"server":"lody","tool":"lody_pa_say","arguments":"{\\"parts\\":[\\"双层序列化流式\\u4e',
+    ),
+    { parts: ['双层序列化流式'] },
+  );
+
+  assert.equal(
+    parseStreamingPaSayInput(
+      JSON.stringify({
+        server: 'lody',
+        tool: 'lody_pa_say',
+        toolSummary: 'only summary',
+      }),
+    ),
+    null,
+  );
+});
+
+test('v3 contract parity: splitOversizedPaSayParts, paSayTimestamp ISO sibling, and synthetic pa_say_* dedup in projectSession', () => {
+  const looseListLongItem = `- ${'超长宽松列表项说明文字，用于触发 280 字符阈值，确保列表项本身已超过单气泡预算。'.repeat(6)}`;
+  const looseListContinuation =
+    '  这段是两空格缩进的列表续段，必须和上一条列表项留在同一气泡内并保留缩进。';
+  const conclusion = '列表结束后的普通收尾段落。'.repeat(16);
+  const listSplit = splitOversizedPaSayParts([
+    `${looseListLongItem}\n\n${looseListContinuation}\n\n${conclusion}`,
+  ]);
+  assert.equal(listSplit.length, 2);
+  assert.ok(listSplit[0].includes(looseListLongItem));
+  assert.ok(listSplit[0].includes(`\n\n${looseListContinuation}`));
+  assert.equal(listSplit[1], conclusion);
+
+  const intro = '先说明一下缩进代码块的背景逻辑。'.repeat(20);
+  const indentedCodeA = '    const a = 1;\n    const b = 2;';
+  const indentedCodeB = '    return a + b;';
+  const codeSplit = splitOversizedPaSayParts([
+    `${intro}\n\n${indentedCodeA}\n\n${indentedCodeB}`,
+  ]);
+  assert.equal(codeSplit.length, 2);
+  assert.equal(codeSplit[0], intro);
+  assert.equal(codeSplit[1], `${indentedCodeA}\n\n${indentedCodeB}`);
+
+  // Completed legacy rawInput-only say preserves original part indices (:1), while live streaming splits oversized parts.
+  const oversizedPart0 = `${'第一段历史长文本第一句。'.repeat(16)}\n\n${'第一段历史长文本第二句。'.repeat(16)}`;
+  const part1 = '原来的第二段内容，应该继续保持 :1 索引。';
+  const completedLegacy = extractPaSayFromToolItem(
+    {
+      toolCallId: 'call_abcd1234',
+      toolName: 'lody_pa_say',
+      status: 'completed',
+      rawInput: { parts: [oversizedPart0, part1] },
+      _meta: { lody: { paSayTimestamp: '2026-12-07T10:00:01.000Z' } },
+    },
+    0,
+  );
+  assert.ok(completedLegacy);
+  assert.equal(completedLegacy.authoritative, false);
+  assert.equal(completedLegacy.streaming, false);
+  assert.deepEqual(completedLegacy.parts, [oversizedPart0, part1]);
+  assert.equal(
+    completedLegacy.timestampMs,
+    Date.parse('2026-12-07T10:00:01.000Z'),
+  );
+
+  const liveStreaming = extractPaSayFromToolItem(
+    {
+      toolCallId: 'call_abcd1234',
+      toolName: 'lody_pa_say',
+      status: 'in_progress',
+      rawInput: { parts: [oversizedPart0, part1] },
+      recordedAtMs: Date.parse('2026-12-07T10:00:01.000Z'),
+    },
+    0,
+  );
+  assert.ok(liveStreaming);
+  assert.equal(liveStreaming.streaming, true);
+  assert.equal(liveStreaming.parts.length, 3);
+  assert.equal(
+    liveStreaming.timestampMs,
+    Date.parse('2026-12-07T10:00:01.000Z'),
+  );
+
+  // Project Loro doc with concurrent empty + streaming says and synthetic pa_say_* merge
+  const t1 = '2026-12-07T10:00:01.000Z';
+  const t2 = '2026-12-07T10:00:02.000Z';
+  const t3 = '2026-12-07T10:00:03.000Z';
+  const doc = new LoroDoc();
+  const history = doc.getList('history');
+  const asst = history.pushContainer(new LoroMap());
+  asst.set('id', 'a-conc');
+  asst.set('role', 'assistant');
+  asst.set('status', 'streaming');
+  asst.set('finished', false);
+  asst.set('timestamp', '2026-12-07T10:00:00.000Z');
+  const items = asst.setContainer('items', new LoroList());
+
+  const tcEmpty = items.pushContainer(new LoroMap());
+  tcEmpty.set('type', 'tool_call');
+  tcEmpty.set('toolCallId', 'tc-empty-a');
+  tcEmpty.set('toolName', 'mcp_lody_lody_pa_say');
+  tcEmpty.set('status', 'in_progress');
+  tcEmpty.set('recordedAtMs', Date.parse(t1));
+
+  const tcStream = items.pushContainer(new LoroMap());
+  tcStream.set('type', 'tool_call');
+  tcStream.set('toolCallId', 'tc-stream-b');
+  tcStream.set('toolName', 'mcp_lody_lody_pa_say');
+  tcStream.set('status', 'in_progress');
+  tcStream.set('rawInput', { parts: ['正在'] });
+  tcStream.set('recordedAtMs', Date.parse(t2));
+
+  const tcSynth = items.pushContainer(new LoroMap());
+  tcSynth.set('type', 'tool_call');
+  tcSynth.set('toolCallId', 'pa_say_say_empty1111');
+  tcSynth.set('toolName', 'lody_pa_say');
+  tcSynth.set('status', 'completed');
+  tcSynth.set('_meta', {
+    lody: {
+      paSay: { spokeId: 'say_empty1111', parts: ['正在查配置'] },
+      paSayTimestamp: t3,
+    },
+  });
+  doc.commit();
+
+  // While ambiguous (tc-stream-b '正在' is a prefix of '正在查配置' and tc-empty-a is empty), synthetic is deferred
+  const midInc = projectSession(doc, 'live');
+  const midFull = projectSessionFull(doc, 'live');
+  assert.deepEqual(midInc.entries, midFull.entries);
+  const midSays = midInc.entries[0].items.filter((i) => i.paSay);
+  assert.equal(midSays.length, 1);
+  assert.equal(midSays[0].itemId, 'tc-stream-b');
+  assert.deepEqual(midSays[0].paSay.parts, ['正在']);
+
+  // Once tc-stream-b disambiguates to '正在查日志', synthetic claims tc-empty-a in place with earlier t1 timestamp!
+  tcStream.set('rawInput', { parts: ['正在查日志'] });
+  doc.commit();
+
+  const resInc = projectSession(doc, 'live');
+  const resFull = projectSessionFull(doc, 'live');
+  assert.deepEqual(resInc.entries, resFull.entries);
+  const resolvedSays = resInc.entries[0].items.filter((i) => i.paSay);
+  assert.equal(resolvedSays.length, 2);
+  assert.equal(resolvedSays[0].itemId, 'tc-empty-a');
+  assert.equal(resolvedSays[0].paSay.spokeId, 'say_empty1111');
+  assert.equal(resolvedSays[0].paSay.authoritative, true);
+  assert.equal(resolvedSays[0].paSay.timestampMs, Date.parse(t1));
+  assert.equal(resolvedSays[1].itemId, 'tc-stream-b');
+  assert.deepEqual(resolvedSays[1].paSay.parts, ['正在查日志']);
+  assert.equal(resolvedSays[1].paSay.timestampMs, Date.parse(t2));
+});
+
+test('v3 contract parity: classifyPaUserTurn trusts explicit human author over text prefixes and matches all wakeup labels', () => {
+  const humanAuthor = { v: 1, kind: 'human', userId: 'me' };
+  assert.deepEqual(
+    classifyPaUserTurn({
+      id: 'u-paste-sched',
+      role: 'user',
+      author: humanAuthor,
+      items: [{ type: 'text', text: 'Scheduled task: backup failed at 03:00' }],
+    }),
+    { kind: 'human' },
+  );
+  assert.equal(
+    classifyPaUserWakeup({
+      id: 'u-paste-sched',
+      role: 'user',
+      author: humanAuthor,
+      items: [{ type: 'text', text: 'Scheduled task: backup failed at 03:00' }],
+    }),
+    null,
+  );
+  assert.deepEqual(
+    classifyPaUserTurn({
+      id: 'u-paste-receipt',
+      role: 'user',
+      author: humanAuthor,
+      items: [
+        { type: 'text', text: 'Results returned by delegated work:\n- ok' },
+      ],
+    }),
+    { kind: 'human' },
+  );
+  assert.deepEqual(
+    classifyPaUserTurn({
+      id: 'u-paste-agent',
+      role: 'user',
+      author: humanAuthor,
+      items: [
+        {
+          type: 'text',
+          text: '[Lody] This message was sent by another agent, not by a human.\nSource Session: "Demo"',
+        },
+      ],
+    }),
+    { kind: 'human' },
+  );
+
+  // Author-less legacy prefixes and completion IDs
+  assert.deepEqual(
+    classifyPaUserTurn({
+      id: 'u-legacy-receipt',
+      role: 'user',
+      items: [
+        { type: 'text', text: 'Results returned by delegated work:\n- ok' },
+      ],
+    }),
+    { kind: 'system_wake', label: '子任务回执' },
+  );
+  assert.deepEqual(
+    classifyPaUserTurn({
+      id: 'inbox:completion:123',
+      role: 'user',
+      items: [{ type: 'text', text: 'Completed worker' }],
+    }),
+    { kind: 'system_wake', label: '子任务回执' },
+  );
+  assert.deepEqual(
+    classifyPaUserTurn({
+      id: 'u-legacy-agent',
+      role: 'user',
+      items: [
+        {
+          type: 'text',
+          text: '[Lody] This message was sent by another agent, not by a human.\nSource Session: "Nightly Builder"',
+        },
+      ],
+    }),
+    { kind: 'system_wake', label: 'Nightly Builder' },
+  );
+  assert.deepEqual(
+    classifyPaUserTurn({
+      id: 'u-role-agent',
+      role: 'user',
+      author: {
+        v: 1,
+        kind: 'agent',
+        sessionId: 's-child',
+        turnId: 't-1',
+        name: 'Claude',
+        role: { id: 'r1', revision: 1, name: 'QA Reviewer', emoji: '🔍' },
+      },
+      items: [{ type: 'text', text: 'All checks passed' }],
+    }),
+    { kind: 'system_wake', label: 'QA Reviewer' },
+  );
+  assert.deepEqual(
+    classifyPaUserTurn({
+      id: 'u-auto-compact',
+      role: 'user',
+      inputConfig: { _lodyAutomation: { maintenance: { kind: 'compact' } } },
+      items: [],
+    }),
+    { kind: 'system_wake', label: '上下文整理' },
+  );
+  assert.deepEqual(
+    classifyPaUserTurn({
+      id: 'u-cont',
+      role: 'user',
+      inputConfig: { _lodyDeliveryKind: 'continue' },
+      items: [{ type: 'text', text: 'Continue' }],
+    }),
+    { kind: 'continue' },
+  );
+  assert.equal(
+    classifyPaUserWakeup({
+      id: 'u-cont',
+      role: 'user',
+      inputConfig: { _lodyDeliveryKind: 'continue' },
+      items: [{ type: 'text', text: 'Continue' }],
+    }),
+    null,
+  );
 });

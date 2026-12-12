@@ -506,14 +506,15 @@ extension LodyChatView {
     let leadingGutter: CGFloat = shareSelection == nil ? 0 : ChatShareSelectionMetrics.leadingGutter
     var top = ChatReadingColumn.sectionTop
     var bottom = ChatReadingColumn.sectionBottom
-    if paConfig.enabled, section >= 0 && section < paSectionBounds.count {
-      let bounds = paSectionBounds[section]
-      if let firstBubble = rows[bounds.first]?.paBubble,
+    if paConfig.enabled,
+       let sectionID = dataSource.sectionIdentifier(for: section),
+       let bounds = paSectionBounds[sectionID] ?? retiringPaSectionBounds[sectionID] {
+      if let firstBubble = (rows[bounds.first] ?? retiringRows[bounds.first])?.paBubble,
          firstBubble.style == "telegram",
          firstBubble.groupPosition == .middle || firstBubble.groupPosition == .last {
         top = 0
       }
-      if let lastBubble = rows[bounds.last]?.paBubble,
+      if let lastBubble = (rows[bounds.last] ?? retiringRows[bounds.last])?.paBubble,
          lastBubble.style == "telegram",
          lastBubble.groupPosition == .first || lastBubble.groupPosition == .middle {
         bottom = 0

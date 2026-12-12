@@ -592,11 +592,11 @@ struct ChatPaBubbleData: Equatable, Sendable {
 struct ChatPaConfig: Equatable, Sendable {
   static let defaultQuickReactions: [String] = [
     "\u{1F44D}",
+    "\u{1F44C}",
     "\u{2764}\u{FE0F}",
-    "\u{1F602}",
-    "\u{1F389}",
-    "\u{1F440}",
     "\u{1F914}",
+    "\u{1F440}",
+    "\u{1F389}",
   ]
 
   var enabled = false

@@ -4,7 +4,7 @@ import LodyCore
 /// Injectable bridge for workspace Hebi8 PA runtime calls (`pa/*`).
 /// Offline Debug previews and unit tests can replace `.live` with in-memory handlers.
 @MainActor
-struct PaService: Sendable {
+struct PaService {
   var ensure: @MainActor (RuntimeContract.PaEnsureParams) async throws -> RuntimeContract.PaEnsureResult
   var lineTree: @MainActor () async throws -> RuntimeContract.PaLineTreeResult
   var lineExpand: @MainActor (RuntimeContract.PaLineExpandParams) async throws -> RuntimeContract.PaLineExpandResult

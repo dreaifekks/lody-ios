@@ -680,8 +680,8 @@ extension LodyChatView {
       }
     }
     var sectionOccurrences: [String: Int] = [:]
-    var nextSectionBounds: [(first: String, last: String)] = []
-    nextSectionBounds.reserveCapacity(runs.count)
+    var nextSectionBounds: [String: (first: String, last: String)] = [:]
+    nextSectionBounds.reserveCapacity(runs.count + 1)
     for run in runs {
       let id = run.entryID
       let entryRows = run.rows
@@ -697,7 +697,7 @@ extension LodyChatView {
           snapshot.appendSections([sectionID])
           snapshot.appendItems(headIds, toSection: sectionID)
           if let first = headIds.first, let last = headIds.last {
-            nextSectionBounds.append((first: first, last: last))
+            nextSectionBounds[sectionID] = (first: first, last: last)
           }
         }
         let tailIds = entryRows[duration...].map(\.id)
@@ -705,17 +705,18 @@ extension LodyChatView {
         snapshot.appendSections([replySection])
         snapshot.appendItems(tailIds, toSection: replySection)
         if let first = tailIds.first, let last = tailIds.last {
-          nextSectionBounds.append((first: first, last: last))
+          nextSectionBounds[replySection] = (first: first, last: last)
         }
       } else {
         let itemIds = entryRows.map(\.id)
         snapshot.appendSections([sectionID])
         snapshot.appendItems(itemIds, toSection: sectionID)
         if let first = itemIds.first, let last = itemIds.last {
-          nextSectionBounds.append((first: first, last: last))
+          nextSectionBounds[sectionID] = (first: first, last: last)
         }
       }
     }
+    retiringPaSectionBounds = paSectionBounds
     paSectionBounds = nextSectionBounds
     let previousIDs = Set(previousSnapshot.itemIdentifiers)
     var toReload: [String] = []
@@ -760,6 +761,7 @@ extension LodyChatView {
         self.appliedSnapshotEpoch = max(self.appliedSnapshotEpoch, commitEpoch)
         self.applying = false
         self.retiringRows.removeAll()
+        self.retiringPaSectionBounds.removeAll()
         self.scrollToEditedMessage()
         self.scrollToTargetTurn()
         self.catchingUpEntries.removeAll()

@@ -13,6 +13,8 @@ final class Hebi8PaPreviewController: SessionController {
 
   @MainActor
   private final class FixtureState {
+    private var receive: (@MainActor (SessionRuntimeEvent) -> Void)?
+    let envelope: String = Hebi8PaPreviewController.sampleEnvelope()
     var setting = WorkspaceHebi8PaSetting(
       v: 3,
       paSessionId: Hebi8PaPreviewController.previewSessionId,
@@ -143,6 +145,17 @@ final class Hebi8PaPreviewController: SessionController {
         attentionPromptScope: RuntimeContract.PaAttentionPromptScope(rawValue: setting.attentionPromptScope) ?? .lowStimulus
       )
     }
+
+    func watch(_ receive: @escaping @MainActor (SessionRuntimeEvent) -> Void) -> @MainActor () -> Void {
+      self.receive = receive
+      receive(SessionRuntimeEvent(
+        generation: 1,
+        state: "live",
+        sessionId: Hebi8PaPreviewController.previewSessionId,
+        session: envelope
+      ))
+      return { [weak self] in self?.receive = nil }
+    }
   }
 
   private let fixture: FixtureState
@@ -155,7 +168,7 @@ final class Hebi8PaPreviewController: SessionController {
     var env = SessionSendEnvironment.live
     env.store = { _, _ in nil }
     env.control = { _ in #"{"state":"applied"}"# }
-    let envelope = Self.sampleEnvelope()
+    let envelope = fixture.envelope
     super.init(
       sessionId: Self.previewSessionId,
       source: SessionSource(
@@ -164,17 +177,7 @@ final class Hebi8PaPreviewController: SessionController {
         write: { _, _, _ in }
       ),
       feed: SessionFeedService(
-        watch: { _, receive in
-          Task { @MainActor in
-            receive(SessionRuntimeEvent(
-              generation: 1,
-              state: "live",
-              sessionId: Self.previewSessionId,
-              session: envelope
-            ))
-          }
-          return {}
-        },
+        watch: { _, receive in fixture.watch(receive) },
         reconnect: { _ in },
         cached: { _, _, _ in envelope }
       ),

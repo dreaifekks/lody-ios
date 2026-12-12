@@ -77,9 +77,20 @@ final class Hebi8PaTests: XCTestCase {
     ])
 
     let config = ChatPaConfig(enabled: true, style: "telegram", displayName: "Hebi8")
-    let rows = PaTranscript.rows(entries: entries, config: config)
+    let projection = PaTranscript.project(entries: entries, config: config)
+    XCTAssertTrue(projection.duplicateRowIds.isEmpty)
+    XCTAssertEqual(Set(projection.rawRowIds).count, projection.rawRowIds.count)
+    let rows = projection.rows
     let bubbleTargets = rows.compactMap { $0.paBubble?.targetId }
     XCTAssertEqual(bubbleTargets, ["u1", "say_1", "u2", "say_2"])
+    XCTAssertEqual(
+      rows.first { $0.paBubble?.targetId == "u1" }?.paBubble?.timestampMs,
+      1_765_447_200_000.0
+    )
+    XCTAssertEqual(
+      rows.first { $0.paBubble?.targetId == "u2" }?.paBubble?.timestampMs,
+      1_765_447_212_000.0
+    )
 
     // Verify LodyChatView preserves contiguous section order without regrouping a1 rows together.
     let chat = LodyChatView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
@@ -239,7 +250,8 @@ final class Hebi8PaTests: XCTestCase {
       "say_hello": ["\u{1F389}": true],
       "u-human": ["\u{1F44D}": false],
     ]
-    let rows = PaTranscript.rows(entries: entries, config: config)
+    let projection = PaTranscript.project(entries: entries, config: config)
+    let rows = projection.rows
 
     XCTAssertFalse(rows.contains { $0.entryID == "pa-fold:internal" })
     XCTAssertFalse(rows.contains { $0.entryID == "a-fold-internal" })
@@ -248,6 +260,8 @@ final class Hebi8PaTests: XCTestCase {
       $0.entryID == "pa-fold:run-1" && $0.kind == "pa_fold_divider" && $0.paFoldMeta?.nodeId == "seg-5"
     })
     XCTAssertTrue(rows.contains { $0.kind == "pa_wakeup" && $0.text == "Morning digest" })
+    XCTAssertTrue(projection.duplicateRowIds.isEmpty)
+    XCTAssertEqual(Set(projection.rawRowIds).count, projection.rawRowIds.count)
     XCTAssertEqual(Set(rows.map(\.id)).count, rows.count)
 
     let userBubble = try XCTUnwrap(rows.first { $0.paBubble?.targetId == "u-human" }?.paBubble)
@@ -448,8 +462,25 @@ final class Hebi8PaTests: XCTestCase {
     ])
 
     let config = ChatPaConfig(enabled: true, style: "telegram", displayName: "Hebi8")
-    let rows = PaTranscript.rows(entries: entries, config: config, expandedWork: ["a-complex"])
+
+    // Collapsed work strip: pending permission must still be directly visible on the PA timeline.
+    let collapsedProjection = PaTranscript.project(entries: entries, config: config, expandedWork: [])
+    XCTAssertTrue(collapsedProjection.duplicateRowIds.isEmpty)
+    XCTAssertEqual(Set(collapsedProjection.rawRowIds).count, collapsedProjection.rawRowIds.count)
+    let collapsedPerm = try XCTUnwrap(collapsedProjection.rows.first { $0.id == "a-complex:perm-1" })
+    XCTAssertEqual(collapsedPerm.kind, "tool_call")
+    XCTAssertTrue(collapsedPerm.attention)
+    XCTAssertTrue(collapsedPerm.actionable)
+    XCTAssertFalse(collapsedProjection.rows.contains { $0.id == "a-complex:tool-bash" })
+
+    // Expanded work strip: tool-bash expands inside work while perm-1 stays visible once with zero ID collisions.
+    let expandedProjection = PaTranscript.project(entries: entries, config: config, expandedWork: ["a-complex"])
+    XCTAssertTrue(expandedProjection.duplicateRowIds.isEmpty)
+    XCTAssertEqual(Set(expandedProjection.rawRowIds).count, expandedProjection.rawRowIds.count)
+    let rows = expandedProjection.rows
     XCTAssertEqual(Set(rows.map(\.id)).count, rows.count)
+    XCTAssertEqual(rows.filter { $0.id == "a-complex:perm-1" }.count, 1)
+    XCTAssertEqual(rows.filter { $0.id == "a-complex:tool-bash" }.count, 1)
 
     let visible = ChatOperationPresentation.visible(
       rows,
@@ -630,5 +661,125 @@ final class Hebi8PaTests: XCTestCase {
     await settle(chat)
     XCTAssertEqual(chat.rows["p-media:attachments"]?.kind, "attachments")
     XCTAssertNil(chat.rows["p-media:user"])
+  }
+
+  func testOngoingPendingPermissionContinueTurnSectionInsetsAndCollisionObservability() async throws {
+    let entries = try decodeEntries([
+      [
+        "id": "u1",
+        "role": "user",
+        "status": "completed",
+        "finished": true,
+        "timestamp": "2025-12-11T10:00:00.000Z",
+        "items": [["itemId": "t1", "type": "text", "text": "First burst message"]],
+      ],
+      [
+        "id": "u2",
+        "role": "user",
+        "status": "completed",
+        "finished": true,
+        "timestamp": "2025-12-11T10:00:05.000Z",
+        "items": [["itemId": "t2", "type": "text", "text": "Second burst message"]],
+      ],
+      [
+        "id": "u-cont",
+        "role": "user",
+        "status": "completed",
+        "finished": true,
+        "deliveryKind": "continue",
+        "timestamp": "2025-12-11T10:00:10.000Z",
+        "items": [["itemId": "tc", "type": "text", "text": "Continue"]],
+      ],
+      [
+        "id": "a-live",
+        "role": "assistant",
+        "status": "streaming",
+        "finished": false,
+        "timestamp": "2025-12-11T10:00:12.000Z",
+        "startedAt": 1_765_447_212_000.0,
+        "items": [
+          [
+            "itemId": "say-live",
+            "type": "tool_call",
+            "toolName": "lody_pa_say",
+            "isPaSay": true,
+            "status": "completed",
+            "paSay": [
+              "spokeId": "say_live_1",
+              "parts": ["Need approval to run the deployment check."],
+              "react": "\u{1F44C}",
+              "streaming": false,
+              "authoritative": true,
+              "timestampMs": 1_765_447_215_000.0,
+            ],
+          ],
+          [
+            "itemId": "perm-live",
+            "type": "tool_call",
+            "toolName": "Bash",
+            "title": "deploy --dry-run",
+            "status": "pending",
+            "permission": ["pending": true, "requestId": "req-live-1"],
+          ],
+        ],
+      ],
+    ])
+
+    let config = ChatPaConfig(enabled: true, style: "telegram", displayName: "Hebi8")
+    let nowMs = 1_765_447_220_000.0
+    let collapsed = PaTranscript.project(entries: entries, config: config, expandedWork: [], now: nowMs)
+    XCTAssertTrue(collapsed.duplicateRowIds.isEmpty)
+    // Ongoing round with collapsed work strip still displays pending permission directly on timeline.
+    let livePerm = try XCTUnwrap(collapsed.rows.first { $0.id == "a-live:perm-live" })
+    XCTAssertEqual(livePerm.kind, "tool_call")
+    XCTAssertTrue(livePerm.attention)
+    XCTAssertTrue(livePerm.actionable)
+
+    // Continue delivery renders as `continued` and does not steal `lastHumanUserId` from u2.
+    XCTAssertTrue(collapsed.rows.contains { $0.id == "u-cont:user" && $0.kind == "continued" })
+    let u2Bubble = try XCTUnwrap(collapsed.rows.first { $0.paBubble?.targetId == "u2" }?.paBubble)
+    XCTAssertEqual(u2Bubble.reactions.map(\.emoji), ["\u{1F44C}"])
+
+    // Consecutive user sections (u1 -> u2) have 0 inner section spacing via O(1) sectionID bounds cache.
+    let chat = LodyChatView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+    chat.transcript = ChatTranscript(entries: entries)
+    chat.paConfig = config
+    await settle(chat)
+    let layout = chat.collection.collectionViewLayout
+    let inset0 = chat.collectionView(chat.collection, layout: layout, insetForSectionAt: 0)
+    let inset1 = chat.collectionView(chat.collection, layout: layout, insetForSectionAt: 1)
+    XCTAssertGreaterThan(inset0.top, 0)
+    XCTAssertEqual(inset0.bottom, 0)
+    XCTAssertEqual(inset1.top, 0)
+    XCTAssertGreaterThan(inset1.bottom, 0)
+
+    // Verify N4 observability: synthetic duplicate itemIds in raw input surface in `duplicateRowIds`
+    // while production `rows` still deduplicates safely.
+    let colliding = try decodeEntries([
+      [
+        "id": "a-dup",
+        "role": "assistant",
+        "status": "completed",
+        "finished": true,
+        "timestamp": "2025-12-11T10:00:30.000Z",
+        "items": [
+          [
+            "itemId": "dup-warn",
+            "type": "system_notice",
+            "name": "agent_warning",
+            "meta": ["message": "First warning"],
+          ],
+          [
+            "itemId": "dup-warn",
+            "type": "system_notice",
+            "name": "agent_warning",
+            "meta": ["message": "Duplicate warning"],
+          ],
+        ],
+      ],
+    ])
+    let dupProjection = PaTranscript.project(entries: colliding, config: config)
+    XCTAssertEqual(dupProjection.duplicateRowIds, ["a-dup:dup-warn"])
+    XCTAssertEqual(dupProjection.rows.filter { $0.id == "a-dup:dup-warn" }.count, 1)
   }
 }

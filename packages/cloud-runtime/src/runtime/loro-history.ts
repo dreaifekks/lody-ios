@@ -53,6 +53,7 @@ const SHALLOW_INPUT_CONFIG_KEYS = [
   '_lodySteerMode',
   '_lodyAutomation',
   '_lodyInputOrigin',
+  '_lodyScheduleId',
   'scheduleRun',
   'paReplyTo',
   '_paImmediate',

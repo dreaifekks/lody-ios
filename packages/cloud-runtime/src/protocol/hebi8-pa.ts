@@ -494,80 +494,340 @@ export function matchPaDelegationToolItem(item: {
   return null;
 }
 
-type PartialStringResult = {
-  value: string;
-  endIndex: number;
-  closed: boolean;
+export const PA_SAY_SPLIT_THRESHOLD_CHARS = 280;
+export const PA_SAY_MAX_SPLIT_PARTS = 16;
+
+const MD_FENCE_OPEN_RE = /^[ \t]*(`{3,}|~{3,})(.*)$/;
+const MD_LIST_ITEM_RE = /^[ \t]*(?:[-*+]|\d+[.)])\s+/;
+const MD_INDENTED_CONT_RE = /^(?: {2,}|\t)\S/;
+const MD_INDENTED_CODE_RE = /^(?: {4}|\t)\S/;
+const MD_BLOCKQUOTE_RE = /^[ \t]*>/;
+const MD_HEADING_RE = /^ {0,3}#{1,6}(?:\s|$)/;
+const MD_TABLE_SEP_RE = /^\|?[\s:-]+\|[\s|:-]*$/;
+
+function trimOuterBlankLines(text: string): string {
+  const lines = text.replace(/\r\n/g, '\n').split('\n');
+  let start = 0;
+  while (start < lines.length && lines[start]!.trim().length === 0) {
+    start += 1;
+  }
+  let end = lines.length;
+  while (end > start && lines[end - 1]!.trim().length === 0) {
+    end -= 1;
+  }
+  if (start >= end) return '';
+  return lines.slice(start, end).join('\n');
+}
+
+function isMarkdownTableLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes('|')) return false;
+  return (
+    trimmed.startsWith('|') ||
+    trimmed.endsWith('|') ||
+    MD_TABLE_SEP_RE.test(trimmed)
+  );
+}
+
+function splitPartIntoAtomicMarkdownBlocks(text: string): string[] {
+  const lines = text.split('\n');
+  const rawBlocks: string[] = [];
+  let currentLines: string[] = [];
+  let fenceChar: '`' | '~' | null = null;
+  let fenceLen = 0;
+
+  const flushRaw = () => {
+    let start = 0;
+    while (
+      start < currentLines.length &&
+      currentLines[start]!.trim().length === 0
+    ) {
+      start += 1;
+    }
+    let end = currentLines.length;
+    while (end > start && currentLines[end - 1]!.trim().length === 0) {
+      end -= 1;
+    }
+    if (start < end) {
+      rawBlocks.push(currentLines.slice(start, end).join('\n'));
+    }
+    currentLines = [];
+  };
+
+  for (const line of lines) {
+    if (fenceChar !== null) {
+      currentLines.push(line);
+      const trimmed = line.trim();
+      if (
+        trimmed.length >= fenceLen &&
+        trimmed.startsWith(fenceChar.repeat(fenceLen)) &&
+        Array.from(trimmed).every((ch) => ch === fenceChar)
+      ) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      continue;
+    }
+
+    if (line.trim().length === 0) {
+      flushRaw();
+      continue;
+    }
+
+    const fenceMatch = line.match(MD_FENCE_OPEN_RE);
+    if (fenceMatch && fenceMatch[1]) {
+      const marker = fenceMatch[1];
+      const info = fenceMatch[2] ?? '';
+      if (marker[0] === '~' || !info.includes('`')) {
+        fenceChar = marker[0] as '`' | '~';
+        fenceLen = marker.length;
+      }
+    }
+    currentLines.push(line);
+  }
+  flushRaw();
+
+  if (rawBlocks.length <= 1) return rawBlocks;
+
+  type AtomicBlock = {
+    text: string;
+    isList: boolean;
+    endsWithHeading: boolean;
+    endsWithBlockquote: boolean;
+    endsWithTable: boolean;
+    endsWithIndentedCode: boolean;
+  };
+
+  const describeBlock = (blockText: string): AtomicBlock => {
+    const blockLines = blockText.split('\n');
+    const first = blockLines[0] ?? '';
+    const last = blockLines[blockLines.length - 1] ?? '';
+    return {
+      text: blockText,
+      isList: MD_LIST_ITEM_RE.test(first) || MD_LIST_ITEM_RE.test(last),
+      endsWithHeading: blockLines.length === 1 && MD_HEADING_RE.test(last),
+      endsWithBlockquote: MD_BLOCKQUOTE_RE.test(last),
+      endsWithTable: isMarkdownTableLine(last),
+      endsWithIndentedCode: MD_INDENTED_CODE_RE.test(last),
+    };
+  };
+
+  const atomic: AtomicBlock[] = [describeBlock(rawBlocks[0]!)];
+  for (let i = 1; i < rawBlocks.length; i += 1) {
+    const nextText = rawBlocks[i]!;
+    const nextLines = nextText.split('\n');
+    const nextFirst = nextLines[0] ?? '';
+    const nextLast = nextLines[nextLines.length - 1] ?? '';
+    const prev = atomic[atomic.length - 1]!;
+
+    const mergeWithPrev =
+      prev.endsWithHeading ||
+      (prev.isList &&
+        (MD_LIST_ITEM_RE.test(nextFirst) ||
+          MD_INDENTED_CONT_RE.test(nextFirst))) ||
+      (prev.endsWithBlockquote && MD_BLOCKQUOTE_RE.test(nextFirst)) ||
+      (prev.endsWithTable && isMarkdownTableLine(nextFirst)) ||
+      (prev.endsWithIndentedCode && MD_INDENTED_CODE_RE.test(nextFirst));
+
+    if (mergeWithPrev) {
+      const mergedText = `${prev.text}\n\n${nextText}`;
+      atomic[atomic.length - 1] = {
+        text: mergedText,
+        isList: prev.isList || MD_LIST_ITEM_RE.test(nextLast),
+        endsWithHeading: false,
+        endsWithBlockquote: MD_BLOCKQUOTE_RE.test(nextLast),
+        endsWithTable: isMarkdownTableLine(nextLast),
+        endsWithIndentedCode: MD_INDENTED_CODE_RE.test(nextLast),
+      };
+    } else {
+      atomic.push(describeBlock(nextText));
+    }
+  }
+
+  return atomic.map((entry) => entry.text);
+}
+
+/**
+ * Deterministically split oversized `lody_pa_say` parts (> 280 chars with blank-line paragraph
+ * breaks) into conversational bubbles without breaking fenced code blocks, indented code blocks,
+ * tight/loose lists, tables, blockquotes, or headings. Caps total output at `PA_SAY_MAX_SPLIT_PARTS` (16).
+ */
+export function splitOversizedPaSayParts(parts: readonly string[]): string[] {
+  const normalized = parts
+    .map((part) => trimOuterBlankLines(part))
+    .filter((part) => part.length > 0);
+  if (normalized.length === 0 || normalized.length >= PA_SAY_MAX_SPLIT_PARTS) {
+    return normalized;
+  }
+
+  let extraSlots = PA_SAY_MAX_SPLIT_PARTS - normalized.length;
+  const out: string[] = [];
+
+  for (const part of normalized) {
+    if (
+      extraSlots <= 0 ||
+      part.length <= PA_SAY_SPLIT_THRESHOLD_CHARS ||
+      !part.includes('\n\n')
+    ) {
+      out.push(part);
+      continue;
+    }
+
+    const atomicBlocks = splitPartIntoAtomicMarkdownBlocks(part);
+    if (atomicBlocks.length <= 1) {
+      out.push(part);
+      continue;
+    }
+
+    const maxBubbles = 1 + extraSlots;
+    const bubbles: string[] = [];
+    let current = atomicBlocks[0]!;
+    for (let i = 1; i < atomicBlocks.length; i += 1) {
+      const block = atomicBlocks[i]!;
+      const mustMergeForCap = bubbles.length + 1 >= maxBubbles;
+      if (
+        mustMergeForCap ||
+        current.length + 2 + block.length <= PA_SAY_SPLIT_THRESHOLD_CHARS
+      ) {
+        current = `${current}\n\n${block}`;
+      } else {
+        bubbles.push(current);
+        current = block;
+      }
+    }
+    bubbles.push(current);
+
+    extraSlots -= bubbles.length - 1;
+    out.push(...bubbles);
+  }
+
+  return out;
+}
+
+export type ParsedStreamingPaSayInput = {
+  readonly parts: string[];
+  readonly replyTo?: string;
+  readonly react?: string;
+  readonly end?: boolean;
 };
 
-function readPartialJsonString(
+function isHexCharCode(code: number): boolean {
+  return (
+    (code >= 0x30 && code <= 0x39) ||
+    (code >= 0x41 && code <= 0x46) ||
+    (code >= 0x61 && code <= 0x66)
+  );
+}
+
+function decodeStreamingJsonStringAt(
   src: string,
   startQuoteIdx: number,
-): PartialStringResult {
+): { value: string; nextIndex: number; complete: boolean } {
   let out = '';
   let i = startQuoteIdx + 1;
   while (i < src.length) {
     const ch = src[i]!;
     if (ch === '"') {
-      return { value: out, endIndex: i + 1, closed: true };
+      return { value: out, nextIndex: i + 1, complete: true };
     }
     if (ch === '\\') {
       if (i + 1 >= src.length) {
-        return { value: out, endIndex: src.length, closed: false };
+        return { value: out, nextIndex: src.length, complete: false };
       }
       const esc = src[i + 1]!;
-      if (esc === '"') {
-        out += '"';
-        i += 2;
-      } else if (esc === '\\') {
-        out += '\\';
-        i += 2;
-      } else if (esc === '/') {
-        out += '/';
-        i += 2;
-      } else if (esc === 'b') {
-        out += '\b';
-        i += 2;
-      } else if (esc === 'f') {
-        out += '\f';
-        i += 2;
-      } else if (esc === 'n') {
-        out += '\n';
-        i += 2;
-      } else if (esc === 'r') {
-        out += '\r';
-        i += 2;
-      } else if (esc === 't') {
-        out += '\t';
-        i += 2;
-      } else if (esc === 'u') {
-        if (i + 6 > src.length) {
-          return { value: out, endIndex: src.length, closed: false };
-        }
-        const hex = src.slice(i + 2, i + 6);
-        if (/^[0-9a-fA-F]{4}$/.test(hex)) {
-          out += String.fromCharCode(parseInt(hex, 16));
-          i += 6;
-        } else {
+      switch (esc) {
+        case '"':
+          out += '"';
           i += 2;
+          break;
+        case '\\':
+          out += '\\';
+          i += 2;
+          break;
+        case '/':
+          out += '/';
+          i += 2;
+          break;
+        case 'n':
+          out += '\n';
+          i += 2;
+          break;
+        case 'r':
+          out += '\r';
+          i += 2;
+          break;
+        case 't':
+          out += '\t';
+          i += 2;
+          break;
+        case 'b':
+          out += '\b';
+          i += 2;
+          break;
+        case 'f':
+          out += '\f';
+          i += 2;
+          break;
+        case 'u': {
+          if (i + 6 > src.length) {
+            return { value: out, nextIndex: src.length, complete: false };
+          }
+          const validHex =
+            isHexCharCode(src.charCodeAt(i + 2)) &&
+            isHexCharCode(src.charCodeAt(i + 3)) &&
+            isHexCharCode(src.charCodeAt(i + 4)) &&
+            isHexCharCode(src.charCodeAt(i + 5));
+          if (!validHex) {
+            i += 2;
+            break;
+          }
+          const code = Number.parseInt(src.slice(i + 2, i + 6), 16);
+          if (code >= 0xd800 && code <= 0xdbff) {
+            if (i + 6 === src.length) {
+              return { value: out, nextIndex: src.length, complete: false };
+            }
+            if (src[i + 6] === '\\') {
+              if (i + 12 > src.length) {
+                return { value: out, nextIndex: src.length, complete: false };
+              }
+              if (
+                src[i + 7] === 'u' &&
+                isHexCharCode(src.charCodeAt(i + 8)) &&
+                isHexCharCode(src.charCodeAt(i + 9)) &&
+                isHexCharCode(src.charCodeAt(i + 10)) &&
+                isHexCharCode(src.charCodeAt(i + 11))
+              ) {
+                const low = Number.parseInt(src.slice(i + 8, i + 12), 16);
+                if (low >= 0xdc00 && low <= 0xdfff) {
+                  out += String.fromCharCode(code, low);
+                  i += 12;
+                  break;
+                }
+              }
+            }
+          }
+          out += String.fromCharCode(code);
+          i += 6;
+          break;
         }
-      } else {
-        out += esc;
-        i += 2;
+        default:
+          out += esc;
+          i += 2;
+          break;
       }
       continue;
     }
     out += ch;
     i += 1;
   }
-  return { value: out, endIndex: src.length, closed: false };
+  return { value: out, nextIndex: src.length, complete: false };
 }
 
-function skipWhitespace(src: string, index: number): number {
+function skipJsonWhitespace(src: string, index: number): number {
   let i = index;
   while (i < src.length) {
     const code = src.charCodeAt(i);
-    if (code === 32 || code === 9 || code === 10 || code === 13) {
+    if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) {
       i += 1;
     } else {
       break;
@@ -576,285 +836,311 @@ function skipWhitespace(src: string, index: number): number {
   return i;
 }
 
-function skipJsonValue(src: string, index: number): number {
-  const start = skipWhitespace(src, index);
-  if (start >= src.length) return src.length;
-  const ch = src[start]!;
-  if (ch === '"') {
-    return readPartialJsonString(src, start).endIndex;
+function skipStreamingJsonValue(src: string, startIdx: number): number {
+  let i = skipJsonWhitespace(src, startIdx);
+  if (i >= src.length) return src.length;
+  const first = src[i]!;
+  if (first === '"') {
+    return decodeStreamingJsonStringAt(src, i).nextIndex;
   }
-  if (ch === '{' || ch === '[') {
-    const stack: string[] = [ch === '{' ? '}' : ']'];
-    let i = start + 1;
-    while (i < src.length && stack.length > 0) {
-      const c = src[i]!;
-      if (c === '"') {
-        const res = readPartialJsonString(src, i);
-        i = res.endIndex;
-        if (!res.closed) return src.length;
+  if (first === '{' || first === '[') {
+    let depth = 0;
+    while (i < src.length) {
+      const ch = src[i]!;
+      if (ch === '"') {
+        i = decodeStreamingJsonStringAt(src, i).nextIndex;
         continue;
       }
-      if (c === '{') {
-        stack.push('}');
-      } else if (c === '[') {
-        stack.push(']');
-      } else if (c === stack[stack.length - 1]) {
-        stack.pop();
+      if (ch === '{' || ch === '[') {
+        depth += 1;
+      } else if (ch === '}' || ch === ']') {
+        depth -= 1;
+        if (depth <= 0) return i + 1;
       }
       i += 1;
     }
-    return i;
+    return src.length;
   }
-  let i = start;
   while (i < src.length) {
-    const c = src[i]!;
-    if (c === ',' || c === '}' || c === ']' || /\s/.test(c)) break;
+    const ch = src[i]!;
+    if (
+      ch === ',' ||
+      ch === '}' ||
+      ch === ']' ||
+      ch === ' ' ||
+      ch === '\t' ||
+      ch === '\n' ||
+      ch === '\r'
+    ) {
+      break;
+    }
     i += 1;
   }
   return i;
 }
 
-type ParsedStreamingPaSay = {
-  parts: string[];
-  replyTo?: string;
-  react?: string;
-  end?: boolean;
-};
+const MAX_STREAMING_JSON_WRAP_DEPTH = 4;
 
-function parseStreamingPaSayObject(
-  record: Record<string, unknown>,
-  depth = 0,
-): ParsedStreamingPaSay {
-  if (depth > 4) return { parts: [] };
-  if (record.arguments !== undefined) {
-    const nested = parseStreamingPaSayInputInternal(
-      record.arguments,
-      depth + 1,
-    );
-    if (
-      nested.parts.length > 0 ||
-      nested.react !== undefined ||
-      nested.end === true
-    ) {
-      return nested;
-    }
-  }
-  if (record.input !== undefined) {
-    const nested = parseStreamingPaSayInputInternal(record.input, depth + 1);
-    if (
-      nested.parts.length > 0 ||
-      nested.react !== undefined ||
-      nested.end === true
-    ) {
-      return nested;
-    }
-  }
-  const parts: string[] = [];
-  if (Array.isArray(record.parts)) {
-    for (const part of record.parts) {
-      if (typeof part === 'string' && part.trim().length > 0) {
-        parts.push(part);
-      }
-    }
-  }
-  if (parts.length === 0) {
-    const fallbackText =
-      typeof record.text === 'string'
-        ? record.text
-        : typeof record.message === 'string'
-          ? record.message
-          : undefined;
-    if (fallbackText && fallbackText.trim().length > 0) {
-      parts.push(fallbackText);
-    }
-  }
-  const replyTo = nonEmptyString(record.replyTo);
-  const react = nonEmptyString(record.react);
-  const end = record.end === true ? true : undefined;
-  return {
-    parts,
-    ...(replyTo ? { replyTo } : {}),
-    ...(react ? { react } : {}),
-    ...(end ? { end } : {}),
-  };
-}
-
-function parseStreamingPaSayJsonString(
-  raw: string,
-  depth = 0,
-): ParsedStreamingPaSay {
-  if (depth > 4) return { parts: [] };
-  const trimmed = raw.trim();
-  if (!trimmed) return { parts: [] };
-  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-    try {
-      const parsed = JSON.parse(trimmed) as unknown;
-      const rec = asRecord(parsed);
-      if (rec) return parseStreamingPaSayObject(rec, depth + 1);
-    } catch {
-      // Fall through to incremental partial JSON scanner.
-    }
-  }
-
-  let i = skipWhitespace(trimmed, 0);
-  if (trimmed[i] !== '{') return { parts: [] };
+function scanStreamingPaSayJsonAt(
+  src: string,
+  startIdx: number,
+  depth: number,
+): { parsed: ParsedStreamingPaSayInput | null; nextIndex: number } {
+  let i = skipJsonWhitespace(src, startIdx);
+  if (i >= src.length || src[i] !== '{') return { parsed: null, nextIndex: i };
   i += 1;
 
   const parts: string[] = [];
   let fallbackText: string | undefined;
+  let sawEnvelopeFields = false;
   let replyTo: string | undefined;
   let react: string | undefined;
   let end: boolean | undefined;
+  let nestedFromEnvelope: ParsedStreamingPaSayInput | null = null;
 
-  while (i < trimmed.length) {
-    i = skipWhitespace(trimmed, i);
-    if (i >= trimmed.length || trimmed[i] === '}') break;
-    if (trimmed[i] === ',') {
+  while (i < src.length) {
+    const loopStart = i;
+    i = skipJsonWhitespace(src, i);
+    if (i < src.length && src[i] === ',') {
       i += 1;
       continue;
     }
-    if (trimmed[i] !== '"') break;
-    const keyRes = readPartialJsonString(trimmed, i);
-    i = keyRes.endIndex;
-    if (!keyRes.closed) break;
-    i = skipWhitespace(trimmed, i);
-    if (trimmed[i] !== ':') break;
-    i = skipWhitespace(trimmed, i + 1);
-    if (i >= trimmed.length) break;
-
-    const key = keyRes.value;
-    if (key === 'parts') {
-      if (trimmed[i] !== '[') {
-        i = skipJsonValue(trimmed, i);
-        continue;
-      }
+    if (i >= src.length) break;
+    if (src[i] === '}') {
       i += 1;
-      while (i < trimmed.length) {
-        i = skipWhitespace(trimmed, i);
-        if (i >= trimmed.length) break;
-        if (trimmed[i] === ']') {
-          i += 1;
-          break;
-        }
-        if (trimmed[i] === ',') {
+      break;
+    }
+    if (src[i] !== '"') break;
+
+    const key = decodeStreamingJsonStringAt(src, i);
+    if (!key.complete) {
+      i = key.nextIndex;
+      break;
+    }
+    i = skipJsonWhitespace(src, key.nextIndex);
+    if (i >= src.length || src[i] !== ':') break;
+    i = skipJsonWhitespace(src, i + 1);
+    if (i >= src.length) break;
+
+    if (key.value === 'server' || key.value === 'tool') {
+      sawEnvelopeFields = true;
+    }
+
+    if (key.value === 'parts' && src[i] === '[') {
+      i += 1;
+      while (i < src.length) {
+        const arrLoopStart = i;
+        i = skipJsonWhitespace(src, i);
+        if (i < src.length && src[i] === ',') {
           i += 1;
           continue;
         }
-        if (trimmed[i] === '"') {
-          const itemRes = readPartialJsonString(trimmed, i);
-          i = itemRes.endIndex;
-          if (itemRes.value.trim().length > 0) {
-            parts.push(itemRes.value);
+        if (i >= src.length) break;
+        if (src[i] === ']') {
+          i += 1;
+          break;
+        }
+        if (src[i] === '"') {
+          const elem = decodeStreamingJsonStringAt(src, i);
+          const cleaned = trimOuterBlankLines(elem.value);
+          if (cleaned.length > 0) {
+            parts.push(cleaned);
           }
-          if (!itemRes.closed) break;
+          i = elem.nextIndex;
+          if (!elem.complete) break;
         } else {
-          i = skipJsonValue(trimmed, i);
+          const next = skipStreamingJsonValue(src, i);
+          if (next <= i) break;
+          i = next;
         }
+        if (i <= arrLoopStart) break;
       }
+      if (i <= loopStart) break;
       continue;
     }
-    if (key === 'text' || key === 'message') {
-      if (trimmed[i] === '"') {
-        const textRes = readPartialJsonString(trimmed, i);
-        i = textRes.endIndex;
-        if (textRes.value.trim().length > 0) {
-          fallbackText = textRes.value;
+
+    if (
+      (key.value === 'arguments' ||
+        key.value === 'argumentsJson' ||
+        key.value === 'input') &&
+      depth < MAX_STREAMING_JSON_WRAP_DEPTH
+    ) {
+      if (src[i] === '"') {
+        const val = decodeStreamingJsonStringAt(src, i);
+        i = val.nextIndex;
+        const inner = scanStreamingPaSayJsonAt(val.value, 0, depth + 1).parsed;
+        if (inner && !nestedFromEnvelope) {
+          nestedFromEnvelope = inner;
         }
-        if (!textRes.closed) break;
-      } else {
-        i = skipJsonValue(trimmed, i);
+        if (!val.complete) break;
+        continue;
       }
-      continue;
-    }
-    if (key === 'replyTo' || key === 'react') {
-      if (trimmed[i] === '"') {
-        const strRes = readPartialJsonString(trimmed, i);
-        i = strRes.endIndex;
-        if (strRes.closed && strRes.value.trim().length > 0) {
-          if (key === 'replyTo') replyTo = strRes.value.trim();
-          else react = strRes.value.trim();
+      if (
+        (key.value === 'arguments' || key.value === 'input') &&
+        src[i] === '{'
+      ) {
+        const inner = scanStreamingPaSayJsonAt(src, i, depth + 1);
+        if (inner.parsed && !nestedFromEnvelope) {
+          nestedFromEnvelope = inner.parsed;
         }
-        if (!strRes.closed) break;
-      } else {
-        i = skipJsonValue(trimmed, i);
+        if (inner.nextIndex <= i) break;
+        i = inner.nextIndex;
+        continue;
       }
+    }
+
+    if (key.value === 'text' && src[i] === '"') {
+      const val = decodeStreamingJsonStringAt(src, i);
+      i = val.nextIndex;
+      const cleaned = trimOuterBlankLines(val.value);
+      if (cleaned.length > 0) {
+        fallbackText = cleaned;
+      }
+      if (!val.complete) break;
       continue;
     }
-    if (key === 'end') {
-      if (trimmed.startsWith('true', i)) {
-        end = true;
-        i += 4;
-      } else {
-        i = skipJsonValue(trimmed, i);
+
+    if (key.value === 'replyTo' && src[i] === '"') {
+      const val = decodeStreamingJsonStringAt(src, i);
+      i = val.nextIndex;
+      if (val.complete && val.value.trim().length > 0) {
+        replyTo = val.value.trim();
       }
+      if (!val.complete) break;
       continue;
     }
-    if (key === 'arguments' || key === 'input') {
-      if (trimmed[i] === '"') {
-        const argRes = readPartialJsonString(trimmed, i);
-        i = argRes.endIndex;
-        const nested = parseStreamingPaSayJsonString(argRes.value, depth + 1);
+
+    if (key.value === 'react' && src[i] === '"') {
+      const val = decodeStreamingJsonStringAt(src, i);
+      i = val.nextIndex;
+      if (val.complete && val.value.trim().length > 0) {
+        react = val.value.trim();
+      }
+      if (!val.complete) break;
+      continue;
+    }
+
+    if (key.value === 'end') {
+      if (src.startsWith('true', i)) {
+        const after = src[i + 4];
         if (
-          nested.parts.length > 0 ||
-          nested.react !== undefined ||
-          nested.end === true
+          after === undefined ||
+          after === ',' ||
+          after === '}' ||
+          after === ' ' ||
+          after === '\t' ||
+          after === '\n' ||
+          after === '\r'
         ) {
-          return nested;
+          end = true;
+          i += 4;
+          continue;
         }
-        if (!argRes.closed) break;
-      } else if (trimmed[i] === '{') {
-        const nested = parseStreamingPaSayJsonString(
-          trimmed.slice(i),
-          depth + 1,
-        );
-        if (
-          nested.parts.length > 0 ||
-          nested.react !== undefined ||
-          nested.end === true
-        ) {
-          return nested;
-        }
-        i = skipJsonValue(trimmed, i);
-      } else {
-        i = skipJsonValue(trimmed, i);
       }
+      const next = skipStreamingJsonValue(src, i);
+      if (next <= i) break;
+      i = next;
       continue;
     }
-    i = skipJsonValue(trimmed, i);
+
+    const next = skipStreamingJsonValue(src, i);
+    if (next <= i) break;
+    i = next;
+    if (i <= loopStart) break;
   }
 
-  if (parts.length === 0 && fallbackText) {
+  if (parts.length === 0 && !sawEnvelopeFields && fallbackText) {
     parts.push(fallbackText);
   }
+
+  const direct: ParsedStreamingPaSayInput | null =
+    parts.length > 0 || react || end
+      ? {
+          parts,
+          ...(replyTo ? { replyTo } : {}),
+          ...(react ? { react } : {}),
+          ...(end ? { end: true } : {}),
+        }
+      : null;
+
+  return {
+    parsed: direct ?? nestedFromEnvelope,
+    nextIndex: i,
+  };
+}
+
+function parseStreamingPaSayInputAt(
+  rawInput: unknown,
+  depth: number,
+): ParsedStreamingPaSayInput | null {
+  if (depth > MAX_STREAMING_JSON_WRAP_DEPTH) return null;
+  if (typeof rawInput === 'string') {
+    return scanStreamingPaSayJsonAt(rawInput, 0, depth).parsed;
+  }
+  const record = asRecord(rawInput);
+  if (!record) return null;
+
+  if (isCodexEnvelope(record)) {
+    const wrapped =
+      record.arguments ??
+      (record as Record<string, unknown>).argumentsJson ??
+      (record as Record<string, unknown>).input;
+    return wrapped !== undefined
+      ? parseStreamingPaSayInputAt(wrapped, depth + 1)
+      : null;
+  }
+
+  if (typeof record.argumentsJson === 'string') {
+    const parsed = parseStreamingPaSayInputAt(record.argumentsJson, depth + 1);
+    if (parsed) return parsed;
+  }
+
+  if (typeof record.arguments === 'string' || asRecord(record.arguments)) {
+    const parsed = parseStreamingPaSayInputAt(record.arguments, depth + 1);
+    if (parsed) return parsed;
+  }
+
+  if (typeof record.input === 'string' || asRecord(record.input)) {
+    const parsed = parseStreamingPaSayInputAt(record.input, depth + 1);
+    if (parsed) return parsed;
+  }
+
+  const parts = Array.isArray(record.parts)
+    ? record.parts
+        .filter((part): part is string => typeof part === 'string')
+        .map((part) => trimOuterBlankLines(part))
+        .filter((part) => part.length > 0)
+    : [];
+  if (parts.length === 0 && typeof record.text === 'string') {
+    const fallback = trimOuterBlankLines(record.text);
+    if (fallback.length > 0) parts.push(fallback);
+  }
+  const replyTo = nonEmptyString(record.replyTo);
+  const react = nonEmptyString(record.react);
+  const end = record.end === true ? true : undefined;
+
+  if (parts.length === 0 && !react && !end) return null;
   return {
     parts,
     ...(replyTo ? { replyTo } : {}),
     ...(react ? { react } : {}),
-    ...(end ? { end } : {}),
+    ...(end ? { end: true } : {}),
   };
 }
 
-function parseStreamingPaSayInputInternal(
+/**
+ * Linear-time incremental parser for streaming `lody_pa_say` `rawInput`:
+ * supports incomplete JSON strings, Codex `{ server, tool, arguments }` envelopes
+ * (while isolating `toolSummary`), `argumentsJson` / `input` wrappers, and parsed objects.
+ */
+export function parseStreamingPaSayInput(
   rawInput: unknown,
-  depth = 0,
-): ParsedStreamingPaSay {
-  if (typeof rawInput === 'string') {
-    return parseStreamingPaSayJsonString(rawInput, depth);
-  }
-  const rec = asRecord(rawInput);
-  if (rec) {
-    return parseStreamingPaSayObject(rec, depth);
-  }
-  return { parts: [] };
+): ParsedStreamingPaSayInput | null {
+  return parseStreamingPaSayInputAt(rawInput, 0);
 }
 
-/**
- * Tolerant incremental parser for streaming `lody_pa_say` `rawInput`
- * (supports partial unclosed JSON strings, escape truncation, parsed objects,
- * `{ text }`, and Codex/MCP argument wrappers).
- */
 export function parseStreamingPaSayParts(rawInput: unknown): string[] {
-  return parseStreamingPaSayInputInternal(rawInput).parts;
+  return parseStreamingPaSayInput(rawInput)?.parts ?? [];
 }
 
 function parseIsoTimestampMs(value: unknown): number | undefined {
@@ -865,7 +1151,32 @@ function parseIsoTimestampMs(value: unknown): number | undefined {
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > 64) return undefined;
   const parsed = Date.parse(trimmed);
-  return Number.isFinite(parsed) ? parsed : undefined;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+export function pickEarlierPaSayTimestampMs(
+  a: number | undefined,
+  b: number | undefined,
+): number | undefined {
+  const aValid = typeof a === 'number' && Number.isFinite(a) && a > 0;
+  const bValid = typeof b === 'number' && Number.isFinite(b) && b > 0;
+  if (aValid && bValid) return Math.min(a, b);
+  if (aValid) return a;
+  if (bValid) return b;
+  return undefined;
+}
+
+export function extractPaSayFirstSeenTimestampMs(item: {
+  _meta?: unknown;
+  recordedAtMs?: unknown;
+}): number | undefined {
+  const metaLody = asRecord(asRecord(item._meta)?.lody);
+  const metaSay = asRecord(metaLody?.paSay);
+  const siblingMs =
+    parseIsoTimestampMs(metaLody?.paSayTimestamp) ??
+    parseIsoTimestampMs(metaSay?.timestamp);
+  const recordedMs = parseIsoTimestampMs(item.recordedAtMs);
+  return pickEarlierPaSayTimestampMs(siblingMs, recordedMs);
 }
 
 function parseAuthoritativePaSayRecord(
@@ -915,6 +1226,7 @@ export function extractPaSayFromToolItem(
     title?: unknown;
     name?: unknown;
     status?: unknown;
+    recordedAtMs?: unknown;
     _meta?: unknown;
     rawInput?: unknown;
     rawOutput?: unknown;
@@ -929,40 +1241,70 @@ export function extractPaSayFromToolItem(
   } else if (typeof item.itemId === 'string' && item.itemId.length > 0) {
     toolCallId = item.itemId;
   }
-  const streaming = item.status !== 'completed';
+  const isCompleted = item.status === 'completed';
+  const streaming = !isCompleted;
+  const isSynthetic = toolCallId.startsWith('pa_say_');
+  const provisionalId = provisionalPaSaySpokeId(toolCallId);
 
   const metaLody = asRecord(asRecord(item._meta)?.lody);
-  if (metaLody?.paSay !== undefined) {
-    const fromMeta = parseAuthoritativePaSayRecord(
-      metaLody,
-      metaLody.paSayTimestamp,
-    );
-    if (fromMeta) {
-      const isSynthetic = toolCallId.startsWith('pa_say_');
-      const provisionalId = provisionalPaSaySpokeId(toolCallId);
-      return {
-        spokeId: fromMeta.spokeId,
-        parts: fromMeta.parts,
-        timestampMs: fromMeta.timestampMs ?? fallbackTimestampMs,
-        streaming: false,
-        authoritative: isSynthetic || fromMeta.spokeId !== provisionalId,
-        ...(fromMeta.replyTo ? { replyTo: fromMeta.replyTo } : {}),
-        ...(fromMeta.react ? { react: fromMeta.react } : {}),
-        ...(fromMeta.end ? { end: true } : {}),
-      };
-    }
+  const recordedAtMs = parseIsoTimestampMs(item.recordedAtMs);
+  const fromMeta =
+    metaLody?.paSay !== undefined
+      ? parseAuthoritativePaSayRecord(metaLody, metaLody.paSayTimestamp)
+      : null;
+  const siblingTimestampMs = pickEarlierPaSayTimestampMs(
+    fromMeta?.timestampMs ?? parseIsoTimestampMs(metaLody?.paSayTimestamp),
+    recordedAtMs,
+  );
+  const fromMetaAuthoritative =
+    fromMeta !== null && (isSynthetic || fromMeta.spokeId !== provisionalId);
+  if (fromMetaAuthoritative) {
+    const resolvedTs =
+      pickEarlierPaSayTimestampMs(fromMeta.timestampMs, recordedAtMs) ??
+      fallbackTimestampMs;
+    return {
+      spokeId: fromMeta.spokeId,
+      parts: fromMeta.parts,
+      timestampMs: resolvedTs,
+      streaming: false,
+      authoritative: true,
+      ...(fromMeta.replyTo ? { replyTo: fromMeta.replyTo } : {}),
+      ...(fromMeta.react ? { react: fromMeta.react } : {}),
+      ...(fromMeta.end ? { end: true } : {}),
+    };
   }
 
-  if (!isPaSayToolItem(item)) return null;
+  if (!isPaSayToolItem(item)) {
+    if (!fromMeta) return null;
+    return {
+      spokeId: fromMeta.spokeId,
+      parts: isCompleted
+        ? fromMeta.parts
+        : splitOversizedPaSayParts(fromMeta.parts),
+      timestampMs:
+        pickEarlierPaSayTimestampMs(fromMeta.timestampMs, siblingTimestampMs) ??
+        fallbackTimestampMs,
+      streaming,
+      authoritative: false,
+      ...(fromMeta.replyTo ? { replyTo: fromMeta.replyTo } : {}),
+      ...(fromMeta.react ? { react: fromMeta.react } : {}),
+      ...(fromMeta.end ? { end: true } : {}),
+    };
+  }
 
   const rawOut = asRecord(item.rawOutput);
   if (rawOut) {
     const parsedOut = parseAuthoritativePaSayRecord(rawOut);
     if (parsedOut) {
+      const mergedTs =
+        pickEarlierPaSayTimestampMs(
+          siblingTimestampMs,
+          parsedOut.timestampMs,
+        ) ?? fallbackTimestampMs;
       return {
         spokeId: parsedOut.spokeId,
         parts: parsedOut.parts,
-        timestampMs: parsedOut.timestampMs ?? fallbackTimestampMs,
+        timestampMs: mergedTs,
         streaming: false,
         authoritative: true,
         ...(parsedOut.replyTo ? { replyTo: parsedOut.replyTo } : {}),
@@ -988,10 +1330,15 @@ export function extractPaSayFromToolItem(
           if (decoded) {
             const parsed = parseAuthoritativePaSayRecord(decoded);
             if (parsed) {
+              const mergedTs =
+                pickEarlierPaSayTimestampMs(
+                  siblingTimestampMs,
+                  parsed.timestampMs,
+                ) ?? fallbackTimestampMs;
               return {
                 spokeId: parsed.spokeId,
                 parts: parsed.parts,
-                timestampMs: parsed.timestampMs ?? fallbackTimestampMs,
+                timestampMs: mergedTs,
                 streaming: false,
                 authoritative: true,
                 ...(parsed.replyTo ? { replyTo: parsed.replyTo } : {}),
@@ -1007,24 +1354,470 @@ export function extractPaSayFromToolItem(
     }
   }
 
-  const fromInput = parseStreamingPaSayInputInternal(item.rawInput);
-  if (
-    fromInput.parts.length === 0 &&
-    !fromInput.react &&
-    fromInput.end !== true
-  ) {
-    return null;
+  const fromInput = parseStreamingPaSayInput(item.rawInput);
+  if (fromInput) {
+    const parts = isCompleted
+      ? fromInput.parts
+      : splitOversizedPaSayParts(fromInput.parts);
+    if (parts.length > 0 || fromInput.react || fromInput.end === true) {
+      return {
+        spokeId: provisionalId,
+        parts,
+        timestampMs: siblingTimestampMs ?? fallbackTimestampMs,
+        streaming,
+        authoritative: false,
+        ...(fromInput.replyTo ? { replyTo: fromInput.replyTo } : {}),
+        ...(fromInput.react ? { react: fromInput.react } : {}),
+        ...(fromInput.end ? { end: true } : {}),
+      };
+    }
   }
-  return {
-    spokeId: provisionalPaSaySpokeId(toolCallId),
-    parts: fromInput.parts,
-    timestampMs: fallbackTimestampMs,
-    streaming,
-    authoritative: false,
-    ...(fromInput.replyTo ? { replyTo: fromInput.replyTo } : {}),
-    ...(fromInput.react ? { react: fromInput.react } : {}),
-    ...(fromInput.end ? { end: true } : {}),
+
+  if (fromMeta) {
+    return {
+      spokeId: fromMeta.spokeId,
+      parts: isCompleted
+        ? fromMeta.parts
+        : splitOversizedPaSayParts(fromMeta.parts),
+      timestampMs: siblingTimestampMs ?? fallbackTimestampMs,
+      streaming,
+      authoritative: false,
+      ...(fromMeta.replyTo ? { replyTo: fromMeta.replyTo } : {}),
+      ...(fromMeta.react ? { react: fromMeta.react } : {}),
+      ...(fromMeta.end ? { end: true } : {}),
+    };
+  }
+  return null;
+}
+
+type PaSayMatchPayload = {
+  readonly parts: readonly string[];
+  readonly replyTo?: string;
+  readonly react?: string;
+  readonly end?: boolean;
+};
+
+function paSayContentSignature(payload: PaSayMatchPayload): string {
+  return JSON.stringify([
+    payload.parts.map((part) => part.trim()),
+    payload.replyTo ?? '',
+    payload.react ?? '',
+    payload.end === true,
+  ]);
+}
+
+function normalizePaSayComparableText(parts: readonly string[]): string {
+  return parts
+    .map((part) => part.replace(/\r\n/g, '\n').trim())
+    .filter((part) => part.length > 0)
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export type PaSayProvisionalMatchQuality =
+  'exact' | 'normalized_exact' | 'prefix' | 'none';
+
+export function classifyProvisionalPaSayMatch(
+  provisional: PaSayMatchPayload,
+  authoritative: PaSayMatchPayload,
+): PaSayProvisionalMatchQuality {
+  if (
+    paSayContentSignature(provisional) === paSayContentSignature(authoritative)
+  ) {
+    return 'exact';
+  }
+  if (
+    provisional.replyTo &&
+    authoritative.replyTo &&
+    provisional.replyTo !== authoritative.replyTo
+  ) {
+    return 'none';
+  }
+  if (provisional.react && provisional.react !== authoritative.react) {
+    return 'none';
+  }
+  if (provisional.end === true && authoritative.end !== true) {
+    return 'none';
+  }
+  const provText = normalizePaSayComparableText(provisional.parts);
+  const authText = normalizePaSayComparableText(authoritative.parts);
+  if (provText.length > 0 && authText.length > 0) {
+    if (authText === provText) return 'normalized_exact';
+    if (authText.startsWith(provText)) return 'prefix';
+  }
+  return 'none';
+}
+
+export type PaSayProvisionalCandidate<T = unknown> = {
+  readonly item: T;
+  readonly payload: PaSayMatchPayload | null;
+  readonly isInProgress?: boolean;
+};
+
+export function selectProvisionalPaSayMatchIndex<T>(
+  candidates: readonly PaSayProvisionalCandidate<T>[],
+  authoritative: PaSayMatchPayload,
+  options?: { allowPrefix?: boolean; allowSoleEmptyInProgress?: boolean },
+): number {
+  const allowPrefix = options?.allowPrefix ?? true;
+  const allowSoleEmpty = options?.allowSoleEmptyInProgress ?? false;
+
+  for (let idx = 0; idx < candidates.length; idx += 1) {
+    const payload = candidates[idx]!.payload;
+    if (
+      payload &&
+      classifyProvisionalPaSayMatch(payload, authoritative) === 'exact'
+    ) {
+      return idx;
+    }
+  }
+
+  for (let idx = 0; idx < candidates.length; idx += 1) {
+    const payload = candidates[idx]!.payload;
+    if (
+      payload &&
+      classifyProvisionalPaSayMatch(payload, authoritative) ===
+        'normalized_exact'
+    ) {
+      return idx;
+    }
+  }
+
+  const prefixIndices: number[] = [];
+  const emptyInProgressIndices: number[] = [];
+  for (let idx = 0; idx < candidates.length; idx += 1) {
+    const candidate = candidates[idx]!;
+    if (candidate.payload === null) {
+      if (candidate.isInProgress) emptyInProgressIndices.push(idx);
+      continue;
+    }
+    if (
+      classifyProvisionalPaSayMatch(candidate.payload, authoritative) ===
+      'prefix'
+    ) {
+      prefixIndices.push(idx);
+    }
+  }
+
+  if (
+    allowPrefix &&
+    prefixIndices.length === 1 &&
+    emptyInProgressIndices.length === 0
+  ) {
+    return prefixIndices[0]!;
+  }
+
+  if (
+    allowSoleEmpty &&
+    prefixIndices.length === 0 &&
+    emptyInProgressIndices.length === 1
+  ) {
+    return emptyInProgressIndices[0]!;
+  }
+
+  return -1;
+}
+
+export type ReconcilablePaSayToolItem = {
+  readonly itemId: string;
+  readonly status: string;
+  readonly isPaSay?: boolean;
+  readonly paSay?: PaSaySummary;
+  readonly firstSeenMs?: number;
+};
+
+/**
+ * Reconciles `isPaSay` tool items within an assistant turn against synthetic `pa_say_*`
+ * items and duplicate `spokeId`s (1:1 with `@lody/shared` `resolvePaSayTimelineItems`):
+ * - Upgrades a matched non-synthetic provisional/empty `tool_call` in place to the authoritative
+ *   `PaSaySummary` while preserving its stable `itemId` and earlier first-seen `timestampMs`.
+ * - Clears `paSay` on consumed synthetic/duplicate items (and defers ambiguous concurrent
+ *   in-progress prefix synthetics until disambiguated) so double-display never occurs.
+ * Returns `null` when no overrides are needed.
+ */
+export function reconcilePaSayToolItems(
+  items: readonly ReconcilablePaSayToolItem[],
+): Map<number, PaSaySummary | undefined> | null {
+  type ExtractedEntry = {
+    itemIndex: number;
+    itemId: string;
+    say: PaSaySummary;
+    authoritative: boolean;
+    synthetic: boolean;
+    isInProgress: boolean;
+    firstSeenMs?: number;
   };
+  type EmptyInProgressEntry = {
+    itemIndex: number;
+    itemId: string;
+    firstSeenMs?: number;
+  };
+
+  let hasSyntheticOrDuplicate = false;
+  const seenSpokeCheck = new Set<string>();
+  for (const item of items) {
+    if (!item.isPaSay || item.status === 'failed') continue;
+    if (item.itemId.startsWith('pa_say_')) {
+      hasSyntheticOrDuplicate = true;
+      break;
+    }
+    if (item.paSay) {
+      if (seenSpokeCheck.has(item.paSay.spokeId)) {
+        hasSyntheticOrDuplicate = true;
+        break;
+      }
+      seenSpokeCheck.add(item.paSay.spokeId);
+    }
+  }
+  if (!hasSyntheticOrDuplicate) return null;
+
+  const bySpokeId: ExtractedEntry[] = [];
+  const spokeIdIndex = new Map<string, number>();
+  const emptyInProgressList: EmptyInProgressEntry[] = [];
+  const suppressedIndices = new Set<number>();
+
+  for (let itemIndex = 0; itemIndex < items.length; itemIndex += 1) {
+    const item = items[itemIndex]!;
+    if (!item.isPaSay || item.status === 'failed') continue;
+    const isSynthetic = item.itemId.startsWith('pa_say_');
+    const isInProgress = item.status !== 'completed';
+    if (!item.paSay) {
+      if (!isSynthetic && isInProgress) {
+        emptyInProgressList.push({
+          itemIndex,
+          itemId: item.itemId,
+          firstSeenMs: item.firstSeenMs,
+        });
+      }
+      continue;
+    }
+    const entry: ExtractedEntry = {
+      itemIndex,
+      itemId: item.itemId,
+      say: item.paSay,
+      authoritative: item.paSay.authoritative === true,
+      synthetic: isSynthetic,
+      isInProgress,
+      firstSeenMs: pickEarlierPaSayTimestampMs(
+        item.firstSeenMs,
+        item.paSay.timestampMs,
+      ),
+    };
+    const existingIdx = spokeIdIndex.get(entry.say.spokeId);
+    if (existingIdx === undefined) {
+      spokeIdIndex.set(entry.say.spokeId, bySpokeId.length);
+      bySpokeId.push(entry);
+      continue;
+    }
+    const prev = bySpokeId[existingIdx]!;
+    const preferNext =
+      (entry.authoritative && !prev.authoritative) ||
+      (entry.authoritative === prev.authoritative &&
+        !entry.synthetic &&
+        prev.synthetic);
+    const chosen = preferNext ? entry : prev;
+    const other = preferNext ? prev : entry;
+    const mergedTs =
+      pickEarlierPaSayTimestampMs(
+        pickEarlierPaSayTimestampMs(
+          chosen.say.timestampMs,
+          other.say.timestampMs,
+        ),
+        pickEarlierPaSayTimestampMs(chosen.firstSeenMs, other.firstSeenMs),
+      ) ?? chosen.say.timestampMs;
+    const targetItemIndex = !chosen.synthetic
+      ? chosen.itemIndex
+      : !other.synthetic
+        ? other.itemIndex
+        : Math.min(prev.itemIndex, entry.itemIndex);
+    const droppedItemIndex =
+      targetItemIndex === prev.itemIndex ? entry.itemIndex : prev.itemIndex;
+    suppressedIndices.add(droppedItemIndex);
+    bySpokeId[existingIdx] = {
+      ...chosen,
+      itemIndex: targetItemIndex,
+      itemId: items[targetItemIndex]!.itemId,
+      firstSeenMs: mergedTs,
+      say:
+        mergedTs !== chosen.say.timestampMs
+          ? { ...chosen.say, timestampMs: mergedTs }
+          : chosen.say,
+    };
+  }
+
+  const consumedEmptyIndices = new Set<number>();
+  const consumedProvisionals = new Set<number>();
+  const matchedSynthetics = new Set<number>();
+  const deferredSynthetics = new Set<number>();
+  const overrides = new Map<number, PaSaySummary | undefined>();
+  for (const idx of suppressedIndices) {
+    overrides.set(idx, undefined);
+  }
+
+  const applySyntheticMatch = (authIdx: number, matchIdx: number) => {
+    const auth = bySpokeId[authIdx]!;
+    const matched = bySpokeId[matchIdx]!;
+    matchedSynthetics.add(authIdx);
+    consumedProvisionals.add(matchIdx);
+    const provisionalTs = pickEarlierPaSayTimestampMs(
+      matched.say.timestampMs,
+      matched.firstSeenMs,
+    );
+    const mergedTs =
+      pickEarlierPaSayTimestampMs(provisionalTs, auth.say.timestampMs) ??
+      auth.say.timestampMs;
+    overrides.set(matched.itemIndex, {
+      ...auth.say,
+      timestampMs: mergedTs,
+      streaming: false,
+      authoritative: true,
+    });
+    overrides.set(auth.itemIndex, undefined);
+  };
+
+  const applySyntheticEmptyMatch = (authIdx: number, emptyIdx: number) => {
+    const auth = bySpokeId[authIdx]!;
+    const empty = emptyInProgressList[emptyIdx]!;
+    matchedSynthetics.add(authIdx);
+    consumedEmptyIndices.add(emptyIdx);
+    const mergedTs =
+      pickEarlierPaSayTimestampMs(empty.firstSeenMs, auth.say.timestampMs) ??
+      auth.say.timestampMs;
+    overrides.set(empty.itemIndex, {
+      ...auth.say,
+      timestampMs: mergedTs,
+      streaming: false,
+      authoritative: true,
+    });
+    overrides.set(auth.itemIndex, undefined);
+  };
+
+  for (let authIdx = 0; authIdx < bySpokeId.length; authIdx += 1) {
+    const auth = bySpokeId[authIdx]!;
+    if (!auth.authoritative || !auth.synthetic) continue;
+    const candidateEntries: Array<{ idx: number; entry: ExtractedEntry }> = [];
+    for (let idx = 0; idx < bySpokeId.length; idx += 1) {
+      const candidate = bySpokeId[idx]!;
+      if (
+        idx === authIdx ||
+        candidate.authoritative ||
+        candidate.synthetic ||
+        consumedProvisionals.has(idx)
+      ) {
+        continue;
+      }
+      candidateEntries.push({ idx, entry: candidate });
+    }
+    const matchedLocal = selectProvisionalPaSayMatchIndex(
+      candidateEntries.map(({ entry }) => ({
+        item: entry,
+        payload: entry.say,
+        isInProgress: entry.isInProgress,
+      })),
+      auth.say,
+      { allowPrefix: false },
+    );
+    if (matchedLocal >= 0) {
+      applySyntheticMatch(authIdx, candidateEntries[matchedLocal]!.idx);
+    }
+  }
+
+  for (let authIdx = 0; authIdx < bySpokeId.length; authIdx += 1) {
+    const auth = bySpokeId[authIdx]!;
+    if (
+      !auth.authoritative ||
+      !auth.synthetic ||
+      matchedSynthetics.has(authIdx)
+    ) {
+      continue;
+    }
+    type CombinedRef =
+      | { kind: 'non_empty'; bySpokeIdx: number; entry: ExtractedEntry }
+      | { kind: 'empty'; emptyIdx: number; empty: EmptyInProgressEntry };
+    const combinedRefs: CombinedRef[] = [];
+    for (let idx = 0; idx < bySpokeId.length; idx += 1) {
+      const candidate = bySpokeId[idx]!;
+      if (
+        idx === authIdx ||
+        candidate.authoritative ||
+        candidate.synthetic ||
+        consumedProvisionals.has(idx)
+      ) {
+        continue;
+      }
+      combinedRefs.push({
+        kind: 'non_empty',
+        bySpokeIdx: idx,
+        entry: candidate,
+      });
+    }
+    for (let eIdx = 0; eIdx < emptyInProgressList.length; eIdx += 1) {
+      if (consumedEmptyIndices.has(eIdx)) continue;
+      combinedRefs.push({
+        kind: 'empty',
+        emptyIdx: eIdx,
+        empty: emptyInProgressList[eIdx]!,
+      });
+    }
+    const matchedLocal = selectProvisionalPaSayMatchIndex<CombinedRef>(
+      combinedRefs.map((ref): PaSayProvisionalCandidate<CombinedRef> =>
+        ref.kind === 'non_empty'
+          ? {
+              item: ref,
+              payload: ref.entry.say,
+              isInProgress: ref.entry.isInProgress,
+            }
+          : {
+              item: ref,
+              payload: null,
+              isInProgress: true,
+            },
+      ),
+      auth.say,
+      { allowPrefix: true, allowSoleEmptyInProgress: true },
+    );
+    if (matchedLocal >= 0) {
+      const chosen = combinedRefs[matchedLocal]!;
+      if (chosen.kind === 'non_empty') {
+        applySyntheticMatch(authIdx, chosen.bySpokeIdx);
+      } else {
+        applySyntheticEmptyMatch(authIdx, chosen.emptyIdx);
+      }
+      continue;
+    }
+
+    let inProgressPrefixCount = 0;
+    let unclaimedEmptyCount = 0;
+    for (const ref of combinedRefs) {
+      if (ref.kind === 'empty') {
+        unclaimedEmptyCount += 1;
+      } else if (
+        ref.entry.isInProgress &&
+        classifyProvisionalPaSayMatch(ref.entry.say, auth.say) === 'prefix'
+      ) {
+        inProgressPrefixCount += 1;
+      }
+    }
+    if (
+      inProgressPrefixCount >= 1 &&
+      inProgressPrefixCount + unclaimedEmptyCount >= 2
+    ) {
+      deferredSynthetics.add(authIdx);
+      overrides.set(auth.itemIndex, undefined);
+    }
+  }
+
+  for (const entry of bySpokeId) {
+    if (
+      !overrides.has(entry.itemIndex) &&
+      entry.say !== items[entry.itemIndex]!.paSay
+    ) {
+      overrides.set(entry.itemIndex, entry.say);
+    }
+  }
+
+  return overrides.size > 0 ? overrides : null;
 }
 
 function parseJsonObjectString(
@@ -1056,7 +1849,12 @@ export function extractPaDelegationCardsFromToolItem(item: {
 
   let inputRecord = asRecord(item.rawInput);
   if (isCodexEnvelope(item.rawInput)) {
-    inputRecord = asRecord(item.rawInput.arguments) ?? inputRecord;
+    inputRecord =
+      asRecord(item.rawInput.arguments) ??
+      (typeof item.rawInput.arguments === 'string'
+        ? parseJsonObjectString(item.rawInput.arguments)
+        : undefined) ??
+      inputRecord;
   } else if (typeof item.rawInput === 'string') {
     inputRecord = parseJsonObjectString(item.rawInput);
   }
@@ -1225,10 +2023,229 @@ export function extractPaDelegationCardsFromToolItem(item: {
   return cards;
 }
 
-function summarizeWakeupText(
-  items: readonly Record<string, unknown>[] | undefined,
-): { firstLine?: string; detail?: string } {
-  if (!Array.isArray(items) || items.length === 0) return {};
+export type PaUserTurnKind =
+  'reaction_wake' | 'continue' | 'system_wake' | 'human';
+
+export type PaUserTurnClassification =
+  | { readonly kind: 'reaction_wake' }
+  | { readonly kind: 'continue' }
+  | { readonly kind: 'system_wake'; readonly label: string }
+  | { readonly kind: 'human' };
+
+export type PaUserTurnLike = {
+  readonly id?: unknown;
+  readonly role?: unknown;
+  readonly author?: unknown;
+  readonly items?: readonly Record<string, unknown>[];
+  readonly inputConfig?: unknown;
+  readonly scheduleRun?: unknown;
+};
+
+const PA_AGENT_SENDER_PREFIX = '[Lody] This message was sent by another agent';
+const PA_SOURCE_SESSION_TITLE_RE = /^Source Session:\s*"([^"\r\n]+)"/m;
+const PA_SCHEDULED_TEXT_PREFIX_RE =
+  /^(?:Scheduled task:|\[Lody\]\s*Scheduled\b|\[Scheduled\s+task\])/i;
+const PA_SCHEDULED_TITLE_LINE_RE = /^Scheduled task:\s*([^\r\n]+)/i;
+
+function extractPaUserTurnPlainText(entry: PaUserTurnLike): string {
+  const items = Array.isArray(entry.items) ? entry.items : [];
+  const fromItems = items
+    .filter((item) => item?.type === 'text' && typeof item.text === 'string')
+    .map((item) => item.text as string)
+    .join('\n')
+    .trim();
+  if (fromItems) return fromItems;
+  const inputConfig = asRecord(entry.inputConfig);
+  return typeof inputConfig?.prompt === 'string'
+    ? inputConfig.prompt.trim()
+    : '';
+}
+
+function extractSourceSessionTitle(text: string): string | undefined {
+  const match = text.match(PA_SOURCE_SESSION_TITLE_RE);
+  const title = match?.[1]?.trim();
+  return title ? title.slice(0, 48) : undefined;
+}
+
+type ParsedPaMessageAuthor =
+  | { kind: 'human'; userId: string }
+  | { kind: 'agent'; name?: string; roleName?: string }
+  | { kind: 'system' };
+
+function readPaMessageAuthor(raw: unknown): ParsedPaMessageAuthor | undefined {
+  const rec = asRecord(raw);
+  if (!rec) return undefined;
+  if (rec.v === 1 && rec.kind === 'human') {
+    const userId = nonEmptyString(rec.userId);
+    if (!userId || userId.length > 256) return undefined;
+    return { kind: 'human', userId };
+  }
+  if (rec.v === 1 && rec.kind === 'system') {
+    return { kind: 'system' };
+  }
+  if (rec.kind === 'agent') {
+    if (rec.v !== undefined && rec.v !== 1) return undefined;
+    if (rec.v === 1) {
+      const sessionId = nonEmptyString(rec.sessionId);
+      const turnId = nonEmptyString(rec.turnId);
+      const name = nonEmptyString(rec.name);
+      if (
+        !sessionId ||
+        sessionId.length > 256 ||
+        !turnId ||
+        turnId.length > 256 ||
+        !name ||
+        name.length > 256
+      ) {
+        return undefined;
+      }
+    }
+    const role = asRecord(rec.role);
+    const roleName = nonEmptyString(role?.name) ?? nonEmptyString(rec.roleName);
+    const name = nonEmptyString(rec.name);
+    return {
+      kind: 'agent',
+      ...(name ? { name } : {}),
+      ...(roleName ? { roleName } : {}),
+    };
+  }
+  if (rec.kind === 'system' && rec.v === undefined) {
+    return { kind: 'system' };
+  }
+  return undefined;
+}
+
+/**
+ * Classify a user-role history entry in a PA conversation (1:1 contract with
+ * `@lody/shared` `classifyPaUserTurn` on `feat/hebi8-pa-v3`):
+ * - `'reaction_wake'`: internal `pa-react-*` reaction wake turn (hidden from stream)
+ * - `'continue'`: explicit continue delivery marker
+ * - `'system_wake'`: non-human automation / schedule / completion receipt / cross-agent message
+ * - `'human'`: real human utterance
+ */
+export function classifyPaUserTurn(
+  entry: PaUserTurnLike,
+): PaUserTurnClassification {
+  if (isPaReactTurnId(entry.id)) {
+    return { kind: 'reaction_wake' };
+  }
+  const inputConfig = asRecord(entry.inputConfig);
+  if (inputConfig?._lodyDeliveryKind === 'continue') {
+    return { kind: 'continue' };
+  }
+
+  const text = extractPaUserTurnPlainText(entry);
+  const items = Array.isArray(entry.items) ? entry.items : [];
+
+  const hasCompletionId =
+    typeof entry.id === 'string' &&
+    (entry.id.startsWith('inbox:completion') ||
+      entry.id.includes(':inbox:completion'));
+  const hasCompletionItem = items.some(
+    (item) =>
+      item?.type === 'operation_completion' ||
+      item?.type === 'operation_completion_batch',
+  );
+  if (hasCompletionId || hasCompletionItem) {
+    return { kind: 'system_wake', label: '子任务回执' };
+  }
+
+  const scheduleRun = entry.scheduleRun ?? inputConfig?.scheduleRun;
+  if (inputConfig?._lodyScheduleId || scheduleRun) {
+    const schedRec = asRecord(scheduleRun);
+    const title =
+      pickNonEmptyString(
+        schedRec?.title,
+        schedRec?.scheduleTitle,
+        schedRec?.name,
+      ) ?? '';
+    return {
+      kind: 'system_wake',
+      label: title ? `定时任务 · ${title.slice(0, 36)}` : '定时任务',
+    };
+  }
+
+  const rawAutomation = asRecord(inputConfig?._lodyAutomation);
+  if (rawAutomation) {
+    const maintenance = asRecord(rawAutomation.maintenance);
+    if (maintenance?.kind === 'compact') {
+      return { kind: 'system_wake', label: '上下文整理' };
+    }
+    const ruleId =
+      typeof rawAutomation.ruleId === 'string' ? rawAutomation.ruleId : '';
+    const eventRef =
+      typeof rawAutomation.eventRef === 'string' ? rawAutomation.eventRef : '';
+    const hint = `${ruleId} ${eventRef}`.toLowerCase();
+    if (
+      hint.includes('schedule') ||
+      hint.includes('cron') ||
+      hint.includes('timer')
+    ) {
+      return { kind: 'system_wake', label: '定时任务' };
+    }
+    return { kind: 'system_wake', label: '外部检查' };
+  }
+
+  if (entry.author !== undefined) {
+    const parsedAuthor = readPaMessageAuthor(entry.author);
+    if (parsedAuthor?.kind === 'human') {
+      return { kind: 'human' };
+    }
+    const sourceTitle = extractSourceSessionTitle(text);
+    if (sourceTitle) {
+      return { kind: 'system_wake', label: sourceTitle };
+    }
+    if (parsedAuthor?.kind === 'agent') {
+      const agentLabel = parsedAuthor.roleName || parsedAuthor.name;
+      return {
+        kind: 'system_wake',
+        label: agentLabel ? agentLabel.slice(0, 48) : 'Agent 消息',
+      };
+    }
+    if (parsedAuthor?.kind === 'system') {
+      if (text.startsWith('Results returned by delegated work')) {
+        return { kind: 'system_wake', label: '子任务回执' };
+      }
+      if (PA_SCHEDULED_TEXT_PREFIX_RE.test(text)) {
+        const schedTitle = text.match(PA_SCHEDULED_TITLE_LINE_RE)?.[1]?.trim();
+        return {
+          kind: 'system_wake',
+          label: schedTitle
+            ? `定时任务 · ${schedTitle.slice(0, 36)}`
+            : '定时任务',
+        };
+      }
+      return { kind: 'system_wake', label: '外部检查' };
+    }
+    return { kind: 'system_wake', label: 'Agent 消息' };
+  }
+
+  if (text.startsWith('Results returned by delegated work')) {
+    return { kind: 'system_wake', label: '子任务回执' };
+  }
+
+  if (text.startsWith(PA_AGENT_SENDER_PREFIX)) {
+    return {
+      kind: 'system_wake',
+      label: extractSourceSessionTitle(text) ?? 'Agent 消息',
+    };
+  }
+
+  if (PA_SCHEDULED_TEXT_PREFIX_RE.test(text)) {
+    const schedTitle = text.match(PA_SCHEDULED_TITLE_LINE_RE)?.[1]?.trim();
+    return {
+      kind: 'system_wake',
+      label: schedTitle ? `定时任务 · ${schedTitle.slice(0, 36)}` : '定时任务',
+    };
+  }
+
+  return { kind: 'human' };
+}
+
+function summarizeWakeupDetail(
+  items: readonly Record<string, unknown>[],
+  inputConfig: Record<string, unknown> | undefined,
+): string | undefined {
   const texts: string[] = [];
   for (const item of items) {
     if (item?.type === 'text' && typeof item.text === 'string') {
@@ -1236,17 +2253,105 @@ function summarizeWakeupText(
       if (trimmed) texts.push(trimmed);
     }
   }
-  if (texts.length === 0) return {};
-  const detail = texts.join('\n\n').slice(0, 4_000);
-  const firstLine = detail.split('\n')[0]?.trim().slice(0, 120);
-  return { firstLine, detail };
+  if (texts.length > 0) {
+    return texts.join('\n\n').slice(0, 4_000);
+  }
+  const completionLines: string[] = [];
+  for (const item of items) {
+    if (
+      item?.type === 'operation_completion' ||
+      item?.type === 'operation_completion_batch'
+    ) {
+      const op = asRecord(item.operation);
+      const members = Array.isArray(item.members) ? item.members : [];
+      const memberLines = members
+        .map((m) => {
+          const rec = asRecord(m);
+          const title = nonEmptyString(rec?.title);
+          const status = nonEmptyString(rec?.status);
+          return title && status ? `${title} · ${status}` : (title ?? status);
+        })
+        .filter((line): line is string => Boolean(line));
+      const head = pickNonEmptyString(
+        op?.title,
+        op?.summary,
+        op?.reply,
+        item.operationKind,
+      );
+      if (head) completionLines.push(head);
+      completionLines.push(...memberLines);
+    }
+  }
+  if (completionLines.length > 0) {
+    return completionLines.join('\n').slice(0, 4_000);
+  }
+  if (typeof inputConfig?.prompt === 'string' && inputConfig.prompt.trim()) {
+    return inputConfig.prompt.trim().slice(0, 4_000);
+  }
+  return undefined;
+}
+
+function deriveWakeupSource(
+  entry: {
+    id?: unknown;
+    inputOrigin?: unknown;
+    scheduleRun?: unknown;
+    author?: unknown;
+    inputConfig?: unknown;
+    items?: readonly Record<string, unknown>[];
+  },
+  label: string,
+): string {
+  const inputConfig = asRecord(entry.inputConfig);
+  const items = Array.isArray(entry.items) ? entry.items : [];
+  const hasCompletion =
+    (typeof entry.id === 'string' &&
+      (entry.id.startsWith('inbox:completion') ||
+        entry.id.includes(':inbox:completion'))) ||
+    items.some(
+      (item) =>
+        item?.type === 'operation_completion' ||
+        item?.type === 'operation_completion_batch',
+    ) ||
+    label === '子任务回执';
+  if (hasCompletion) return 'receipt';
+  if (
+    inputConfig?._lodyScheduleId ||
+    entry.scheduleRun ||
+    inputConfig?.scheduleRun ||
+    label.startsWith('定时任务')
+  ) {
+    return 'schedule';
+  }
+  const rawAutomation = asRecord(inputConfig?._lodyAutomation);
+  if (rawAutomation) {
+    return (
+      pickNonEmptyString(
+        rawAutomation.source,
+        rawAutomation.kind,
+        rawAutomation.trigger,
+        rawAutomation.ruleId,
+      ) ?? 'automation'
+    );
+  }
+  const parsedAuthor = readPaMessageAuthor(entry.author);
+  if (parsedAuthor?.kind === 'agent') {
+    return parsedAuthor.roleName ?? parsedAuthor.name ?? label;
+  }
+  if (parsedAuthor?.kind === 'system') {
+    return 'system';
+  }
+  const origin = nonEmptyString(
+    entry.inputOrigin ?? inputConfig?._lodyInputOrigin,
+  );
+  return origin ?? label;
 }
 
 /**
- * Option A non-human wakeup classifier for PA user turns:
+ * Option A non-human wakeup classifier for PA user turns, backed by `classifyPaUserTurn`:
  * - `pa-react-*` -> `{ kind: 'hidden_reaction' }` (never render as user bubble)
- * - automation / schedule / agent / operation completion receipts -> `{ kind: 'wakeup', source, summary, detail }`
- * - ordinary human messages -> `null`
+ * - `system_wake` (or legacy non-human `inputOrigin`) -> `{ kind: 'wakeup', source, summary, detail }`
+ * - `continue` / `human` -> `null`
  */
 export function classifyPaUserWakeup(entry: {
   id?: unknown;
@@ -1258,104 +2363,43 @@ export function classifyPaUserWakeup(entry: {
   items?: readonly Record<string, unknown>[];
 }): PaUserWakeupSummary | null {
   if (entry.role !== undefined && entry.role !== 'user') return null;
-  if (isPaReactTurnId(entry.id)) {
+  const classification = classifyPaUserTurn(entry);
+  if (classification.kind === 'reaction_wake') {
     return { kind: 'hidden_reaction' };
   }
-
+  if (classification.kind === 'continue') {
+    return null;
+  }
   const inputConfig = asRecord(entry.inputConfig);
-  const author = asRecord(entry.author);
   const items = Array.isArray(entry.items) ? entry.items : [];
-  const { firstLine, detail } = summarizeWakeupText(items);
-
-  const rawAutomation = inputConfig?._lodyAutomation;
-  if (rawAutomation) {
-    const autoRec = asRecord(rawAutomation);
-    const source =
-      pickNonEmptyString(
-        autoRec?.source,
-        autoRec?.kind,
-        autoRec?.trigger,
-        autoRec?.label,
-      ) ?? 'automation';
-    const summary =
-      pickNonEmptyString(
-        autoRec?.summary,
-        autoRec?.scheduleTitle,
-        autoRec?.reason,
-        autoRec?.label,
-        firstLine,
-      )?.slice(0, 120) ?? source;
+  if (classification.kind === 'system_wake') {
+    const detail = summarizeWakeupDetail(items, inputConfig);
     return {
       kind: 'wakeup',
-      source,
-      summary,
+      source: deriveWakeupSource(entry, classification.label),
+      summary: classification.label,
       ...(detail ? { detail } : {}),
     };
   }
-
-  const scheduleRun = entry.scheduleRun ?? inputConfig?.scheduleRun;
-  if (scheduleRun) {
-    const schedRec = asRecord(scheduleRun);
-    const summary =
-      pickNonEmptyString(
-        schedRec?.title,
-        schedRec?.scheduleTitle,
-        schedRec?.name,
-        firstLine,
-      )?.slice(0, 120) ?? 'schedule';
-    return {
-      kind: 'wakeup',
-      source: 'schedule',
-      summary,
-      ...(detail ? { detail } : {}),
-    };
+  if (entry.author === undefined) {
+    const inputOrigin = nonEmptyString(
+      entry.inputOrigin ?? inputConfig?._lodyInputOrigin,
+    );
+    if (
+      inputOrigin === 'agent' ||
+      inputOrigin === 'automation' ||
+      inputOrigin === 'schedule' ||
+      inputOrigin === 'system'
+    ) {
+      const detail = summarizeWakeupDetail(items, inputConfig);
+      const firstLine = detail?.split('\n')[0]?.trim().slice(0, 120);
+      return {
+        kind: 'wakeup',
+        source: inputOrigin,
+        summary: firstLine || inputOrigin,
+        ...(detail ? { detail } : {}),
+      };
+    }
   }
-
-  const receiptItem = items.find(
-    (item) =>
-      item?.type === 'operation_completion' ||
-      item?.type === 'operation_completion_batch',
-  );
-  if (receiptItem) {
-    const op = asRecord(receiptItem.operation);
-    const summary =
-      pickNonEmptyString(
-        op?.title,
-        op?.summary,
-        op?.reply,
-        receiptItem.operationKind,
-        firstLine,
-      )?.slice(0, 120) ?? 'operation';
-    return {
-      kind: 'wakeup',
-      source: 'receipt',
-      summary,
-      ...(detail ? { detail } : {}),
-    };
-  }
-
-  const inputOrigin = nonEmptyString(
-    entry.inputOrigin ?? inputConfig?._lodyInputOrigin,
-  );
-  const isAgentAuthor = author?.kind === 'agent';
-  if (
-    isAgentAuthor ||
-    inputOrigin === 'agent' ||
-    inputOrigin === 'automation' ||
-    inputOrigin === 'schedule' ||
-    inputOrigin === 'system'
-  ) {
-    const source =
-      pickNonEmptyString(author?.roleName, author?.name, inputOrigin) ??
-      'agent';
-    const summary = (firstLine ?? source).slice(0, 120);
-    return {
-      kind: 'wakeup',
-      source,
-      summary,
-      ...(detail ? { detail } : {}),
-    };
-  }
-
   return null;
 }

@@ -263,7 +263,8 @@ final class PaBubbleCell: UICollectionViewCell, UIGestureRecognizerDelegate, UIC
         return
       }
       if let cached = LodyListPhoto.image(for: url, shape: .original, ready: { [weak self] img in
-        guard let self else { return }
+        guard let self,
+              self.row?.paBubble?.avatar.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed else { return }
         self.loadedAvatarURL = url
         self.loadedAvatarImage = img
         self.avatarImageView.isHidden = false
@@ -583,6 +584,8 @@ final class PaBubbleCell: UICollectionViewCell, UIGestureRecognizerDelegate, UIC
   override func prepareForReuse() {
     super.prepareForReuse()
     row = nil
+    loadedAvatarURL = nil
+    loadedAvatarImage = nil
     onLink = nil
     onImage = nil
     onReply = nil

@@ -356,8 +356,9 @@ final class LodyChatView: LodyAppearanceView, UICollectionViewDelegateFlowLayout
   var expandedOperations = Set<String>()
   var onOperationOpen: (String) -> Void = { _ in }
   var onOperationReply: (ChatOperationCard, String) -> Void = { _, _ in }
-  /// Cached first/last row IDs per diffable section for O(1) PA group inset lookups.
-  var paSectionBounds: [(first: String, last: String)] = []
+  /// Cached first/last row IDs keyed by diffable section ID for O(1) PA group inset lookups.
+  var paSectionBounds: [String: (first: String, last: String)] = [:]
+  var retiringPaSectionBounds: [String: (first: String, last: String)] = [:]
   /// Hebi8 PA mode configuration (style, avatar, quick reactions, optimistic reaction overrides).
   var suppressPaConfigApply = false
   var paConfig = ChatPaConfig() {
