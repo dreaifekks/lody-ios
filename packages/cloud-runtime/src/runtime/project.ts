@@ -7,15 +7,20 @@ import {
   classifyPaUserWakeup,
   extractPaDelegationCardsFromToolItem,
   extractPaSayFromToolItem,
+  hasExplicitDelegationCardStatus,
   isPaSayToolCallName,
   isPaSayToolItem,
+  markExplicitDelegationCardStatus,
   matchPaDelegationToolItem,
   normalizePaDeliveryState,
   normalizePaReactions,
   normalizePaReplyTo,
   parseStreamingPaSayInput,
   reconcilePaSayToolItems,
+  sanitizeWellFormedUtf16,
   sliceCodePoints,
+  sliceUtf16PrefixWellFormed,
+  sliceUtf16SuffixWellFormed,
   type PaDelegationCardSummary,
   type PaDeliveryState,
   type PaReplyTo,
@@ -453,12 +458,41 @@ function projectionFor(doc: LoroDoc) {
           const itemsList = entry.get('items');
           if (
             isList(itemsList) &&
-            typeof (itemsList as LoroList).getIdAt === 'function' &&
             event.path[3] >= 0 &&
             event.path[3] < itemsList.length
           ) {
-            changedItems.add(identityAt(itemsList as LoroList, event.path[3]));
-            continue;
+            const topItem = itemsList.get(event.path[3]);
+            if (
+              isMap(topItem) &&
+              event.path.length >= 7 &&
+              event.path[4] === 'run' &&
+              event.path[5] === 'items' &&
+              typeof event.path[6] === 'number'
+            ) {
+              const runVal = topItem.get('run');
+              const runItemsVal = readField(runVal, 'items');
+              if (
+                isList(runItemsVal) &&
+                event.path[6] >= 0 &&
+                event.path[6] < runItemsVal.length
+              ) {
+                const subItem = runItemsVal.get(event.path[6]);
+                if (isMap(subItem)) {
+                  changedItems.add(String(subItem.id));
+                  continue;
+                }
+              }
+            }
+            if (isMap(topItem)) {
+              changedItems.add(String(topItem.id));
+              continue;
+            }
+            if (typeof (itemsList as LoroList).getIdAt === 'function') {
+              changedItems.add(
+                identityAt(itemsList as LoroList, event.path[3]),
+              );
+              continue;
+            }
           }
         }
         if (index >= 0 && index < history.length) {
@@ -505,7 +539,6 @@ const isMap = (value: unknown): value is LoroMap => kindOf(value) === 'Map';
 const isList = (value: unknown): value is LoroList | LoroMovableList =>
   kindOf(value) === 'List' || kindOf(value) === 'MovableList';
 const PAYLOAD_KEYS = new Set(['_meta', 'rawInput', 'rawOutput']);
-const PA_DELEGATION_PREVIEW_MAX_CODE_POINTS = 512;
 
 type PermissionDecisionKind = 'pending' | 'allowed' | 'rejected' | 'withdrawn';
 
@@ -774,12 +807,35 @@ function readBoundedPaSayOutput(outputField: unknown): unknown {
   return true;
 }
 
+function collapseBoundedPaSayString(
+  rawStr: string,
+  allowCodexJsonObjectFallback: boolean,
+): string {
+  const direct = parseStreamingPaSayInput(rawStr);
+  if (direct) return JSON.stringify(direct);
+  if (allowCodexJsonObjectFallback) {
+    const trimmed = rawStr.trim();
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsedObj = JSON.parse(trimmed);
+        const fallback = parseStreamingPaSayInput(parsedObj);
+        if (fallback) return JSON.stringify(fallback);
+      } catch {
+        // Incomplete or invalid JSON string
+      }
+    }
+  }
+  return '';
+}
+
 function readBoundedPaSayInput(inputField: unknown): unknown {
   if (inputField == null) return inputField;
   type BuildFrame =
     | {
         kind: 'enter';
         source: unknown;
+        isRoot?: boolean;
+        allowCodexJsonObjectFallback?: boolean;
         assign?: { target: Record<string, unknown>; key: string };
       }
     | {
@@ -794,6 +850,7 @@ function readBoundedPaSayInput(inputField: unknown): unknown {
     {
       kind: 'enter',
       source: inputField,
+      isRoot: true,
       assign: { target: rootHolder, key: 'root' },
     },
   ];
@@ -814,8 +871,10 @@ function readBoundedPaSayInput(inputField: unknown): unknown {
     }
     if (!isContainer(current) && typeof current === 'string') {
       if (frame.assign) {
-        frame.assign.target[frame.assign.key] =
-          parseStreamingPaSayInput(current) ?? true;
+        frame.assign.target[frame.assign.key] = collapseBoundedPaSayString(
+          current,
+          frame.allowCodexJsonObjectFallback === true,
+        );
       }
       continue;
     }
@@ -827,7 +886,10 @@ function readBoundedPaSayInput(inputField: unknown): unknown {
       if (frame.assign) {
         frame.assign.target[frame.assign.key] =
           typeof raw === 'string'
-            ? (parseStreamingPaSayInput(raw) ?? true)
+            ? collapseBoundedPaSayString(
+                raw,
+                frame.allowCodexJsonObjectFallback === true,
+              )
             : true;
       }
       continue;
@@ -843,6 +905,10 @@ function readBoundedPaSayInput(inputField: unknown): unknown {
     const tool = plain(readFieldProp(current, 'tool'));
     if (typeof server === 'string') out.server = server;
     if (typeof tool === 'string') out.tool = tool;
+    const isRootCodexEnvelope =
+      frame.isRoot === true &&
+      typeof server === 'string' &&
+      typeof tool === 'string';
     const rawParts = readFieldProp(current, 'parts');
     if (isList(rawParts)) {
       const parts: unknown[] = [];
@@ -881,6 +947,7 @@ function readBoundedPaSayInput(inputField: unknown): unknown {
       stack.push({
         kind: 'enter',
         source: args,
+        allowCodexJsonObjectFallback: isRootCodexEnvelope,
         assign: { target: out, key: 'arguments' },
       });
     }
@@ -908,15 +975,24 @@ function readDelegationTrimmedIdentity(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-function readDelegationBoundedPreview(
+function readDelegationDetailString(value: unknown): string | undefined {
+  const raw = plain(value);
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = sanitizeWellFormedUtf16(raw.trim());
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function readDelegationBoundedTitleFallback(
   value: unknown,
-  maxCodePoints = PA_DELEGATION_PREVIEW_MAX_CODE_POINTS,
 ): string | undefined {
   const raw = plain(value);
   if (typeof raw !== 'string') return undefined;
-  const trimmed = raw.trim();
+  const trimmed = sanitizeWellFormedUtf16(raw.trim());
   if (!trimmed) return undefined;
-  return sliceCodePoints(trimmed, maxCodePoints);
+  if (trimmed.length <= 240) return trimmed;
+  // Append a non-whitespace sentinel past index 120 so downstream `.trim()` + `slice(..., 120)`
+  // preserves internal whitespace at indices < 120 identically to full projection & `@lody/shared`.
+  return `${sliceUtf16PrefixWellFormed(trimmed, 120)}_`;
 }
 
 function readBoundedPaDelegationRow(
@@ -949,16 +1025,16 @@ function readBoundedPaDelegationRow(
     out.status = rawStatus;
   }
   for (const key of ['reply', 'summary', 'message'] as const) {
-    const str = readDelegationBoundedPreview(readFieldProp(rowField, key));
+    const str = readDelegationDetailString(readFieldProp(rowField, key));
     if (str !== undefined) out[key] = str;
   }
   const outputField = readFieldProp(rowField, 'output');
   if (outputField !== undefined) {
-    const outStr = readDelegationBoundedPreview(outputField);
+    const outStr = readDelegationDetailString(outputField);
     if (outStr !== undefined) {
       out.output = outStr;
     } else {
-      const outText = readDelegationBoundedPreview(
+      const outText = readDelegationDetailString(
         readFieldProp(outputField, 'text'),
       );
       if (outText !== undefined) out.output = { text: outText };
@@ -966,11 +1042,11 @@ function readBoundedPaDelegationRow(
   }
   const errorField = readFieldProp(rowField, 'error');
   if (errorField !== undefined) {
-    const errStr = readDelegationBoundedPreview(errorField);
+    const errStr = readDelegationDetailString(errorField);
     if (errStr !== undefined) {
       out.error = errStr;
     } else {
-      const errMsg = readDelegationBoundedPreview(
+      const errMsg = readDelegationDetailString(
         readFieldProp(errorField, 'message'),
       );
       if (errMsg !== undefined) out.error = { message: errMsg };
@@ -1092,7 +1168,9 @@ function readBoundedPaDelegationInputObject(
     if (str !== undefined) out[key] = str;
   }
   for (const key of ['prompt', 'task'] as const) {
-    const str = readDelegationBoundedPreview(readFieldProp(inputField, key));
+    const str = readDelegationBoundedTitleFallback(
+      readFieldProp(inputField, key),
+    );
     if (str !== undefined) out[key] = str;
   }
   return Object.keys(out).length > 0 ? out : undefined;
@@ -1939,7 +2017,7 @@ function summarizeItem(
           {
             command: step.command,
             status: state,
-            output: output.slice(-WORKTREE_OUTPUT_TAIL),
+            output: sliceUtf16SuffixWellFormed(output, WORKTREE_OUTPUT_TAIL),
           },
         ];
       },
@@ -2205,16 +2283,21 @@ function summarizeItem(
       ...(activityKind ? { activityKind } : {}),
       permission,
     } as ItemSummary;
+    const physicalContainerId = isMap(backingContainer)
+      ? String(backingContainer.id)
+      : undefined;
+    const itemDetailKey = physicalContainerId ?? identity;
     const detailFingerprint = usePayloadDetailDigest
       ? (precomputedDetailDigest ??
         hashDetailPayload(raw.content, raw.rawInput, raw.rawOutput, raw._meta))
       : JSON.stringify({
+          containerId: physicalContainerId ?? identity,
           content: lightContent(raw.content),
           detailVersion:
             (detailEntryKey
               ? (projection.detailVersions.get(detailEntryKey) ?? 0)
               : 0) +
-            (projection.itemDetailVersions.get(identity) ?? 0) +
+            (projection.itemDetailVersions.get(itemDetailKey) ?? 0) +
             (parentDetailKey
               ? (projection.itemDetailVersions.get(parentDetailKey) ?? 0)
               : 0),
@@ -2380,7 +2463,7 @@ function summarizeRun(
         undefined,
         projectedChildId,
         childIsLoroMap ? detailEntryKey : undefined,
-        childIsLoroMap ? parentDetailKey : undefined,
+        undefined,
         !childIsLoroMap,
         childDigest,
         backingChild,
@@ -2467,7 +2550,7 @@ function resolveSubagentRunKeysFromDoc(
           return childIsLoroMap
             ? {
                 detailEntryKey: entryIdentity,
-                parentDetailKey: childIdentity,
+                parentDetailKey: String(child.id),
                 usePayloadDetailDigest: false,
               }
             : {
@@ -2574,7 +2657,7 @@ function mergePaDelegationCard(
   const operationId = primary.operationId ?? secondary.operationId;
   const title = primary.title ?? secondary.title;
   const detail = primary.detail ?? secondary.detail;
-  return {
+  const merged: PaDelegationCardSummary = {
     kind: primary.kind,
     sessionId: primary.sessionId,
     ...(operationId ? { operationId } : {}),
@@ -2582,6 +2665,10 @@ function mergePaDelegationCard(
     status: primary.status,
     ...(detail ? { detail } : {}),
   };
+  if (hasExplicitDelegationCardStatus(primary)) {
+    markExplicitDelegationCardStatus(merged);
+  }
+  return merged;
 }
 
 function reconcileAssistantPaSayItems(
@@ -2677,12 +2764,15 @@ function reconcileAssistantPaSayItems(
         byKey.set(`${c.operationId ?? ''}\0${c.sessionId}`, cIdx);
       }
       const nextCards = [...existing];
-      const promoteRunningToFailed =
+      const promoteInferredRunningToFailed =
+        item.status !== 'failed' &&
         rawIdHasFailedCopy.has(rawId) &&
         !rawIdHasCompletedDelegation.has(rawId);
       for (const rawCard of item.paDelegationCards) {
         const card =
-          promoteRunningToFailed && rawCard.status === 'running'
+          promoteInferredRunningToFailed &&
+          rawCard.status === 'running' &&
+          !hasExplicitDelegationCardStatus(rawCard)
             ? { ...rawCard, status: 'failed' as const }
             : rawCard;
         const key = `${card.operationId ?? ''}\0${card.sessionId}`;
@@ -3241,7 +3331,7 @@ function summarizeLoroSubagentTask(
           undefined,
           projectedChildId,
           detailEntryKey,
-          identity,
+          isLoroMap(child) ? undefined : String(item.id),
         ),
       );
     }
@@ -3367,7 +3457,7 @@ function summarizeLoroItem(
       (detailEntryKey
         ? (projection.detailVersions.get(detailEntryKey) ?? 0)
         : 0) +
-      (projection.itemDetailVersions.get(identity) ?? 0) +
+      (projection.itemDetailVersions.get(String(rawItem.id)) ?? 0) +
       (parentDetailKey
         ? (projection.itemDetailVersions.get(parentDetailKey) ?? 0)
         : 0);
@@ -3432,6 +3522,8 @@ function summarizeLoroItem(
         detailEntryKey,
         parentDetailKey,
         false,
+        undefined,
+        rawItem,
       );
       if (adjusted.overridden) return value;
     }

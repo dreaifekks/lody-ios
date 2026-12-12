@@ -245,7 +245,7 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 
 function nonEmptyString(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
-  const trimmed = value.trim();
+  const trimmed = sanitizeWellFormedUtf16(value.trim());
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
@@ -298,14 +298,15 @@ export function normalizeWorkspaceHebi8PaSetting(
     return null;
   }
 
-  let legacyBoardsMode: PaLegacyBoardsMode = 'readonly';
+  const rawLegacyBoardsMode = record.legacyBoardsMode ?? 'readonly';
   if (
-    record.legacyBoardsMode === 'readonly' ||
-    record.legacyBoardsMode === 'hidden' ||
-    record.legacyBoardsMode === 'active'
+    rawLegacyBoardsMode !== 'readonly' &&
+    rawLegacyBoardsMode !== 'hidden' &&
+    rawLegacyBoardsMode !== 'active'
   ) {
-    legacyBoardsMode = record.legacyBoardsMode;
+    return null;
   }
+  const legacyBoardsMode: PaLegacyBoardsMode = rawLegacyBoardsMode;
 
   let holdMs = HEBI8_PA_DEFAULT_HOLD_MS;
   if (typeof record.holdMs === 'number' && Number.isFinite(record.holdMs)) {
@@ -329,7 +330,7 @@ export function normalizeWorkspaceHebi8PaSetting(
 
   const avatar =
     typeof record.avatar === 'string'
-      ? sliceUtf16PrefixWellFormed(record.avatar.trim(), 512)
+      ? sliceUtf16PrefixWellFormed(record.avatar.trim(), 512).trim()
       : '';
 
   let reactionWakeMode: PaReactionWakeMode = 'silent';
@@ -497,7 +498,7 @@ export function normalizePaReactions(
   const out: Record<string, string[]> = {};
   let count = 0;
   for (const [rawTarget, rawEmojis] of Object.entries(record)) {
-    const targetId = rawTarget.trim();
+    const targetId = sanitizeWellFormedUtf16(rawTarget.trim());
     if (
       !targetId ||
       !isCodePointLengthAtMost(targetId, 256) ||
@@ -508,7 +509,7 @@ export function normalizePaReactions(
     const emojis: string[] = [];
     for (const rawEmoji of rawEmojis) {
       if (typeof rawEmoji !== 'string') continue;
-      const emoji = rawEmoji.trim();
+      const emoji = sanitizeWellFormedUtf16(rawEmoji.trim());
       if (
         !emoji ||
         !isCodePointLengthAtMost(emoji, 32) ||
@@ -709,7 +710,8 @@ const MD_HEADING_RE = /^ {0,3}#{1,6}(?:\s|$)/;
 const MD_TABLE_SEP_RE = /^\|?[\s:-]+\|[\s|:-]*$/;
 
 function trimOuterBlankLines(text: string): string {
-  const lines = text.replace(/\r\n/g, '\n').split('\n');
+  const cleanText = sanitizeWellFormedUtf16(text);
+  const lines = cleanText.replace(/\r\n/g, '\n').split('\n');
   let start = 0;
   while (start < lines.length && lines[start]!.trim().length === 0) {
     start += 1;
@@ -990,24 +992,36 @@ function decodeStreamingJsonStringAt(
               return { value: out, nextIndex: src.length, complete: false };
             }
             if (src[i + 6] === '\\') {
-              if (i + 12 > src.length) {
+              if (i + 7 === src.length) {
                 return { value: out, nextIndex: src.length, complete: false };
               }
-              if (
-                src[i + 7] === 'u' &&
-                isHexCharCode(src.charCodeAt(i + 8)) &&
-                isHexCharCode(src.charCodeAt(i + 9)) &&
-                isHexCharCode(src.charCodeAt(i + 10)) &&
-                isHexCharCode(src.charCodeAt(i + 11))
-              ) {
-                const low = Number.parseInt(src.slice(i + 8, i + 12), 16);
-                if (low >= 0xdc00 && low <= 0xdfff) {
-                  out += String.fromCharCode(code, low);
-                  i += 12;
-                  break;
+              if (src[i + 7] === 'u') {
+                if (i + 12 > src.length) {
+                  return { value: out, nextIndex: src.length, complete: false };
+                }
+                if (
+                  isHexCharCode(src.charCodeAt(i + 8)) &&
+                  isHexCharCode(src.charCodeAt(i + 9)) &&
+                  isHexCharCode(src.charCodeAt(i + 10)) &&
+                  isHexCharCode(src.charCodeAt(i + 11))
+                ) {
+                  const low = Number.parseInt(src.slice(i + 8, i + 12), 16);
+                  if (low >= 0xdc00 && low <= 0xdfff) {
+                    out += String.fromCharCode(code, low);
+                    i += 12;
+                    break;
+                  }
                 }
               }
             }
+            out += '\ufffd';
+            i += 6;
+            break;
+          }
+          if (code >= 0xdc00 && code <= 0xdfff) {
+            out += '\ufffd';
+            i += 6;
+            break;
           }
           out += String.fromCharCode(code);
           i += 6;
@@ -1184,8 +1198,9 @@ function scanStreamingPaSayJsonAt(
     if (key.value === 'replyTo' && src[i] === '"') {
       const val = decodeStreamingJsonStringAt(src, i);
       i = val.nextIndex;
-      if (val.complete && val.value.trim().length > 0) {
-        replyTo = val.value.trim();
+      if (val.complete) {
+        const clean = sanitizeWellFormedUtf16(val.value.trim());
+        if (clean.length > 0) replyTo = clean;
       }
       if (!val.complete) break;
       continue;
@@ -1194,8 +1209,9 @@ function scanStreamingPaSayJsonAt(
     if (key.value === 'react' && src[i] === '"') {
       const val = decodeStreamingJsonStringAt(src, i);
       i = val.nextIndex;
-      if (val.complete && val.value.trim().length > 0) {
-        react = val.value.trim();
+      if (val.complete) {
+        const clean = sanitizeWellFormedUtf16(val.value.trim());
+        if (clean.length > 0) react = clean;
       }
       if (!val.complete) break;
       continue;
@@ -1319,10 +1335,7 @@ export function parseStreamingPaSayInput(
     if (typeof record.arguments === 'string' || asRecord(record.arguments)) {
       stack.push({ kind: 'visit', value: record.arguments });
     }
-    if (
-      typeof record.argumentsJson === 'string' ||
-      asRecord(record.argumentsJson)
-    ) {
+    if (typeof record.argumentsJson === 'string') {
       stack.push({ kind: 'visit', value: record.argumentsJson });
     }
   }
@@ -1335,7 +1348,7 @@ export function parseStreamingPaSayParts(rawInput: unknown): string[] {
 
 function normalizePaSayTimestampString(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
-  const trimmed = value.trim();
+  const trimmed = sanitizeWellFormedUtf16(value.trim());
   if (!trimmed || trimmed.length > 64) return undefined;
   return trimmed;
 }
@@ -1380,7 +1393,7 @@ function parseAuthoritativePaSayPayload(
   const payload = asRecord(candidate);
   if (!payload) return null;
   if (typeof payload.spokeId !== 'string') return null;
-  const spokeId = payload.spokeId.trim();
+  const spokeId = sanitizeWellFormedUtf16(payload.spokeId.trim());
   if (!spokeId || !isCodePointLengthAtMost(spokeId, 128)) return null;
   if (!Array.isArray(payload.parts) || payload.parts.length > 32) return null;
   const parts: string[] = [];
@@ -1388,19 +1401,19 @@ function parseAuthoritativePaSayPayload(
     if (typeof part !== 'string' || !isCodePointLengthAtMost(part, 64 * 1024)) {
       return null;
     }
-    parts.push(part);
+    parts.push(sanitizeWellFormedUtf16(part));
   }
   let replyTo: string | undefined;
   if (payload.replyTo !== undefined) {
     if (typeof payload.replyTo !== 'string') return null;
-    const trimmed = payload.replyTo.trim();
+    const trimmed = sanitizeWellFormedUtf16(payload.replyTo.trim());
     if (!trimmed || !isCodePointLengthAtMost(trimmed, 256)) return null;
     replyTo = trimmed;
   }
   let react: string | undefined;
   if (payload.react !== undefined) {
     if (typeof payload.react !== 'string') return null;
-    const trimmed = payload.react.trim();
+    const trimmed = sanitizeWellFormedUtf16(payload.react.trim());
     if (!trimmed || !isCodePointLengthAtMost(trimmed, 32)) return null;
     react = trimmed;
   }
@@ -2305,6 +2318,21 @@ function parseJsonObjectString(
   }
 }
 
+const explicitDelegationCardStatuses = new WeakSet<PaDelegationCardSummary>();
+
+export function hasExplicitDelegationCardStatus(
+  card: PaDelegationCardSummary,
+): boolean {
+  return explicitDelegationCardStatuses.has(card);
+}
+
+export function markExplicitDelegationCardStatus(
+  card: PaDelegationCardSummary,
+): PaDelegationCardSummary {
+  explicitDelegationCardStatuses.add(card);
+  return card;
+}
+
 export function extractPaDelegationCardsFromToolItem(item: {
   toolName?: unknown;
   title?: unknown;
@@ -2328,7 +2356,16 @@ export function extractPaDelegationCardsFromToolItem(item: {
         ? parseJsonObjectString(item.rawInput.arguments)
         : undefined);
   } else if (typeof item.rawInput === 'string') {
-    inputRecord = parseJsonObjectString(item.rawInput);
+    const parsedInput = parseJsonObjectString(item.rawInput);
+    if (isCodexEnvelope(parsedInput)) {
+      inputRecord =
+        asRecord(parsedInput.arguments) ??
+        (typeof parsedInput.arguments === 'string'
+          ? parseJsonObjectString(parsedInput.arguments)
+          : undefined);
+    } else {
+      inputRecord = parsedInput;
+    }
   }
   const inputOperationId = pickNonEmptyString(inputRecord?.operationId);
   const rawFallbackTitle = pickNonEmptyString(
@@ -2385,28 +2422,35 @@ export function extractPaDelegationCardsFromToolItem(item: {
     if (seenKeys.has(dedupKey)) return;
     seenKeys.add(dedupKey);
     let derivedStatus = defaultStatus;
+    let explicitRowStatus = false;
     if (itemStatusRaw === 'failed') {
       derivedStatus = 'failed';
+      explicitRowStatus = true;
     } else if (itemStatusRaw === 'succeeded' || itemStatusRaw === 'completed') {
       derivedStatus = 'succeeded';
+      explicitRowStatus = true;
     } else if (
       itemStatusRaw === 'running' ||
       itemStatusRaw === 'active' ||
       itemStatusRaw === 'pending'
     ) {
       derivedStatus = 'running';
+      explicitRowStatus = true;
     }
     const title = pickNonEmptyString(titleRaw, fallbackTitle);
-    const rawDetail = pickNonEmptyString(detailRaw);
-    const detail = rawDetail ? sliceCodePoints(rawDetail, 240) : undefined;
-    cards.push({
+    const detail = pickNonEmptyString(detailRaw);
+    const card: PaDelegationCardSummary = {
       kind,
       sessionId,
       ...(operationId ? { operationId } : {}),
       ...(title ? { title } : {}),
       status: derivedStatus,
       ...(detail ? { detail } : {}),
-    });
+    };
+    if (explicitRowStatus) {
+      markExplicitDelegationCardStatus(card);
+    }
+    cards.push(card);
   };
 
   for (const rec of outputRecords) {
@@ -2540,7 +2584,7 @@ function extractPaUserTurnPlainText(entry: PaUserTurnLike): string {
 function extractSourceSessionTitle(text: string): string | undefined {
   const match = text.match(PA_SOURCE_SESSION_TITLE_RE);
   const title = match?.[1]?.trim();
-  return title ? sliceCodePoints(title, 48) : undefined;
+  return title ? sliceUtf16PrefixWellFormed(title, 48) : undefined;
 }
 
 type ParsedPaMessageAuthor =

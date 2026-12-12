@@ -374,13 +374,17 @@ final class LodyChatView: LodyAppearanceView, UICollectionViewDelegateFlowLayout
   var onPaOpenContextTree: (_ nodeId: String?) -> Void = { _ in }
   var onPaOpenWakeupDetail: (ChatPaWakeup) -> Void = { _ in }
 
+  nonisolated static func resolvePaScrollTargetRow(in orderedRows: [ChatRow], targetId: String) -> ChatRow? {
+    guard !targetId.isEmpty else { return nil }
+    return orderedRows.first(where: { $0.paBubble?.targetId == targetId })
+      ?? orderedRows.first(where: { $0.entryID == targetId })
+  }
+
   func scrollToPaTarget(_ targetId: String) {
-    guard !targetId.isEmpty else { return }
     let ids = dataSource.snapshot().itemIdentifiers
     let orderedRows = ids.compactMap { rows[$0] }
-    let match = orderedRows.first(where: { $0.paBubble?.targetId == targetId })
-      ?? orderedRows.first(where: { $0.entryID == targetId })
-    guard let match, let index = dataSource.indexPath(for: match.id) else { return }
+    guard let match = Self.resolvePaScrollTargetRow(in: orderedRows, targetId: targetId),
+          let index = dataSource.indexPath(for: match.id) else { return }
     pauseTracking()
     collection.scrollToItem(at: index, at: .centeredVertically, animated: !UIAccessibility.isReduceMotionEnabled)
     Task { @MainActor [weak self] in

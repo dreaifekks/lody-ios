@@ -2212,7 +2212,10 @@ test('R3 F07 + F09.2 + F10 + S01: structured large/escaped PA & delegation paylo
     projectedItems[3].paDelegationCards?.[0]?.sessionId,
     'child-large',
   );
-  assert.equal(projectedItems[3].paDelegationCards?.[0]?.detail?.length, 240);
+  assert.equal(
+    projectedItems[3].paDelegationCards?.[0]?.detail?.length,
+    17_000,
+  );
 
   assert.equal(projectedItems[4].isPaSay, undefined);
   assert.equal(projectedItems[4].paSay, undefined);
@@ -3906,4 +3909,796 @@ test('R3 H05 + H06 + H07 + H08 + H09 + H10 + H13: unnamed failed say revocation,
   assert.ok(oddBoundarySetting);
   assert.equal(oddBoundarySetting.avatar.isWellFormed(), true);
   assert.equal(oddBoundarySetting.displayName.isWellFormed(), true);
+});
+
+test('R3 I01: lost-ACK atomic permission/notice updates resist read timeouts and cross-type notice writes without losing decisions or duplicating entries', async () => {
+  const makePermItem = (toolCallId, requestId) => ({
+    type: 'tool_call',
+    toolCallId,
+    toolName: 'Bash',
+    kind: 'execute',
+    title: `Approve ${toolCallId}`,
+    status: 'pending',
+    rawOutput: { detailFor: requestId },
+    permissionRequest: {
+      requestId,
+      options: [
+        { optionId: 'yes', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'no', name: 'Reject', kind: 'reject_once' },
+      ],
+    },
+  });
+
+  // 1. Counterexample A across all 4 Loro storage forms:
+  // A chooses `yes` (server applies, ACK lost -> `upload_failed`),
+  // B chooses `no` while `beforeBootstrap` throws `read timeout` -> B must fail cleanly with retryable
+  // `upload_failed` instead of constructing a blind concurrent atomic replacement; once reads recover,
+  // B (`no`) and retry A (`yes`) both succeed with 1 server entry and both decisions intact!
+  let dropSessionAck = false;
+  let failBootstrapRead = false;
+  const fixtureA = await openTestSession({
+    loseAck: (url) => dropSessionAck && url.endsWith(':s:s1'),
+    beforeBootstrap: async (url) => {
+      if (failBootstrapRead && url.endsWith(':s:s1')) {
+        throw new Error('read timeout');
+      }
+    },
+    seedServer: (doc) => {
+      const history = doc.getList('history');
+
+      // Form 1: LoroMap entry -> LoroList items -> LoroMap item
+      const eMap = history.pushContainer(new LoroMap());
+      eMap.set('id', 'e-map');
+      eMap.set('role', 'assistant');
+      eMap.set('status', 'streaming');
+      eMap.set('finished', false);
+      const mapList = eMap.setContainer('items', new LoroList());
+      for (const [tcId, reqId] of [
+        ['A', 'req-m-a'],
+        ['B', 'req-m-b'],
+      ]) {
+        const it = mapList.pushContainer(new LoroMap());
+        it.set('type', 'tool_call');
+        it.set('toolCallId', tcId);
+        it.set('toolName', 'Bash');
+        it.set('kind', 'execute');
+        it.set('title', `Approve ${tcId}`);
+        it.set('status', 'pending');
+        const pr = it.setContainer('permissionRequest', new LoroMap());
+        pr.set('requestId', reqId);
+        pr.set('options', [
+          { optionId: 'yes', name: 'Allow', kind: 'allow_once' },
+          { optionId: 'no', name: 'Reject', kind: 'reject_once' },
+        ]);
+      }
+
+      // Form 2: LoroMap entry -> LoroList items -> plain JS item
+      const ePlainList = history.pushContainer(new LoroMap());
+      ePlainList.set('id', 'e-plist');
+      ePlainList.set('role', 'assistant');
+      ePlainList.set('status', 'streaming');
+      ePlainList.set('finished', false);
+      const plist = ePlainList.setContainer('items', new LoroList());
+      plist.push(makePermItem('A', 'req-pl-a'));
+      plist.push(makePermItem('B', 'req-pl-b'));
+
+      // Form 3: LoroMap entry -> plain JS `items` array
+      const ePlainArr = history.pushContainer(new LoroMap());
+      ePlainArr.set('id', 'e-parr');
+      ePlainArr.set('role', 'assistant');
+      ePlainArr.set('status', 'streaming');
+      ePlainArr.set('finished', false);
+      ePlainArr.set('items', [
+        makePermItem('A', 'req-pa-a'),
+        makePermItem('B', 'req-pa-b'),
+      ]);
+
+      // Form 4: plain JS entry inside `history` LoroList
+      history.push({
+        id: 'e-pentry',
+        role: 'assistant',
+        status: 'streaming',
+        finished: false,
+        items: [makePermItem('A', 'req-pe-a'), makePermItem('B', 'req-pe-b')],
+      });
+
+      // Form 4b: plain JS entry testing idempotent same-frame retry of A while reads are STILL failing
+      history.push({
+        id: 'e-idempotent-offline-read',
+        role: 'assistant',
+        status: 'streaming',
+        finished: false,
+        items: [makePermItem('A', 'req-id-a'), makePermItem('B', 'req-id-b')],
+      });
+    },
+  });
+
+  try {
+    const cases = [
+      ['e-map', 'req-m-a', 'req-m-b', false],
+      ['e-plist', 'req-pl-a', 'req-pl-b', true],
+      ['e-parr', 'req-pa-a', 'req-pa-b', true],
+      ['e-pentry', 'req-pe-a', 'req-pe-b', true],
+    ];
+
+    for (const [entryId, reqA, reqB, isAtomic] of cases) {
+      const entry = fixtureA.events
+        .at(-1)
+        .entries.find((e) => e.id === entryId);
+      assert.ok(entry);
+      const itemA = entry.items.find((i) => i.permission?.requestId === reqA);
+      const itemB = entry.items.find((i) => i.permission?.requestId === reqB);
+      assert.ok(itemA && itemB);
+
+      // 1) A chooses `yes`, server applies A, ACK is lost -> `upload_failed`
+      dropSessionAck = true;
+      await assert.rejects(
+        fixtureA.runtime.respondPermission({
+          sessionId: 's1',
+          entryId,
+          itemId: itemA.itemId,
+          requestId: reqA,
+          optionId: 'yes',
+        }),
+        /upload_failed/,
+      );
+      dropSessionAck = false;
+
+      // 2) B chooses `no` while bootstrap read throws `read timeout`
+      failBootstrapRead = true;
+      if (isAtomic) {
+        await assert.rejects(
+          fixtureA.runtime.respondPermission({
+            sessionId: 's1',
+            entryId,
+            itemId: itemB.itemId,
+            requestId: reqB,
+            optionId: 'no',
+          }),
+          /upload_failed/,
+        );
+        // Recover reads, then execute B (`no`) and retry A (`yes`)
+        failBootstrapRead = false;
+        const waitB = fixtureA.nextEmit();
+        assert.deepEqual(
+          await fixtureA.runtime.respondPermission({
+            sessionId: 's1',
+            entryId,
+            itemId: itemB.itemId,
+            requestId: reqB,
+            optionId: 'no',
+          }),
+          { state: 'accepted' },
+        );
+        await waitB;
+      } else {
+        // Non-atomic nested LoroMap does not need ancestor replacement disambiguation
+        const waitB = fixtureA.nextEmit();
+        assert.deepEqual(
+          await fixtureA.runtime.respondPermission({
+            sessionId: 's1',
+            entryId,
+            itemId: itemB.itemId,
+            requestId: reqB,
+            optionId: 'no',
+          }),
+          { state: 'accepted' },
+        );
+        await waitB;
+        failBootstrapRead = false;
+      }
+
+      assert.deepEqual(
+        await fixtureA.runtime.respondPermission({
+          sessionId: 's1',
+          entryId,
+          itemId: itemA.itemId,
+          requestId: reqA,
+          optionId: 'yes',
+        }),
+        { state: 'accepted' },
+      );
+    }
+
+    // Verify same-baseline, same-decision, same-frame idempotent retry of A succeeds EVEN while reads fail!
+    {
+      const entry = fixtureA.events
+        .at(-1)
+        .entries.find((e) => e.id === 'e-idempotent-offline-read');
+      const itemA = entry.items.find(
+        (i) => i.permission?.requestId === 'req-id-a',
+      );
+      const itemB = entry.items.find(
+        (i) => i.permission?.requestId === 'req-id-b',
+      );
+      dropSessionAck = true;
+      await assert.rejects(
+        fixtureA.runtime.respondPermission({
+          sessionId: 's1',
+          entryId: 'e-idempotent-offline-read',
+          itemId: itemA.itemId,
+          requestId: 'req-id-a',
+          optionId: 'yes',
+        }),
+        /upload_failed/,
+      );
+      dropSessionAck = false;
+      failBootstrapRead = true;
+      const waitRetryA = fixtureA.nextEmit();
+      assert.deepEqual(
+        await fixtureA.runtime.respondPermission({
+          sessionId: 's1',
+          entryId: 'e-idempotent-offline-read',
+          itemId: itemA.itemId,
+          requestId: 'req-id-a',
+          optionId: 'yes',
+        }),
+        { state: 'accepted' },
+      );
+      await waitRetryA;
+      // Now A is confirmed in local `state.doc`, so B also succeeds cleanly!
+      const waitB = fixtureA.nextEmit();
+      assert.deepEqual(
+        await fixtureA.runtime.respondPermission({
+          sessionId: 's1',
+          entryId: 'e-idempotent-offline-read',
+          itemId: itemB.itemId,
+          requestId: 'req-id-b',
+          optionId: 'no',
+        }),
+        { state: 'accepted' },
+      );
+      await waitB;
+      failBootstrapRead = false;
+    }
+
+    const serverHistoryA = fixtureA.server.toJSON().history;
+    assert.equal(serverHistoryA.length, 5);
+    for (const [entryId, reqA, reqB] of [
+      ['e-map', 'req-m-a', 'req-m-b'],
+      ['e-plist', 'req-pl-a', 'req-pl-b'],
+      ['e-parr', 'req-pa-a', 'req-pa-b'],
+      ['e-pentry', 'req-pe-a', 'req-pe-b'],
+      ['e-idempotent-offline-read', 'req-id-a', 'req-id-b'],
+    ]) {
+      const matching = serverHistoryA.filter((e) => e.id === entryId);
+      assert.equal(matching.length, 1, `server duplicated ${entryId}`);
+      const sA = matching[0].items.find(
+        (i) => i.permissionRequest?.requestId === reqA,
+      );
+      const sB = matching[0].items.find(
+        (i) => i.permissionRequest?.requestId === reqB,
+      );
+      assert.equal(sA?.permissionRequest?.outcome?.optionId, 'yes');
+      assert.equal(sB?.permissionRequest?.outcome?.optionId, 'no');
+    }
+    assert.deepEqual(
+      projectSession(fixtureA.server, 'live').entries,
+      projectSessionFull(fixtureA.server, 'live').entries,
+    );
+  } finally {
+    await fixtureA.close();
+  }
+
+  // 2. Counterexample B: Cross-type interleaving between `respondPermission` and `writeNoticeMeta`
+  // on the same plain JSON entry (tested in BOTH directions: Perm-lost-ACK -> Notice -> Perm-retry
+  // AND Notice-lost-ACK -> Perm -> Notice-retry)!
+  let dropNoticePermAck = false;
+  const fixtureB = await openTestSession({
+    loseAck: (url) => dropNoticePermAck && url.endsWith(':s:s1'),
+    seedServer: (doc) => {
+      const history = doc.getList('history');
+      history.push({
+        id: 'e-perm-then-notice',
+        role: 'assistant',
+        status: 'streaming',
+        finished: false,
+        items: [
+          makePermItem('A', 'req-pn-a'),
+          {
+            type: 'system_notice',
+            name: 'agent_role_proposal',
+            meta: { kind: 'agent_role', action: 'create', roleId: 'r-1' },
+          },
+        ],
+      });
+      history.push({
+        id: 'e-notice-then-perm',
+        role: 'assistant',
+        status: 'streaming',
+        finished: false,
+        items: [
+          makePermItem('A', 'req-np-a'),
+          {
+            type: 'system_notice',
+            name: 'agent_role_proposal',
+            meta: { kind: 'agent_role', action: 'create', roleId: 'r-2' },
+          },
+        ],
+      });
+    },
+  });
+
+  try {
+    // Direction 1: A `respondPermission` lost ACK -> B `writeNoticeMeta` -> A `respondPermission` retry
+    const e1 = fixtureB.events
+      .at(-1)
+      .entries.find((e) => e.id === 'e-perm-then-notice');
+    const perm1 = e1.items.find((i) => i.type === 'tool_call');
+    const notice1 = e1.items.find((i) => i.type === 'system_notice');
+
+    dropNoticePermAck = true;
+    await assert.rejects(
+      fixtureB.runtime.respondPermission({
+        sessionId: 's1',
+        entryId: 'e-perm-then-notice',
+        itemId: perm1.itemId,
+        requestId: 'req-pn-a',
+        optionId: 'yes',
+      }),
+      /upload_failed/,
+    );
+    dropNoticePermAck = false;
+
+    const waitNotice1 = fixtureB.nextEmit();
+    await fixtureB.runtime.writeNoticeMeta({
+      sessionId: 's1',
+      entryId: 'e-perm-then-notice',
+      itemId: notice1.itemId,
+      name: 'agent_role_proposal',
+      patch: { outcome: 'saved' },
+    });
+    await waitNotice1;
+
+    assert.deepEqual(
+      await fixtureB.runtime.respondPermission({
+        sessionId: 's1',
+        entryId: 'e-perm-then-notice',
+        itemId: perm1.itemId,
+        requestId: 'req-pn-a',
+        optionId: 'yes',
+      }),
+      { state: 'accepted' },
+    );
+
+    // Direction 2: B `writeNoticeMeta` lost ACK -> A `respondPermission` -> B `writeNoticeMeta` retry
+    const e2 = fixtureB.events
+      .at(-1)
+      .entries.find((e) => e.id === 'e-notice-then-perm');
+    const perm2 = e2.items.find((i) => i.type === 'tool_call');
+    const notice2 = e2.items.find((i) => i.type === 'system_notice');
+
+    dropNoticePermAck = true;
+    await assert.rejects(
+      fixtureB.runtime.writeNoticeMeta({
+        sessionId: 's1',
+        entryId: 'e-notice-then-perm',
+        itemId: notice2.itemId,
+        name: 'agent_role_proposal',
+        patch: { outcome: 'saved' },
+      }),
+      /upload_failed/,
+    );
+    dropNoticePermAck = false;
+
+    const waitPerm2 = fixtureB.nextEmit();
+    assert.deepEqual(
+      await fixtureB.runtime.respondPermission({
+        sessionId: 's1',
+        entryId: 'e-notice-then-perm',
+        itemId: perm2.itemId,
+        requestId: 'req-np-a',
+        optionId: 'no',
+      }),
+      { state: 'accepted' },
+    );
+    await waitPerm2;
+
+    await fixtureB.runtime.writeNoticeMeta({
+      sessionId: 's1',
+      entryId: 'e-notice-then-perm',
+      itemId: notice2.itemId,
+      name: 'agent_role_proposal',
+      patch: { outcome: 'saved' },
+    });
+
+    const serverHistoryB = fixtureB.server.toJSON().history;
+    assert.equal(serverHistoryB.length, 2);
+    const s1 = serverHistoryB.filter((e) => e.id === 'e-perm-then-notice');
+    assert.equal(s1.length, 1);
+    assert.equal(s1[0].items[0].permissionRequest.outcome.optionId, 'yes');
+    assert.equal(s1[0].items[1].meta.outcome, 'saved');
+
+    const s2 = serverHistoryB.filter((e) => e.id === 'e-notice-then-perm');
+    assert.equal(s2.length, 1);
+    assert.equal(s2[0].items[0].permissionRequest.outcome.optionId, 'no');
+    assert.equal(s2[0].items[1].meta.outcome, 'saved');
+
+    assert.deepEqual(
+      projectSession(fixtureB.server, 'live').entries,
+      projectSessionFull(fixtureB.server, 'live').entries,
+    );
+  } finally {
+    await fixtureB.close();
+  }
+});
+
+test('R3 I04..I12 + S05: consecutive LoroMap replacement revs, 5-layer Codex say, non-Codex object argumentsJson, multi-target delegation, single-trim detail, and well-formed UTF-16 across all boundaries', async () => {
+  // 1. I04: Consecutive physical `LoroMap` replacements of logical `toolCallId = "t"` (`val = 0 -> 1..5`)
+  // strictly advance `entry.rev`, `item.rev`, `itemRev`, and `itemDetail.rev` (`1..6`) while keeping
+  // untouched sibling `"sib"` at `rev = 1` with exact object reference reuse!
+  const fixtureRev = await openTestSession({
+    seedServer: (doc) => {
+      const history = doc.getList('history');
+      const e = history.pushContainer(new LoroMap());
+      e.set('id', 'e-replace');
+      e.set('role', 'assistant');
+      e.set('status', 'completed');
+      e.set('finished', true);
+      const items = e.setContainer('items', new LoroList());
+      const t0 = items.pushContainer(new LoroMap());
+      t0.set('type', 'tool_call');
+      t0.set('toolCallId', 't');
+      t0.set('toolName', 'Read');
+      t0.set('status', 'completed');
+      t0.set('rawOutput', { val: 0 });
+      const sib = items.pushContainer(new LoroMap());
+      sib.set('type', 'tool_call');
+      sib.set('toolCallId', 'sib');
+      sib.set('toolName', 'Read');
+      sib.set('status', 'completed');
+    },
+  });
+
+  try {
+    const docInc = new LoroDoc();
+    const docFull = new LoroDoc();
+    const syncReplicaDocs = (fromVersion) => {
+      const delta = fromVersion
+        ? fixtureRev.server.export({ mode: 'update', from: fromVersion })
+        : fixtureRev.server.export({ mode: 'snapshot' });
+      docInc.import(delta);
+      docFull.import(delta);
+    };
+    syncReplicaDocs();
+
+    let prevIncSibRef;
+    const checkStep = async (expectedVal, expectedRev) => {
+      const inc = projectSession(docInc, 'live');
+      const full = projectSessionFull(docFull, 'live');
+      assert.deepEqual(inc.entries, full.entries);
+      const incEntry = inc.entries[0];
+      const incT = incEntry.items.find((i) => i.itemId === 't');
+      const incSib = incEntry.items.find((i) => i.itemId === 'sib');
+      assert.equal(incEntry.rev, expectedRev);
+      assert.equal(incT?.rev, expectedRev);
+      assert.equal(itemRev(docInc, 'e-replace', 't'), expectedRev);
+      assert.equal(itemRev(docFull, 'e-replace', 't'), expectedRev);
+      assert.equal(incSib?.rev, 1);
+      if (prevIncSibRef) {
+        assert.equal(incSib, prevIncSibRef);
+      }
+      prevIncSibRef = incSib;
+
+      // No-edit repeat read must NOT advance revision
+      const incRepeat = projectSession(docInc, 'live');
+      assert.equal(incRepeat.entries[0].rev, expectedRev);
+      assert.equal(incRepeat.entries[0].items[0], incT);
+
+      const clientDetail = await fixtureRev.runtime.itemDetail({
+        sessionId: 's1',
+        entryId: 'e-replace',
+        itemId: 't',
+      });
+      assert.deepEqual(clientDetail.rawOutput, { val: expectedVal });
+      assert.equal(clientDetail.rev, expectedRev);
+    };
+
+    await checkStep(0, 1);
+
+    // Step 1: In-place edit `rawOutput` -> `{ val: 1 }`
+    {
+      const before = fixtureRev.server.version();
+      const entry = fixtureRev.server.getList('history').get(0);
+      const items = entry.get('items');
+      items.get(0).set('rawOutput', { val: 1 });
+      fixtureRev.server.commit();
+      syncReplicaDocs(before);
+      await fixtureRev.pushUpdate();
+      await checkStep(1, 2);
+    }
+
+    // Steps 2..5: 4 consecutive physical `LoroMap` container replacements (`val = 2, 3, 4, 5`)
+    for (const val of [2, 3, 4, 5]) {
+      const before = fixtureRev.server.version();
+      const entry = fixtureRev.server.getList('history').get(0);
+      const items = entry.get('items');
+      items.delete(0, 1);
+      const nextMap = items.insertContainer(0, new LoroMap());
+      nextMap.set('type', 'tool_call');
+      nextMap.set('toolCallId', 't');
+      nextMap.set('toolName', 'Read');
+      nextMap.set('status', 'completed');
+      nextMap.set('rawOutput', { val });
+      fixtureRev.server.commit();
+      syncReplicaDocs(before);
+      await fixtureRev.pushUpdate();
+      await checkStep(val, val + 1);
+    }
+  } finally {
+    await fixtureRev.close();
+  }
+
+  // 2. I05 & I06: 5-layer Codex string / LoroText `arguments`, and non-Codex object `argumentsJson`
+  let fiveLayer = { parts: ['public'] };
+  for (let i = 0; i < 5; i += 1) {
+    fiveLayer = { arguments: fiveLayer };
+  }
+  const docSay = new LoroDoc();
+  {
+    const h = docSay.getList('history');
+    const e = h.pushContainer(new LoroMap());
+    e.set('id', 'a-say-edge');
+    e.set('role', 'assistant');
+    e.set('status', 'streaming');
+    e.set('finished', false);
+    const items = e.setContainer('items', new LoroList());
+
+    // I05a: Codex plain string `arguments` with 5 layers
+    const cStr = items.pushContainer(new LoroMap());
+    cStr.set('type', 'tool_call');
+    cStr.set('toolCallId', 'c-codex-5str');
+    cStr.set('status', 'in_progress');
+    cStr.set('rawInput', {
+      server: 'lody',
+      tool: 'lody_pa_say',
+      arguments: JSON.stringify(fiveLayer),
+    });
+
+    // I05b: Codex `LoroText` `arguments` with 5 layers
+    const cTxt = items.pushContainer(new LoroMap());
+    cTxt.set('type', 'tool_call');
+    cTxt.set('toolCallId', 'c-codex-5txt');
+    cTxt.set('status', 'in_progress');
+    const cTxtIn = cTxt.setContainer('rawInput', new LoroMap());
+    cTxtIn.set('server', 'lody');
+    cTxtIn.set('tool', 'lody_pa_say');
+    const argsTxt = cTxtIn.setContainer('arguments', new LoroText());
+    argsTxt.insert(0, JSON.stringify(fiveLayer));
+
+    // I06a: Non-Codex object `argumentsJson` must NOT preempt valid `arguments`
+    const nonCodexBoth = items.pushContainer(new LoroMap());
+    nonCodexBoth.set('type', 'tool_call');
+    nonCodexBoth.set('toolCallId', 'c-obj-argsjson-both');
+    nonCodexBoth.set('toolName', 'lody_pa_say');
+    nonCodexBoth.set('status', 'in_progress');
+    nonCodexBoth.set('rawInput', {
+      argumentsJson: { parts: ['hidden'] },
+      arguments: { parts: ['real'] },
+    });
+
+    // I06b: Non-Codex object `argumentsJson` alone must NOT emit speech
+    const nonCodexOnly = items.pushContainer(new LoroMap());
+    nonCodexOnly.set('type', 'tool_call');
+    nonCodexOnly.set('toolCallId', 'c-obj-argsjson-only');
+    nonCodexOnly.set('toolName', 'lody_pa_say');
+    nonCodexOnly.set('status', 'in_progress');
+    nonCodexOnly.set('rawInput', {
+      argumentsJson: { parts: ['hidden'] },
+    });
+
+    // I06c: Non-Codex `LoroText` `argumentsJson` IS a string on the wire and MUST emit speech
+    const nonCodexLoroText = items.pushContainer(new LoroMap());
+    nonCodexLoroText.set('type', 'tool_call');
+    nonCodexLoroText.set('toolCallId', 'c-txt-argsjson');
+    nonCodexLoroText.set('toolName', 'lody_pa_say');
+    nonCodexLoroText.set('status', 'in_progress');
+    const ncIn = nonCodexLoroText.setContainer('rawInput', new LoroMap());
+    const ncAj = ncIn.setContainer('argumentsJson', new LoroText());
+    ncAj.insert(0, '{"parts":["from_lorotext"]}');
+
+    // 3. I07 + I08 + S05: Multi-target failed delegation, single-trim internal whitespace detail,
+    // and legacy stringified Codex delegation envelope
+    const multiFailed = items.pushContainer(new LoroMap());
+    multiFailed.set('type', 'tool_call');
+    multiFailed.set('toolCallId', 'd-multi-failed');
+    multiFailed.set('toolName', 'lody_session_chat');
+    multiFailed.set('status', 'failed');
+    multiFailed.set('rawOutput', {
+      results: [
+        { sessionId: 'a', status: 'completed' },
+        { sessionId: 'b', status: 'running' },
+        { sessionId: 'c', status: 'failed' },
+      ],
+    });
+
+    const internalSpaces = items.pushContainer(new LoroMap());
+    internalSpaces.set('type', 'tool_call');
+    internalSpaces.set('toolCallId', 'd-spaces');
+    internalSpaces.set('toolName', 'lody_session_chat');
+    internalSpaces.set('status', 'completed');
+    internalSpaces.set('rawInput', {
+      prompt: `A${' '.repeat(50)}B${' '.repeat(500)}C`,
+    });
+    internalSpaces.set('rawOutput', {
+      sessionId: 'real',
+      reply: `A${' '.repeat(512)}B`,
+    });
+
+    const stringifiedCodexDeleg = items.pushContainer(new LoroMap());
+    stringifiedCodexDeleg.set('type', 'tool_call');
+    stringifiedCodexDeleg.set('toolCallId', 'd-str-codex');
+    stringifiedCodexDeleg.set('toolName', 'lody_session_chat');
+    stringifiedCodexDeleg.set('status', 'in_progress');
+    stringifiedCodexDeleg.set(
+      'rawInput',
+      JSON.stringify({
+        server: 'lody',
+        tool: 'lody_session_chat',
+        sessionId: 'outer',
+        operationId: 'op',
+        title: 'leak',
+        arguments: '{',
+      }),
+    );
+
+    // 4. I09 + I10: Complete lone high/low surrogate JSON escapes + worktree_script 8,000-unit boundary
+    const loneHigh = items.pushContainer(new LoroMap());
+    loneHigh.set('type', 'tool_call');
+    loneHigh.set('toolCallId', 'c-lone-high');
+    loneHigh.set('toolName', 'lody_pa_say');
+    loneHigh.set('status', 'in_progress');
+    loneHigh.set('rawInput', { arguments: '{"parts":["a\\ud83d"]}' });
+
+    const loneLow = items.pushContainer(new LoroMap());
+    loneLow.set('type', 'tool_call');
+    loneLow.set('toolCallId', 'c-lone-low');
+    loneLow.set('toolName', 'lody_pa_say');
+    loneLow.set('status', 'in_progress');
+    loneLow.set('rawInput', { arguments: '{"parts":["a\\udca0"]}' });
+
+    const worktreeItem = items.pushContainer(new LoroMap());
+    worktreeItem.set('type', 'worktree_script');
+    worktreeItem.set('phase', 'setup');
+    worktreeItem.set('status', 'completed');
+    worktreeItem.set('steps', [
+      {
+        command: 'echo hi',
+        status: 'completed',
+        output: `🙂${'q'.repeat(7_999)}`,
+      },
+    ]);
+
+    docSay.commit();
+  }
+
+  const docSayFull = new LoroDoc();
+  docSayFull.import(docSay.export({ mode: 'snapshot' }));
+  const incSay = projectSession(docSay, 'live');
+  const fullSay = projectSessionFull(docSayFull, 'live');
+  assert.deepEqual(incSay.entries, fullSay.entries);
+
+  const byId = new Map(incSay.entries[0].items.map((it) => [it.itemId, it]));
+  assert.deepEqual(byId.get('c-codex-5str')?.paSay?.parts, ['public']);
+  assert.deepEqual(byId.get('c-codex-5txt')?.paSay?.parts, ['public']);
+  assert.deepEqual(byId.get('c-obj-argsjson-both')?.paSay?.parts, ['real']);
+  assert.equal(byId.get('c-obj-argsjson-only')?.paSay, undefined);
+  assert.deepEqual(byId.get('c-txt-argsjson')?.paSay?.parts, ['from_lorotext']);
+
+  assert.deepEqual(
+    byId
+      .get('d-multi-failed')
+      ?.paDelegationCards?.map((c) => [c.sessionId, c.status]),
+    [
+      ['a', 'succeeded'],
+      ['b', 'running'],
+      ['c', 'failed'],
+    ],
+  );
+
+  const spacedCard = byId.get('d-spaces')?.paDelegationCards?.[0];
+  assert.equal(spacedCard?.detail, `A${' '.repeat(512)}B`);
+  assert.equal(spacedCard?.detail?.length, 514);
+  assert.equal(spacedCard?.title, `A${' '.repeat(50)}B`);
+  assert.equal(spacedCard?.title?.length, 52);
+
+  assert.equal(byId.get('d-str-codex')?.paDelegationCards, undefined);
+
+  assert.equal(byId.get('c-lone-high')?.paSay?.parts[0]?.isWellFormed(), true);
+  assert.equal(byId.get('c-lone-high')?.paSay?.parts[0], 'a\ufffd');
+  assert.equal(byId.get('c-lone-low')?.paSay?.parts[0]?.isWellFormed(), true);
+  assert.equal(byId.get('c-lone-low')?.paSay?.parts[0], 'a\ufffd');
+
+  // Verify incomplete trailing `\ud83d` at streaming EOF still holds back cleanly without `\ufffd`
+  assert.deepEqual(parseStreamingPaSayInput('{"parts":["a\\ud83d'), {
+    parts: ['a'],
+  });
+  assert.deepEqual(parseStreamingPaSayInput('{"parts":["a\\ud83d\\ude42"]}'), {
+    parts: ['a🙂'],
+  });
+
+  // Authoritative lone surrogates in `_meta.lody.paSay` / `replyTo` / `react` are also sanitized
+  const authSanitized = extractPaSayFromToolItem({
+    toolCallId: 'c-auth-lone',
+    toolName: 'lody_pa_say',
+    status: 'completed',
+    _meta: {
+      lody: {
+        paSay: {
+          spokeId: 'sp_\ud83d',
+          parts: ['hello_\udca0'],
+          replyTo: 'u_\ud83d',
+          react: '\ud83d',
+        },
+      },
+    },
+  });
+  assert.ok(authSanitized);
+  assert.equal(authSanitized.spokeId.isWellFormed(), true);
+  assert.equal(authSanitized.parts[0].isWellFormed(), true);
+  assert.equal(authSanitized.replyTo?.isWellFormed(), true);
+  assert.equal(authSanitized.react?.isWellFormed(), true);
+
+  // I10: `worktree_script` 8,000-unit boundary never leaves a lone low surrogate
+  const wtItem = incSay.entries[0].items.find(
+    (it) => it.type === 'worktree_script',
+  );
+  assert.ok(wtItem);
+  assert.equal(wtItem.steps[0].output.isWellFormed(), true);
+  assert.equal(wtItem.steps[0].output, 'q'.repeat(7_999));
+  assert.equal(JSON.stringify(incSay).isWellFormed(), true);
+
+  // 5. I11: Legacy agent-forwarded `Source Session` title uses 48 UTF-16 units (matching `@lody/shared`)
+  const legacyWake = classifyPaUserTurn({
+    id: 'u-legacy-agent',
+    role: 'user',
+    items: [
+      {
+        type: 'text',
+        text: `[Lody] This message was sent by another agent\nSource Session: "${'🙂'.repeat(32)}"`,
+      },
+    ],
+  });
+  assert.equal(legacyWake.kind, 'system_wake');
+  assert.equal(legacyWake.label.length, 48);
+  assert.equal(legacyWake.label, '🙂'.repeat(24));
+  assert.equal(legacyWake.label.isWellFormed(), true);
+
+  const legacyWakeOdd = classifyPaUserTurn({
+    id: 'u-legacy-agent-odd',
+    role: 'user',
+    items: [
+      {
+        type: 'text',
+        text: `[Lody] This message was sent by another agent\nSource Session: "x${'🙂'.repeat(32)}"`,
+      },
+    ],
+  });
+  assert.equal(legacyWakeOdd.kind, 'system_wake');
+  assert.equal(legacyWakeOdd.label.length, 47);
+  assert.equal(legacyWakeOdd.label.isWellFormed(), true);
+
+  // 6. I12: `normalizeWorkspaceHebi8PaSetting` post-slice trim on `avatar` + strict `legacyBoardsMode`
+  const trailingSpaceAvatar = normalizeWorkspaceHebi8PaSetting({
+    v: 1,
+    paSessionId: 'p',
+    hostMachineId: 'h',
+    legacyBoardsMode: 'readonly',
+    messageStyle: 'telegram',
+    avatar: `${'🙂'.repeat(255)}x y`,
+  });
+  assert.ok(trailingSpaceAvatar);
+  assert.equal(trailingSpaceAvatar.avatar.length, 511);
+  assert.equal(trailingSpaceAvatar.avatar, `${'🙂'.repeat(255)}x`);
+  assert.equal(trailingSpaceAvatar.avatar.isWellFormed(), true);
+
+  assert.equal(
+    normalizeWorkspaceHebi8PaSetting({
+      v: 1,
+      paSessionId: 'p',
+      hostMachineId: 'h',
+      legacyBoardsMode: 'invalid_mode',
+    }),
+    null,
+  );
 });

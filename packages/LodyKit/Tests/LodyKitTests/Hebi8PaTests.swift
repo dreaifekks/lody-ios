@@ -1,3 +1,4 @@
+import LodyCore
 import XCTest
 @testable import LodyKit
 
@@ -1737,18 +1738,60 @@ final class Hebi8PaTests: XCTestCase {
       XCTAssertFalse(renderedRows.contains { $0.itemID == "hidden-thought" })
       XCTAssertFalse(renderedRows.contains { $0.itemID == "hidden-think-tool" })
 
-      let thinkPermRow = try XCTUnwrap(renderedRows.first { $0.itemID == "c-think-perm" })
-      XCTAssertEqual(thinkPermRow.kind, "tool_call")
-      XCTAssertTrue(thinkPermRow.attention)
-      XCTAssertTrue(thinkPermRow.actionable)
+      if paEnabled {
+        let thinkPermRow = try XCTUnwrap(renderedRows.first { $0.itemID == "c-think-perm" })
+        XCTAssertEqual(thinkPermRow.kind, "tool_call")
+        XCTAssertTrue(thinkPermRow.attention)
+        XCTAssertTrue(thinkPermRow.actionable)
 
-      let durPermRow = try XCTUnwrap(renderedRows.first { $0.entryID == "__live_status__" && $0.itemID == "duration" })
-      XCTAssertEqual(durPermRow.kind, "tool_call")
-      XCTAssertTrue(durPermRow.attention)
+        let durPermRow = try XCTUnwrap(renderedRows.first { $0.entryID == "__live_status__" && $0.itemID == "duration" })
+        XCTAssertEqual(durPermRow.kind, "tool_call")
+        XCTAssertTrue(durPermRow.attention)
 
-      let liveBannerRow = try XCTUnwrap(renderedRows.first { $0.kind == "duration" && $0.text == "Reconnecting stream..." })
-      XCTAssertNotEqual(liveBannerRow.id, durPermRow.id)
-      XCTAssertNotEqual(liveBannerRow.entryID, "__live_status__")
+        let liveBannerRow = try XCTUnwrap(renderedRows.first { $0.kind == "duration" && $0.text == "Reconnecting stream..." })
+        XCTAssertNotEqual(liveBannerRow.id, durPermRow.id)
+        XCTAssertNotEqual(liveBannerRow.entryID, "__live_status__")
+      } else {
+        let summaryRow = try XCTUnwrap(renderedRows.first { $0.entryID == "__live_status__" && $0.kind == "summary" })
+        XCTAssertEqual(summaryRow.id, "__live_status__:process")
+        XCTAssertEqual(summaryRow.processStartID, "duration")
+        XCTAssertTrue(summaryRow.attention)
+        XCTAssertTrue(summaryRow.actionable)
+
+        let turnDurationRow = try XCTUnwrap(renderedRows.first { $0.id == "__live_status__:duration" })
+        let liveBannerRow = try XCTUnwrap(renderedRows.first { $0.kind == "duration" && $0.text == "Reconnecting stream..." })
+        XCTAssertNotEqual(liveBannerRow.id, turnDurationRow.id)
+        XCTAssertNotEqual(liveBannerRow.entryID, "__live_status__")
+
+        // Verify the ordinary-chat process sheet started from `summaryRow.processStartID` surfaces
+        // both pending tools (`duration` and `c-think-perm`) while keeping passive thoughts hidden.
+        let processChat = LodyChatView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        processChat.showsThoughts = false
+        processChat.paConfig = ChatPaConfig(enabled: false, style: "lody")
+        processChat.processEntryID = "__live_status__"
+        processChat.processStartID = summaryRow.processStartID
+        processChat.preparedEntries = try PreparedChatEntries(jsonString)
+        processChat.setEntries(jsonString, animate: false)
+        processChat.scheduleUpdate()
+        await settle(processChat)
+
+        XCTAssertNil(processChat.displayError)
+        let processIDs = processChat.dataSource.snapshot().itemIdentifiers
+        XCTAssertEqual(Set(processIDs).count, processIDs.count)
+        let processRows = processIDs.compactMap { processChat.rows[$0] }
+        XCTAssertFalse(processRows.contains { $0.itemID == "hidden-thought" })
+        XCTAssertFalse(processRows.contains { $0.itemID == "hidden-think-tool" })
+
+        let procDurPerm = try XCTUnwrap(processRows.first { $0.itemID == "duration" })
+        XCTAssertEqual(procDurPerm.kind, "tool_call")
+        XCTAssertTrue(procDurPerm.attention)
+        XCTAssertTrue(procDurPerm.actionable)
+
+        let procThinkPerm = try XCTUnwrap(processRows.first { $0.itemID == "c-think-perm" })
+        XCTAssertEqual(procThinkPerm.kind, "tool_call")
+        XCTAssertTrue(procThinkPerm.attention)
+        XCTAssertTrue(procThinkPerm.actionable)
+      }
     }
 
     // 3. H14: Mixed `operation_completion_batch` card orders (`[reply, created]` and `[created, reply, created]`)
@@ -1800,7 +1843,8 @@ final class Hebi8PaTests: XCTestCase {
     )
     XCTAssertEqual(Set(visMixed2.map(\.id)).count, visMixed2.count)
 
-    // 4. S01: Exact `paBubble?.targetId` priority over earlier `duration` row sharing `entryID == targetId`
+    // 4. S01: Production `LodyChatView.resolvePaScrollTargetRow` gives exact `paBubble?.targetId`
+    // priority over an earlier `duration` row sharing `entryID == targetId`.
     let scrollEntries = try decodeEntries([
       [
         "id": "a-scroll",
@@ -1819,10 +1863,139 @@ final class Hebi8PaTests: XCTestCase {
     let scrollProj = PaTranscript.project(entries: scrollEntries, config: config, now: 1_765_447_215_000.0)
     XCTAssertEqual(scrollProj.rows.first?.kind, "duration")
     XCTAssertEqual(scrollProj.rows.first?.entryID, "a-scroll")
-    let exactMatch = scrollProj.rows.first(where: { $0.paBubble?.targetId == "a-scroll" })
-      ?? scrollProj.rows.first(where: { $0.entryID == "a-scroll" })
+    let exactMatch = LodyChatView.resolvePaScrollTargetRow(in: scrollProj.rows, targetId: "a-scroll")
     XCTAssertEqual(exactMatch?.kind, "pa_bubble")
     XCTAssertEqual(exactMatch?.text, "Fallback target bubble")
+
+    // 4b. S02 (overlay collision): `pendingSend` attachments, bubble, and delivery rows avoid colliding
+    // with existing projected tool rows (`pending:id:attachments`, `pending:id:user`, `pending:id:delivery`,
+    // `pending:id:delivery#overlay:1`) while keeping `liveStatusLabel` wired to the rekeyed delivery row.
+    let pendingCollisionAssistant: [String: Any] = [
+      "id": "pending",
+      "role": "assistant",
+      "status": "completed",
+      "finished": true,
+      "timestamp": "2025-12-11T10:00:00.000Z",
+      "startedAt": 1_765_447_200_000.0,
+      "endedAt": 1_765_447_201_000.0,
+      "items": [
+        [
+          "itemId": "id:attachments",
+          "type": "tool_call",
+          "toolName": "Bash",
+          "kind": "execute",
+          "title": "Tool attachments collision",
+          "status": "pending",
+          "permission": [
+            "requestId": "req-att",
+            "pending": true,
+            "options": [["optionId": "yes", "name": "Allow", "kind": "allow_once"]],
+          ],
+        ],
+        [
+          "itemId": "id:user",
+          "type": "tool_call",
+          "toolName": "Bash",
+          "kind": "execute",
+          "title": "Tool user collision",
+          "status": "pending",
+          "permission": [
+            "requestId": "req-usr",
+            "pending": true,
+            "options": [["optionId": "yes", "name": "Allow", "kind": "allow_once"]],
+          ],
+        ],
+        [
+          "itemId": "id:delivery",
+          "type": "tool_call",
+          "toolName": "Bash",
+          "kind": "execute",
+          "title": "Tool delivery collision",
+          "status": "pending",
+          "permission": [
+            "requestId": "req-del-0",
+            "pending": true,
+            "options": [["optionId": "yes", "name": "Allow", "kind": "allow_once"]],
+          ],
+        ],
+        [
+          "itemId": "id:delivery#overlay:1",
+          "type": "tool_call",
+          "toolName": "Bash",
+          "kind": "execute",
+          "title": "Tool delivery overlay-1 collision",
+          "status": "pending",
+          "permission": [
+            "requestId": "req-del-1",
+            "pending": true,
+            "options": [["optionId": "yes", "name": "Allow", "kind": "allow_once"]],
+          ],
+        ],
+      ],
+    ]
+    let pendingCollisionData = try JSONSerialization.data(withJSONObject: [pendingCollisionAssistant])
+    let pendingCollisionJSON = try XCTUnwrap(String(data: pendingCollisionData, encoding: .utf8))
+    let overlayChat = LodyChatView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+    overlayChat.paConfig = config
+    overlayChat.pendingSend = ChatPendingSend(
+      id: "pending:id",
+      text: "Optimistic pending text",
+      attachments: [
+        ChatPendingSend.Attachment(
+          id: "att-1",
+          name: "photo.png",
+          uri: "file:///tmp/photo.png",
+          kind: "image"
+        ),
+      ],
+      status: "Uploading",
+      startedAt: 1_765_447_205_000.0,
+      reconnect: true,
+      phase: "uploaded"
+    )
+    overlayChat.liveStatusLabel = "Reconnecting pending stream..."
+    overlayChat.preparedEntries = try PreparedChatEntries(pendingCollisionJSON)
+    overlayChat.setEntries(pendingCollisionJSON, animate: false)
+    overlayChat.scheduleUpdate()
+    await settle(overlayChat)
+
+    XCTAssertNil(overlayChat.displayError)
+    let overlayIDs = overlayChat.dataSource.snapshot().itemIdentifiers
+    XCTAssertEqual(Set(overlayIDs).count, overlayIDs.count)
+    let overlayRows = overlayIDs.compactMap { overlayChat.rows[$0] }
+    for expectedToolID in ["id:attachments", "id:user", "id:delivery", "id:delivery#overlay:1"] {
+      let toolRow = try XCTUnwrap(overlayRows.first { $0.entryID == "pending" && $0.itemID == expectedToolID })
+      XCTAssertEqual(toolRow.id, "pending:\(expectedToolID)")
+      XCTAssertEqual(toolRow.kind, "tool_call")
+      XCTAssertTrue(toolRow.attention)
+    }
+    let rekeyedDelivery = try XCTUnwrap(overlayRows.first { $0.kind == "delivery" && $0.entryID == "pending:id" })
+    XCTAssertEqual(rekeyedDelivery.id, "pending:id:delivery#overlay:2")
+    XCTAssertEqual(rekeyedDelivery.text, "Reconnecting pending stream...")
+    let rekeyedBubble = try XCTUnwrap(overlayRows.first { $0.kind == "pa_bubble" && $0.entryID == "pending:id" })
+    XCTAssertEqual(rekeyedBubble.id, "pending:id:user#overlay:1")
+
+    // Once authoritative user entry `"pending:id"` lands, optimistic bubble does not duplicate it.
+    let landedUserEntry: [String: Any] = [
+      "id": "pending:id",
+      "role": "user",
+      "status": "completed",
+      "finished": true,
+      "timestamp": "2025-12-11T10:00:05.000Z",
+      "paDelivery": "delivered",
+      "items": [["itemId": "u-txt", "type": "text", "text": "Optimistic pending text"]],
+    ]
+    let landedData = try JSONSerialization.data(withJSONObject: [pendingCollisionAssistant, landedUserEntry])
+    let landedJSON = try XCTUnwrap(String(data: landedData, encoding: .utf8))
+    overlayChat.preparedEntries = try PreparedChatEntries(landedJSON)
+    overlayChat.setEntries(landedJSON, animate: false)
+    overlayChat.scheduleUpdate()
+    await settle(overlayChat)
+    XCTAssertNil(overlayChat.displayError)
+    let landedSnapshotIDs = overlayChat.dataSource.snapshot().itemIdentifiers
+    XCTAssertEqual(Set(landedSnapshotIDs).count, landedSnapshotIDs.count)
+    let landedRows = landedSnapshotIDs.compactMap { overlayChat.rows[$0] }
+    XCTAssertEqual(landedRows.filter { $0.kind == "pa_bubble" && $0.entryID == "pending:id" }.count, 1)
 
     // 5. S02: Full 55-field `ChatRow.withID` round-trip invariance via synthesized `Equatable`
     var fullRow = ChatRow(id: "orig-id", entryID: "entry-55", kind: "pa_bubble", text: "Non-default text")
@@ -1883,7 +2056,11 @@ final class Hebi8PaTests: XCTestCase {
     fullRow.proposal = ChatProposal(kind: "agent_role", action: "create", roleId: "r-1", requesterUserId: "u-1")
     fullRow.proposalDecidable = true
     fullRow.proposalState = ChatProposalState(pending: true, message: "Saving")
-    fullRow.proposalInspection = try XCTUnwrap(SessionPreviewController.inspection("edit-pending"))
+    fullRow.proposalInspection = RuntimeContract.InspectProposalResult(
+      state: .ready,
+      isOwner: true,
+      timeZone: "UTC"
+    )
     fullRow.operationCurrent = true
     fullRow.operationPeers = [
       ChatOperationPeer(

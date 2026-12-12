@@ -237,7 +237,8 @@ struct ChatOperationCard: Decodable, Equatable {
     return String(localized: String.LocalizationValue(prefix + status), bundle: .lody)
   }
   var opening: String {
-    (detail ?? reply ?? "").split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    let collapsed = (detail ?? reply ?? "").split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    return collapsed.count > 240 ? String(collapsed.prefix(240)) : collapsed
   }
 }
 

@@ -5289,37 +5289,137 @@ function unsentKeyTargetsEntry(unsentKey: string, entryId: string): boolean {
   return parsePendingNoticeEntryId(unsentKey) === entryId;
 }
 
+function readPlainNoticeMetaRecord(rawMeta: unknown): Record<string, unknown> {
+  if (rawMeta instanceof LoroMap) {
+    return rawMeta.toJSON() as Record<string, unknown>;
+  }
+  if (rawMeta && typeof rawMeta === 'object' && !Array.isArray(rawMeta)) {
+    return rawMeta as Record<string, unknown>;
+  }
+  return {};
+}
+
+function reconcileUnsentEntryStateOnDoc(
+  state: SessionState,
+  entryId: string,
+  options: { markMissingAsNotOnServer: boolean },
+): boolean {
+  let changed = false;
+  for (const [k, pending] of [...state.unsent.entries()]) {
+    if (!unsentKeyTargetsEntry(k, entryId)) continue;
+    let parsed: unknown;
+    if (k.startsWith('[')) {
+      try {
+        parsed = JSON.parse(k);
+      } catch {
+        continue;
+      }
+    }
+    if (
+      Array.isArray(parsed) &&
+      parsed[0] === 'perm' &&
+      typeof parsed[1] === 'string' &&
+      typeof parsed[2] === 'string' &&
+      typeof parsed[3] === 'string'
+    ) {
+      const [, eId, itemId, reqId] = parsed;
+      const located = locateDocItem(state.doc, eId, itemId);
+      const reqRaw = located?.item.get('permissionRequest');
+      const req: any =
+        reqRaw instanceof LoroMap ? reqRaw.toJSON() : (reqRaw ?? undefined);
+      if (!located || !req || req.requestId !== reqId || req.outcome != null) {
+        state.unsent.delete(k);
+        changed = true;
+      } else if (options.markMissingAsNotOnServer) {
+        pending.ackUncertain = false;
+      }
+      continue;
+    }
+    if (
+      Array.isArray(parsed) &&
+      parsed[0] === 'notice' &&
+      typeof parsed[1] === 'string' &&
+      typeof parsed[2] === 'string'
+    ) {
+      const [, eId, itemId] = parsed;
+      const located = locateDocItem(state.doc, eId, itemId);
+      if (!located || scalar(located.item.get('type')) !== 'system_notice') {
+        state.unsent.delete(k);
+        changed = true;
+        continue;
+      }
+      const currentMeta = readPlainNoticeMetaRecord(located.item.get('meta'));
+      const applied = Object.entries(pending.outcome).every(
+        ([field, val]) => currentMeta[field] === val,
+      );
+      if (applied) {
+        state.unsent.delete(k);
+        changed = true;
+      } else if (options.markMissingAsNotOnServer) {
+        pending.ackUncertain = false;
+      }
+    }
+  }
+  return changed;
+}
+
 async function syncAtomicUnsentFromRemoteIfNeeded(
   state: SessionState,
   entryId: string,
   currentKey: string,
+  canReuseIdenticalCachedFrame: boolean,
 ): Promise<void> {
-  let needsRemoteCheck = false;
+  reconcileUnsentEntryStateOnDoc(state, entryId, {
+    markMissingAsNotOnServer: false,
+  });
+  let needsRemoteDisambiguation = false;
   for (const [k, pending] of state.unsent) {
-    if (!pending.atomicAncestor || !unsentKeyTargetsEntry(k, entryId)) continue;
-    if (k !== currentKey || pending.baseVersion !== docVersionKey(state.doc)) {
-      needsRemoteCheck = true;
-      break;
+    if (
+      !pending.atomicAncestor ||
+      pending.ackUncertain === false ||
+      !unsentKeyTargetsEntry(k, entryId)
+    ) {
+      continue;
     }
+    if (canReuseIdenticalCachedFrame && k === currentKey) {
+      continue;
+    }
+    needsRemoteDisambiguation = true;
+    break;
   }
-  if (!needsRemoteCheck) return;
+  if (!needsRemoteDisambiguation) return;
+
+  let remote: LoroDoc;
   try {
-    const remote = await syncRemoteSessionDoc(
-      state,
-      state.controller.signal,
-      () => {
-        if (sessions.get(state.id) !== state || !targetIsCurrent(state)) {
-          throw new Error('session_not_ready');
-        }
-      },
-    );
-    try {
-      mergeConfirmedRemote(state, remote);
-    } finally {
-      remote.free();
+    remote = await syncRemoteSessionDoc(state, state.controller.signal, () => {
+      if (sessions.get(state.id) !== state || !targetIsCurrent(state)) {
+        throw new Error('session_not_ready');
+      }
+    });
+  } catch (error) {
+    if (
+      sessions.get(state.id) !== state ||
+      !targetIsCurrent(state) ||
+      (error instanceof Error && error.message === 'session_not_ready')
+    ) {
+      throw new Error('session_not_ready');
     }
-  } catch {
-    // If offline during retry, local `state.doc` already holds all locally confirmed updates.
+    throw new Error('upload_failed');
+  }
+  try {
+    mergeConfirmedRemote(state, remote);
+  } finally {
+    remote.free();
+  }
+  if (sessions.get(state.id) !== state || !targetIsCurrent(state)) {
+    throw new Error('session_not_ready');
+  }
+  const pruned = reconcileUnsentEntryStateOnDoc(state, entryId, {
+    markMissingAsNotOnServer: true,
+  });
+  if (pruned) {
+    persistSessionDocIfManaged(state);
+    if (active === state) scheduleEmit(state, 'live');
   }
 }
 
@@ -5928,7 +6028,25 @@ export async function respondPermission(args: {
     }> => {
       const releaseDoc = holdDoc(state);
       try {
-        await syncAtomicUnsentFromRemoteIfNeeded(state, args.entryId, key);
+        if (sessions.get(state.id) !== state || !targetIsCurrent(state)) {
+          throw new Error('session_not_ready');
+        }
+        const initialCached = state.unsent.get(key);
+        const canReuseInitialFrame = Boolean(
+          initialCached &&
+          samePermissionOutcome(initialCached.outcome, outcome) &&
+          (!initialCached.atomicAncestor ||
+            initialCached.baseVersion === docVersionKey(state.doc)),
+        );
+        await syncAtomicUnsentFromRemoteIfNeeded(
+          state,
+          args.entryId,
+          key,
+          canReuseInitialFrame,
+        );
+        if (sessions.get(state.id) !== state || !targetIsCurrent(state)) {
+          throw new Error('session_not_ready');
+        }
         const liveItem = locateEntryAndItem(args.entryId, args.itemId)?.item;
         const liveReqRaw = liveItem?.get('permissionRequest');
         const liveReq: any =
@@ -6023,14 +6141,14 @@ export async function respondPermission(args: {
           throw error;
         }
         if (!result.ok) {
-          // Explicit server rejection: frame was not applied. Record `ackUncertain: false`
-          // and `baseVersion` so if a sibling modifies an atomic ancestor before retry, retry re-stages.
+          // `append` can return `!result.ok` on timeouts or lost ACKs where the server
+          // already applied the frame; keep `ackUncertain: true` until a remote sync disambiguates.
           state.unsent.set(key, {
             update,
             outcome,
             baseVersion,
             atomicAncestor,
-            ackUncertain: false,
+            ackUncertain: true,
           });
           throw new Error('upload_failed');
         }
@@ -6241,6 +6359,42 @@ export async function writeNoticeMeta(
         }
         const releaseDoc = holdDoc(state);
         try {
+          const initialCached = state.unsent.get(key);
+          const canReuseInitialFrame = Boolean(
+            initialCached &&
+            JSON.stringify(initialCached.outcome) ===
+              JSON.stringify(args.patch) &&
+            (!initialCached.atomicAncestor ||
+              initialCached.baseVersion === docVersionKey(state.doc)),
+          );
+          await syncAtomicUnsentFromRemoteIfNeeded(
+            state,
+            args.entryId,
+            key,
+            canReuseInitialFrame,
+          );
+          if (sessions.get(state.id) !== state || !targetIsCurrent(state)) {
+            throw new Error('session_not_ready');
+          }
+          const liveItem = locateItem(args.entryId, args.itemId);
+          if (
+            !liveItem ||
+            scalar(liveItem.get('type')) !== 'system_notice' ||
+            scalar(liveItem.get('name')) !== args.name
+          ) {
+            state.unsent.delete(key);
+            throw new Error('proposal_unavailable');
+          }
+          const liveMeta = readPlainNoticeMetaRecord(liveItem.get('meta'));
+          const alreadyApplied = Object.entries(args.patch).every(
+            ([field, value]) => liveMeta[field] === value,
+          );
+          if (alreadyApplied) {
+            state.unsent.delete(key);
+            if (active === state) scheduleEmit(state, 'live');
+            return;
+          }
+
           let update: Uint8Array;
           let baseVersion: string;
           let atomicAncestor: boolean;
@@ -6266,16 +6420,17 @@ export async function writeNoticeMeta(
                 args.entryId,
                 args.itemId,
               );
-              if (!stagedLocated) throw new Error('proposal_unavailable');
+              if (
+                !stagedLocated ||
+                scalar(stagedLocated.item.get('type')) !== 'system_notice' ||
+                scalar(stagedLocated.item.get('name')) !== args.name
+              ) {
+                throw new Error('proposal_unavailable');
+              }
               atomicAncestor = stagedLocated.atomicAncestor;
               const stagedItem = stagedLocated.item;
               const stagedMeta = stagedItem.get('meta');
-              let stagedCurrent: Record<string, unknown> = {};
-              if (stagedMeta instanceof LoroMap) {
-                stagedCurrent = stagedMeta.toJSON() as Record<string, unknown>;
-              } else if (stagedMeta && typeof stagedMeta === 'object') {
-                stagedCurrent = stagedMeta as Record<string, unknown>;
-              }
+              const stagedCurrent = readPlainNoticeMetaRecord(stagedMeta);
               if (stagedMeta instanceof LoroMap)
                 for (const [field, value] of Object.entries(args.patch))
                   stagedMeta.set(field, value);
@@ -6293,23 +6448,52 @@ export async function writeNoticeMeta(
             atomicAncestor,
             ackUncertain: true,
           });
-          const result = await state.client.append({
-            part: {
-              contentType: 'application/octet-stream',
-              body: encodeFrame(update),
-            },
-          });
+          let result: Awaited<ReturnType<typeof state.client.append>>;
+          try {
+            result = await state.client.append({
+              part: {
+                contentType: 'application/octet-stream',
+                body: encodeFrame(update),
+              },
+            });
+          } catch (error) {
+            state.unsent.set(key, {
+              update,
+              outcome: args.patch,
+              baseVersion,
+              atomicAncestor,
+              ackUncertain: true,
+            });
+            throw error;
+          }
           if (!result.ok) {
             state.unsent.set(key, {
               update,
               outcome: args.patch,
               baseVersion,
               atomicAncestor,
-              ackUncertain: false,
+              ackUncertain: true,
             });
             throw new Error('upload_failed');
           }
           state.doc.import(update);
+          const mergedItem = locateItem(args.entryId, args.itemId);
+          if (
+            !mergedItem ||
+            scalar(mergedItem.get('type')) !== 'system_notice' ||
+            scalar(mergedItem.get('name')) !== args.name
+          ) {
+            state.unsent.delete(key);
+            throw new Error('proposal_unavailable');
+          }
+          const mergedMeta = readPlainNoticeMetaRecord(mergedItem.get('meta'));
+          const mergedApplied = Object.entries(args.patch).every(
+            ([field, value]) => mergedMeta[field] === value,
+          );
+          if (!mergedApplied) {
+            state.unsent.delete(key);
+            throw new Error('proposal_unavailable');
+          }
           persistSessionDocIfManaged(state);
           if (state.unsent.get(key)?.update === update) {
             state.unsent.delete(key);
