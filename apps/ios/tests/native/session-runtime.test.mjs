@@ -5981,10 +5981,9 @@ test('Roost streaming update does not double-read the window or re-read unchange
     assert.deepEqual(spied.stats.readTurns, [['turn-stream']]);
 
     // Emit 5 rapid streaming deltas 10ms apart: coalescing limits turn reads well below 5.
-    spied.stats.reset();
-    const fifthDelta = spied.nextEmit((s) =>
-      s.entries.at(-1)?.items?.[0]?.text?.includes(' delta-6'),
-    );
+    // Pre-build the 5 delta chunks first so producer IDB/crypto latency under full-suite load
+    // does not stretch inter-frame delivery past the 120ms reader coalesce window.
+    const deltaChunks = [];
     for (let k = 2; k <= 6; k += 1) {
       await producer.runWithIdb(async () => {
         await producer.history.append(streamingTurnId, nextSeq, [
@@ -5996,8 +5995,17 @@ test('Roost streaming update does not double-read the window or re-read unchange
         ]);
         nextSeq += 1n;
       });
-      roostServer.appendItems(await producer.pullChunk());
-      if (k < 6) await new Promise((resolve) => setTimeout(resolve, 10));
+      deltaChunks.push(await producer.pullChunk());
+    }
+    spied.stats.reset();
+    const fifthDelta = spied.nextEmit((s) =>
+      s.entries.at(-1)?.items?.[0]?.text?.includes(' delta-6'),
+    );
+    for (let idx = 0; idx < deltaChunks.length; idx += 1) {
+      roostServer.appendItems(deltaChunks[idx]);
+      if (idx + 1 < deltaChunks.length) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
     }
     await fifthDelta;
 

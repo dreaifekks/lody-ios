@@ -430,6 +430,7 @@ private final class PaContextNodeDetailController: UITableViewController {
   private var nextCharOffset: Int?
   private var loading = false
   private var pinning = false
+  private var pinMutationVersion = 0
   private var errorMessage: String?
 
   init(
@@ -474,6 +475,7 @@ private final class PaContextNodeDetailController: UITableViewController {
     guard !pinning else { return }
     let snapshot = node
     pinning = true
+    pinMutationVersion += 1
     updatePinButton()
     Task { @MainActor [weak self] in
       guard let self else { return }
@@ -482,6 +484,7 @@ private final class PaContextNodeDetailController: UITableViewController {
         self.updatePinButton()
       }
       if let confirmedPinned = await self.onTogglePin(snapshot) {
+        self.pinMutationVersion += 1
         self.node.pinned = confirmedPinned
       }
     }
@@ -494,6 +497,7 @@ private final class PaContextNodeDetailController: UITableViewController {
     tableView.reloadData()
     let offset = reset ? 0 : (nextOffset ?? turns.count)
     let charOffset = reset ? nil : nextCharOffset
+    let capturedPinVersion = pinMutationVersion
     Task { @MainActor [weak self] in
       guard let self else { return }
       defer {
@@ -504,7 +508,9 @@ private final class PaContextNodeDetailController: UITableViewController {
         let res = try await self.service.lineExpand(
           .init(nodeId: self.node.id, offset: offset, limit: 20, charOffset: charOffset)
         )
-        self.node.pinned = res.pinned
+        if self.pinMutationVersion == capturedPinVersion && !self.pinning {
+          self.node.pinned = res.pinned
+        }
         if let expandedSummary = res.summary, !expandedSummary.isEmpty {
           self.node.summary = expandedSummary
         }

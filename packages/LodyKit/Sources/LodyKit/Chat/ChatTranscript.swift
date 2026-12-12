@@ -434,6 +434,7 @@ struct ChatItem: Decodable {
   var isImage: Bool { type == "image" || type == "image_group" }
   var isAttachment: Bool { isImage || type == "file" || type == "local_attachment" }
   var toolName: String? = nil
+  var recordedAtMs: Double? = nil
   var isPaSay: Bool? = nil
   var paSay: ChatPaSay? = nil
   var paDelegationCards: [ChatPaDelegationCard]? = nil

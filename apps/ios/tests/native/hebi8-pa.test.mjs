@@ -821,6 +821,7 @@ test('sendTurn PA routing never uses mq during holdMs bursts and accepts mid-rou
     }
     assert.ok(latestProjected);
     assert.equal(latestProjected.paDelivery, 'queued_mid_round');
+    assert.equal(latestProjected.delivered, true);
     assert.notEqual(latestProjected.delivery, 'rejected');
   } finally {
     await fixture.close();
@@ -1868,5 +1869,387 @@ test('R3 B11 + B12 + B13: ineligible host veto, Roost PA history round-trip, and
   assert.equal(
     PaLineFoldParams.safeParse({ trigger: 'invalid' }).success,
     false,
+  );
+});
+
+test('R3 F02 + F05 + F06 + F08 + F11: finalized item reference reuse, duplicate entry rev parity, deleted-duplicate convergence, delegation monotonic clamping, and mq item revs', () => {
+  const doc = new LoroDoc();
+  const history = doc.getList('history');
+  const baseIso = '2025-12-11T10:00:00.000Z';
+  const baseMs = Date.parse(baseIso);
+
+  // Two assistant entries sharing raw id 'a' (F05), plus unchanged tool for F02 reference check
+  const a0 = history.pushContainer(new LoroMap());
+  a0.set('id', 'a');
+  a0.set('role', 'assistant');
+  a0.set('status', 'streaming');
+  a0.set('finished', false);
+  a0.set('timestamp', baseIso);
+  const a0Items = a0.setContainer('items', new LoroList());
+  const readTool = a0Items.pushContainer(new LoroMap());
+  readTool.set('type', 'tool_call');
+  readTool.set('toolCallId', 'tc-fixed');
+  readTool.set('kind', 'read');
+  readTool.set('title', 'Read config');
+  readTool.set('status', 'completed');
+  const say0Stream = a0Items.pushContainer(new LoroMap());
+  say0Stream.set('type', 'tool_call');
+  say0Stream.set('toolCallId', 'c');
+  say0Stream.set('toolName', 'lody_pa_say');
+  say0Stream.set('status', 'in_progress');
+  say0Stream.set('rawInput', { parts: ['hi'] });
+
+  const a1 = history.pushContainer(new LoroMap());
+  a1.set('id', 'a');
+  a1.set('role', 'assistant');
+  a1.set('status', 'completed');
+  a1.set('finished', true);
+  a1.set('timestamp', baseIso);
+  const a1Items = a1.setContainer('items', new LoroList());
+  // Empty in-progress `c` @ +1s followed by authoritative `c` @ +5s must keep +5s (F06 variant)
+  const emptyC = a1Items.pushContainer(new LoroMap());
+  emptyC.set('type', 'tool_call');
+  emptyC.set('toolCallId', 'c');
+  emptyC.set('toolName', 'lody_pa_say');
+  emptyC.set('status', 'in_progress');
+  emptyC.set('recordedAtMs', baseMs + 1_000);
+  const authC = a1Items.pushContainer(new LoroMap());
+  authC.set('type', 'tool_call');
+  authC.set('toolCallId', 'c');
+  authC.set('toolName', 'lody_pa_say');
+  authC.set('status', 'completed');
+  authC.set('_meta', {
+    lody: {
+      paSay: { spokeId: 'say_a1', parts: ['from second entry'] },
+      paSayTimestamp: '2025-12-11T10:00:05.000Z',
+    },
+  });
+
+  // Third entry: delegation @ +5s followed by say @ +1s clamps say to +5s (F08)
+  const a2 = history.pushContainer(new LoroMap());
+  a2.set('id', 'a-order');
+  a2.set('role', 'assistant');
+  a2.set('status', 'completed');
+  a2.set('finished', true);
+  a2.set('timestamp', baseIso);
+  const a2Items = a2.setContainer('items', new LoroList());
+  const deleg = a2Items.pushContainer(new LoroMap());
+  deleg.set('type', 'tool_call');
+  deleg.set('toolCallId', 'd-5s');
+  deleg.set('toolName', 'lody_session_chat');
+  deleg.set('status', 'completed');
+  deleg.set('recordedAtMs', baseMs + 5_000);
+  deleg.set('rawOutput', { sessionId: 'child-1', reply: 'ok' });
+  const sayAfterDeleg = a2Items.pushContainer(new LoroMap());
+  sayAfterDeleg.set('type', 'tool_call');
+  sayAfterDeleg.set('toolCallId', 's-1s');
+  sayAfterDeleg.set('toolName', 'lody_pa_say');
+  sayAfterDeleg.set('status', 'completed');
+  sayAfterDeleg.set('_meta', {
+    lody: {
+      paSay: { spokeId: 'say_clamped', parts: ['after delegation'] },
+      paSayTimestamp: '2025-12-11T10:00:01.000Z',
+    },
+  });
+
+  // Queued message `mq` item rev check (F11)
+  const mq = doc.getMovableList('mq');
+  const q0 = mq.pushContainer(new LoroMap());
+  q0.set('userTurnId', 'uq-1');
+  q0.set('task', 'Task X');
+  doc.commit();
+
+  const p1 = projectSession(doc, 'live');
+  const f1 = projectSessionFull(doc, 'live');
+  assert.deepEqual(p1.entries, f1.entries);
+  assert.equal(p1.entries[0].id, 'a');
+  assert.equal(p1.entries[1].id, 'a#1');
+  assert.equal(
+    itemRev(doc, 'a', p1.entries[0].items[1].itemId),
+    p1.entries[0].items[1].rev,
+  );
+  assert.equal(
+    itemRev(doc, 'a#1', p1.entries[1].items[1].itemId),
+    p1.entries[1].items[1].rev,
+  );
+  // F06 variant: empty in_progress @ +1s did NOT pollute authoritative @ +5s, nor did entry `a` pollute `a#1`
+  assert.equal(p1.entries[1].items[1].paSay?.timestampMs, baseMs + 5_000);
+  // F08: delegation recordedAtMs preserved and subsequent say clamped to +5s
+  assert.equal(p1.entries[2].items[0].recordedAtMs, baseMs + 5_000);
+  assert.equal(p1.entries[2].items[1].paSay?.timestampMs, baseMs + 5_000);
+  // F11: queued entry item rev starts at 1 (never stuck at 0)
+  const qEntry1 = p1.entries.find((e) => e.id === 'uq-1');
+  assert.equal(qEntry1?.items[0]?.rev, 1);
+
+  // Append authoritative duplicate `c` @ +3s on `a`, verify F02 reference reuse on `tc-fixed`, and edit `mq` task to Y
+  const say0Auth = a0Items.pushContainer(new LoroMap());
+  say0Auth.set('type', 'tool_call');
+  say0Auth.set('toolCallId', 'c');
+  say0Auth.set('toolName', 'lody_pa_say');
+  say0Auth.set('status', 'completed');
+  say0Auth.set('_meta', {
+    lody: {
+      paSay: { spokeId: 'say_a0', parts: ['hi settled'] },
+      paSayTimestamp: '2025-12-11T10:00:03.000Z',
+    },
+  });
+  q0.set('task', 'Task Y');
+  doc.commit();
+
+  const p2 = projectSession(doc, 'live');
+  const f2 = projectSessionFull(doc, 'live');
+  // F02: untouched tool item `tc-fixed` inside mutated entry `a` preserves strict reference equality
+  assert.strictEqual(p2.entries[0].items[0], p1.entries[0].items[0]);
+  assert.equal(p2.entries[0].items[1].paSay?.timestampMs, baseMs + 3_000);
+  assert.deepEqual(p2.entries, f2.entries);
+  const qEntry2 = p2.entries.find((e) => e.id === 'uq-1');
+  assert.equal(qEntry2?.items[0]?.rev, 2);
+
+  // F06: delete the authoritative duplicate `c` from `a`; incremental and full must stay 100% identical (+0s, rev 3)
+  a0Items.delete(2, 1);
+  doc.commit();
+
+  const p3 = projectSession(doc, 'live');
+  const f3 = projectSessionFull(doc, 'live');
+  assert.equal(p3.entries[0].items[1].paSay?.timestampMs, baseMs);
+  assert.equal(f3.entries[0].items[1].paSay?.timestampMs, baseMs);
+  assert.equal(p3.entries[0].items[1].rev, f3.entries[0].items[1].rev);
+  assert.equal(itemRev(doc, 'a', 'c'), p3.entries[0].items[1].rev);
+  assert.deepEqual(p3.entries, f3.entries);
+});
+
+test('R3 F03 + F05: duplicate raw toolCallId with pending permission never leaks unapproved speech and respondPermission/itemDetail succeed on deduplicated entry & item IDs', async () => {
+  const fixture = await openTestSession({
+    resolveTarget: () => ({ backend: 'loro', machineId: 'mac-mini' }),
+    seedServer(doc) {
+      const history = doc.getList('history');
+      // First entry with id 'a'
+      const firstA = history.pushContainer(new LoroMap());
+      firstA.set('id', 'a');
+      firstA.set('role', 'assistant');
+      firstA.set('status', 'completed');
+      firstA.set('finished', true);
+      firstA.set('timestamp', '2025-12-11T10:00:00.000Z');
+      firstA.setContainer('items', new LoroList());
+
+      // Second entry ALSO with raw id 'a' -> deduplicated to 'a#1'
+      const secondA = history.pushContainer(new LoroMap());
+      secondA.set('id', 'a');
+      secondA.set('role', 'assistant');
+      secondA.set('status', 'streaming');
+      secondA.set('finished', false);
+      secondA.set('timestamp', '2025-12-11T10:00:05.000Z');
+      const items = secondA.setContainer('items', new LoroList());
+
+      const streamCall = items.pushContainer(new LoroMap());
+      streamCall.set('type', 'tool_call');
+      streamCall.set('toolCallId', 'c');
+      streamCall.set('toolName', 'lody_pa_say');
+      streamCall.set('status', 'in_progress');
+      streamCall.set('rawInput', { parts: ['initial'] });
+
+      const pendingCall = items.pushContainer(new LoroMap());
+      pendingCall.set('type', 'tool_call');
+      pendingCall.set('toolCallId', 'c');
+      pendingCall.set('toolName', 'lody_pa_say');
+      pendingCall.set('status', 'pending');
+      pendingCall.set('rawInput', { parts: ['unapproved'] });
+      pendingCall.set('permissionRequest', {
+        requestId: 'req-dup-c',
+        options: [{ optionId: 'yes', name: 'Allow', kind: 'allow_once' }],
+      });
+    },
+  });
+
+  try {
+    const latest = fixture.events.at(-1);
+    assert.ok(latest);
+    const dupEntry = latest.entries.find((e) => e.id === 'a#1');
+    assert.ok(dupEntry, 'Expected deduplicated entry a#1');
+    assert.equal(dupEntry.items.length, 2);
+    const [firstItem, secondItem] = dupEntry.items;
+    assert.equal(firstItem.itemId, 'c');
+    assert.notEqual(secondItem.itemId, 'c');
+    assert.ok(secondItem.itemId.startsWith('c#'));
+    // Unapproved speech must be suppressed across ALL physical copies of raw toolCallId 'c'
+    assert.equal(firstItem.paSay, undefined);
+    assert.equal(secondItem.paSay, undefined);
+    assert.equal(secondItem.permission?.pending, true);
+    assert.equal(secondItem.permission?.requestId, 'req-dup-c');
+
+    // itemDetail & respondPermission must resolve both deduplicated entryId 'a#1' and deduplicated itemId 'c#<loroId>'
+    const detail = await fixture.runtime.itemDetail({
+      sessionId: 's1',
+      entryId: 'a#1',
+      itemId: secondItem.itemId,
+    });
+    assert.equal(detail.itemId, secondItem.itemId);
+    assert.equal(detail.rev, secondItem.rev);
+
+    const permRes = await fixture.runtime.respondPermission({
+      sessionId: 's1',
+      entryId: 'a#1',
+      itemId: secondItem.itemId,
+      requestId: 'req-dup-c',
+      optionId: 'yes',
+    });
+    assert.equal(permRes.state, 'accepted');
+
+    // Once approved, outcome is persisted on physical item 1 and speech is unlocked
+    const serverHistory = fixture.server.toJSON().history;
+    assert.deepEqual(serverHistory[1].items[1].permissionRequest.outcome, {
+      outcome: 'selected',
+      optionId: 'yes',
+    });
+  } finally {
+    await fixture.close();
+  }
+});
+
+test('R3 F07 + F09.2 + F10 + S01: structured large/escaped PA & delegation payloads, trim-before-max, strict tool identity, and author brandId validation', () => {
+  const doc = new LoroDoc();
+  const history = doc.getList('history');
+  const asst = history.pushContainer(new LoroMap());
+  asst.set('id', 'a-bounds');
+  asst.set('role', 'assistant');
+  asst.set('status', 'completed');
+  asst.set('finished', true);
+  asst.set('timestamp', '2025-12-11T10:00:00.000Z');
+  const items = asst.setContainer('items', new LoroList());
+
+  // F07.1: 32 x 65,536 backslashes (> 4 MiB JSON serialized) in rawOutput
+  const bigBackslash = items.pushContainer(new LoroMap());
+  bigBackslash.set('type', 'tool_call');
+  bigBackslash.set('toolCallId', 'c-backslash');
+  bigBackslash.set('toolName', 'lody_pa_say');
+  bigBackslash.set('status', 'completed');
+  bigBackslash.set('rawOutput', {
+    spokeId: 's_backslash',
+    parts: Array(32).fill('\\'.repeat(65_536)),
+  });
+
+  // F07.1b: 12 x 65,536 control chars (> 4.7 MiB JSON serialized) in rawOutput
+  const bigCtrl = items.pushContainer(new LoroMap());
+  bigCtrl.set('type', 'tool_call');
+  bigCtrl.set('toolCallId', 'c-ctrl');
+  bigCtrl.set('toolName', 'lody_pa_say');
+  bigCtrl.set('status', 'completed');
+  bigCtrl.set('rawOutput', {
+    spokeId: 's_ctrl',
+    parts: Array(12).fill('\u0001'.repeat(65_536)),
+  });
+
+  // F07.2: leading spaces exceeding raw maxLen before `.trim()` on spokeId & replyTo, plus F10.3 `paSay: null`
+  const padded = items.pushContainer(new LoroMap());
+  padded.set('type', 'tool_call');
+  padded.set('toolCallId', 'c-padded');
+  padded.set('toolName', 'lody_pa_say');
+  padded.set('status', 'completed');
+  padded.set('rawOutput', {
+    paSay: null,
+    spokeId: `${' '.repeat(130)}s_trimmed`,
+    parts: ['ok'],
+    replyTo: `${' '.repeat(260)}u_trimmed`,
+  });
+
+  // F09.2: > 16 KiB delegation reply in rawOutput preserves delegation card in incremental projection
+  const bigDeleg = items.pushContainer(new LoroMap());
+  bigDeleg.set('type', 'tool_call');
+  bigDeleg.set('toolCallId', 'd-large');
+  bigDeleg.set('toolName', 'lody_session_chat');
+  bigDeleg.set('status', 'completed');
+  bigDeleg.set('rawOutput', {
+    sessionId: 'child-large',
+    reply: 'a'.repeat(17_000),
+  });
+
+  // F10.1: Bash tool with malformed `_meta.lody.paSay` and `rawInput.parts` must NOT produce fake speech
+  const bashFakeMeta = items.pushContainer(new LoroMap());
+  bashFakeMeta.set('type', 'tool_call');
+  bashFakeMeta.set('toolCallId', 'c-bash');
+  bashFakeMeta.set('toolName', 'Bash');
+  bashFakeMeta.set('status', 'completed');
+  bashFakeMeta.set('_meta', { lody: { paSay: { parts: ['wrong'] } } });
+  bashFakeMeta.set('rawInput', { parts: ['bad'] });
+
+  // F10.2: Uppercase Codex envelope `{ server: 'LODY', tool: 'LODY_PA_SAY' }` must NOT match
+  const upperCodex = items.pushContainer(new LoroMap());
+  upperCodex.set('type', 'tool_call');
+  upperCodex.set('toolCallId', 'c-upper-codex');
+  upperCodex.set('status', 'completed');
+  upperCodex.set('rawInput', {
+    server: 'LODY',
+    tool: 'LODY_PA_SAY',
+    arguments: { parts: ['hey'] },
+  });
+
+  doc.commit();
+
+  const inc = projectSession(doc, 'live');
+  const full = projectSessionFull(doc, 'live');
+  assert.deepEqual(inc.entries, full.entries);
+
+  const projectedItems = inc.entries[0].items;
+  assert.equal(projectedItems[0].paSay?.spokeId, 's_backslash');
+  assert.equal(projectedItems[0].paSay?.parts.length, 32);
+  assert.equal(projectedItems[0].paSay?.parts[0].length, 65_536);
+
+  assert.equal(projectedItems[1].paSay?.spokeId, 's_ctrl');
+  assert.equal(projectedItems[1].paSay?.parts.length, 12);
+  assert.equal(projectedItems[1].paSay?.parts[0].length, 65_536);
+
+  assert.equal(projectedItems[2].paSay?.spokeId, 's_trimmed');
+  assert.equal(projectedItems[2].paSay?.replyTo, 'u_trimmed');
+
+  assert.equal(projectedItems[3].paDelegationCards?.length, 1);
+  assert.equal(
+    projectedItems[3].paDelegationCards?.[0]?.sessionId,
+    'child-large',
+  );
+  assert.equal(projectedItems[3].paDelegationCards?.[0]?.detail?.length, 240);
+
+  assert.equal(projectedItems[4].isPaSay, undefined);
+  assert.equal(projectedItems[4].paSay, undefined);
+
+  assert.equal(projectedItems[5].isPaSay, undefined);
+  assert.equal(projectedItems[5].paSay, undefined);
+
+  // F10.4: 6-level already-parsed `arguments` object wrapper unwraps cleanly
+  assert.deepEqual(
+    parseStreamingPaSayInput({
+      arguments: {
+        arguments: {
+          arguments: {
+            arguments: {
+              arguments: {
+                arguments: { parts: ['hi'] },
+              },
+            },
+          },
+        },
+      },
+    }),
+    { parts: ['hi'] },
+  );
+
+  // S01: unknown `brandId` invalidates AgentMessageAuthor snapshot, falling back to generic Agent label
+  assert.deepEqual(
+    classifyPaUserTurn({
+      id: 'u-bad-brand',
+      role: 'user',
+      author: {
+        v: 1,
+        kind: 'agent',
+        sessionId: 'sess-src',
+        turnId: 'turn-src',
+        name: 'Worker',
+        brandId: 'new-brand',
+        role: { id: 'r1', revision: 1, name: 'dev', emoji: '🛠️' },
+      },
+      items: [
+        { type: 'text', text: '[Lody] This message was sent by another agent' },
+      ],
+    }),
+    { kind: 'system_wake', label: 'Agent 消息' },
   );
 });

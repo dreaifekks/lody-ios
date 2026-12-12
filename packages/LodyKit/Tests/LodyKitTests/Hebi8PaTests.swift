@@ -883,12 +883,14 @@ final class Hebi8PaTests: XCTestCase {
   }
 
   func testPendingPermissionTakesTopPriorityAcrossOrdinaryDelegationAndPaSayTools() throws {
-    // R3 B02: pending permission must render as 1 actionable attention row across:
+    // R3 B02 + F04: pending permission must render as 1 actionable attention row across:
     // (1) ordinary Bash, (2) delegation tool with paDelegationCards, (3) lody_pa_say with isPaSay/paSay,
-    // in all 4 combinations of ongoing/finished x collapsed/expanded.
-    let toolFixtures: [(label: String, item: [String: Any])] = [
+    // (4) reserved raw toolCallId == "duration", (5) reserved raw toolCallId == "changes" (with fileDiffs),
+    // across ongoing/finished x collapsed/expanded with zero row-ID collisions.
+    let toolFixtures: [(label: String, itemId: String, item: [String: Any])] = [
       (
         "bash",
+        "perm-item",
         [
           "itemId": "perm-item",
           "type": "tool_call",
@@ -900,6 +902,7 @@ final class Hebi8PaTests: XCTestCase {
       ),
       (
         "delegation",
+        "perm-item",
         [
           "itemId": "perm-item",
           "type": "tool_call",
@@ -914,6 +917,7 @@ final class Hebi8PaTests: XCTestCase {
       ),
       (
         "pa_say",
+        "perm-item",
         [
           "itemId": "perm-item",
           "type": "tool_call",
@@ -932,6 +936,39 @@ final class Hebi8PaTests: XCTestCase {
           "permission": ["pending": true, "requestId": "req-say"],
         ]
       ),
+      (
+        "reserved_duration",
+        "duration",
+        [
+          "itemId": "duration",
+          "type": "tool_call",
+          "toolName": "lody_pa_say",
+          "title": "lody_pa_say",
+          "isPaSay": true,
+          "status": "pending",
+          "paSay": [
+            "spokeId": "say_duration",
+            "parts": ["hi"],
+            "streaming": true,
+            "authoritative": false,
+            "interactive": false,
+            "timestampMs": 1_765_447_205_000.0,
+          ],
+          "permission": ["pending": true, "requestId": "req-duration"],
+        ]
+      ),
+      (
+        "reserved_changes",
+        "changes",
+        [
+          "itemId": "changes",
+          "type": "tool_call",
+          "toolName": "Bash",
+          "title": "git apply",
+          "status": "pending",
+          "permission": ["pending": true, "requestId": "req-changes"],
+        ]
+      ),
     ]
 
     let config = ChatPaConfig(enabled: true, style: "telegram", displayName: "Hebi8")
@@ -944,6 +981,9 @@ final class Hebi8PaTests: XCTestCase {
           "finished": finished,
           "timestamp": "2025-12-11T10:00:00.000Z",
           "startedAt": 1_765_447_200_000.0,
+          "fileDiffs": [
+            ["path": "Sources/App.swift", "add": 2, "del": 1],
+          ],
           "items": [
             ["itemId": "th-1", "type": "thought", "text": "Checking approval gate"],
             fixture.item,
@@ -962,17 +1002,24 @@ final class Hebi8PaTests: XCTestCase {
           )
           XCTAssertTrue(
             projection.duplicateRowIds.isEmpty,
-            "Duplicate row IDs for \(fixture.label) finished=\(finished) expanded=\(!expanded.isEmpty)"
+            "Duplicate row IDs for \(fixture.label) finished=\(finished) expanded=\(!expanded.isEmpty): \(projection.duplicateRowIds)"
           )
-          let permRows = projection.rows.filter { $0.id == "a-perm:perm-item" }
+          let expectedRowId = "a-perm:\(fixture.itemId)"
+          let permRows = projection.rows.filter { $0.id == expectedRowId }
           XCTAssertEqual(
             permRows.count,
             1,
             "Expected 1 permission row for \(fixture.label) finished=\(finished) expanded=\(!expanded.isEmpty)"
           )
-          XCTAssertEqual(permRows[0].kind, "tool_call")
-          XCTAssertTrue(permRows[0].attention)
-          XCTAssertTrue(permRows[0].actionable)
+          let permRow = try XCTUnwrap(permRows.first)
+          XCTAssertEqual(permRow.kind, "tool_call")
+          XCTAssertEqual(permRow.itemID, fixture.itemId)
+          XCTAssertTrue(permRow.attention)
+          XCTAssertTrue(permRow.actionable)
+          XCTAssertEqual(projection.rows.filter { $0.kind == "duration" }.count, 1)
+          if finished {
+            XCTAssertEqual(projection.rows.filter { $0.kind == "changesHeader" }.count, 1)
+          }
           // Unapproved pa_say / delegation must not simultaneously render a speech bubble or delegation card.
           XCTAssertFalse(projection.rows.contains { $0.kind == "pa_bubble" })
           XCTAssertFalse(projection.rows.contains { $0.kind == "operationCard" })
@@ -1186,12 +1233,157 @@ final class Hebi8PaTests: XCTestCase {
     )
     XCTAssertEqual(cell.makeReplyPayload()?.targetId, "say_m1")
 
-    // B08.2: contiguous fallback texts separated by an inline delegation card merge into `a-fb-multi` and `a-fb-multi-fallback-1`.
+    // B08.2 + F01: contiguous fallback texts separated by an inline `chat` delegation card merge into
+    // `a-fb-multi` and `a-fb-multi-fallback-1` (reply cards do not emit an `operationHeader`).
     let fbRows = projection.rows.filter { $0.entryID == "a-fb-multi" && $0.kind != "duration" }
-    XCTAssertEqual(fbRows.map(\.kind), ["pa_bubble", "operationHeader", "operationCard", "pa_bubble"])
-    XCTAssertEqual(fbRows[0].paBubble?.targetId, "a-fb-multi")
-    XCTAssertEqual(fbRows[0].text, "Fallback block A1\n\nFallback block A2")
-    XCTAssertEqual(fbRows[3].paBubble?.targetId, "a-fb-multi-fallback-1")
-    XCTAssertEqual(fbRows[3].text, "Fallback block B1")
+    XCTAssertEqual(fbRows.map(\.kind), ["pa_bubble", "operationCard", "pa_bubble"])
+    let firstFb = try XCTUnwrap(fbRows.first)
+    let lastFb = try XCTUnwrap(fbRows.last)
+    XCTAssertEqual(firstFb.paBubble?.targetId, "a-fb-multi")
+    XCTAssertEqual(firstFb.text, "Fallback block A1\n\nFallback block A2")
+    XCTAssertEqual(lastFb.paBubble?.targetId, "a-fb-multi-fallback-1")
+    XCTAssertEqual(lastFb.text, "Fallback block B1")
+  }
+
+  func testEmptyAuthoritativeSaySuppressesDraftCardSayInterleavingAndPlanFallbackSplit() throws {
+    // Covers F08 (delegation card `recordedAtMs` advancing intra-turn monotonicMs ahead of subsequent `say` & fallback),
+    // F09 (`plan` native surface splitting contiguous fallback text into `a-plan-fb` and `a-plan-fb-fallback-1`),
+    // and F12 (valid empty-parts authoritative `say` without react/end folding internal draft prose instead of leaking fallback).
+    let entries = try decodeEntries([
+      [
+        "id": "a-empty-auth",
+        "role": "assistant",
+        "status": "completed",
+        "finished": true,
+        "timestamp": "2025-12-11T10:00:00.000Z",
+        "startedAt": 1_765_447_200_000.0,
+        "endedAt": 1_765_447_201_000.0,
+        "items": [
+          ["itemId": "draft-hidden", "type": "text", "text": "Internal draft next to valid empty authoritative say"],
+          [
+            "itemId": "say-empty",
+            "type": "tool_call",
+            "toolName": "lody_pa_say",
+            "isPaSay": true,
+            "status": "completed",
+            "paSay": [
+              "spokeId": "say_empty_auth",
+              "parts": [String](),
+              "streaming": false,
+              "authoritative": true,
+              "interactive": true,
+              "timestampMs": 1_765_447_200_500.0,
+            ],
+          ],
+        ],
+      ],
+      [
+        "id": "a-card-say",
+        "role": "assistant",
+        "status": "completed",
+        "finished": true,
+        "timestamp": "2025-12-11T10:00:02.000Z",
+        "startedAt": 1_765_447_202_000.0,
+        "endedAt": 1_765_447_208_000.0,
+        "items": [
+          [
+            "itemId": "deleg-5s",
+            "type": "tool_call",
+            "toolName": "lody_session_chat",
+            "status": "completed",
+            "recordedAtMs": 1_765_447_205_000.0,
+            "paDelegationCards": [
+              ["kind": "chat", "sessionId": "child-5s", "status": "succeeded", "title": "Worker 5s"],
+            ],
+          ],
+          [
+            "itemId": "say-1s",
+            "type": "tool_call",
+            "toolName": "lody_pa_say",
+            "isPaSay": true,
+            "status": "completed",
+            "paSay": [
+              "spokeId": "say_after_card",
+              "parts": ["Speech emitted after delegation card"],
+              "streaming": false,
+              "authoritative": true,
+              "interactive": true,
+              "timestampMs": 1_765_447_201_000.0,
+            ],
+          ],
+        ],
+      ],
+      [
+        "id": "u-mid-3s",
+        "role": "user",
+        "status": "completed",
+        "finished": true,
+        "timestamp": "2025-12-11T10:00:03.000Z",
+        "items": [["itemId": "tu3", "type": "text", "text": "User at +3s"]],
+      ],
+      [
+        "id": "a-plan-fb",
+        "role": "assistant",
+        "status": "completed",
+        "finished": true,
+        "timestamp": "2025-12-11T10:00:30.000Z",
+        "startedAt": 1_765_447_230_000.0,
+        "endedAt": 1_765_447_240_000.0,
+        "items": [
+          ["itemId": "p-t1", "type": "text", "text": "Before plan"],
+          [
+            "itemId": "p-plan",
+            "type": "plan",
+            "entries": [
+              ["content": "Review changes", "status": "pending", "priority": "high"],
+            ],
+          ],
+          ["itemId": "p-t2", "type": "text", "text": "Between plan and delegation"],
+          [
+            "itemId": "p-deleg",
+            "type": "tool_call",
+            "toolName": "lody_session_chat",
+            "status": "completed",
+            "recordedAtMs": 1_765_447_235_000.0,
+            "paDelegationCards": [
+              ["kind": "chat", "sessionId": "child-plan", "status": "succeeded", "title": "Helper"],
+            ],
+          ],
+          ["itemId": "p-t3", "type": "text", "text": "After delegation"],
+        ],
+      ],
+    ])
+
+    let config = ChatPaConfig(enabled: true, style: "telegram", displayName: "Hebi8")
+    let collapsed = PaTranscript.project(entries: entries, config: config, expandedWork: [], now: 1_765_447_245_000.0)
+    XCTAssertTrue(collapsed.duplicateRowIds.isEmpty)
+
+    // F12: empty-parts authoritative say suppresses public draft fallback bubble while keeping draft inside folded work.
+    XCTAssertFalse(collapsed.rows.contains { $0.entryID == "a-empty-auth" && $0.kind == "pa_bubble" })
+    XCTAssertEqual(collapsed.rows.filter { $0.entryID == "a-empty-auth" && $0.kind == "duration" }.count, 1)
+    let expandedEmpty = PaTranscript.project(
+      entries: entries,
+      config: config,
+      expandedWork: ["a-empty-auth"],
+      now: 1_765_447_245_000.0
+    )
+    XCTAssertTrue(expandedEmpty.duplicateRowIds.isEmpty)
+    XCTAssertTrue(expandedEmpty.rows.contains { $0.id == "a-empty-auth:draft-hidden" && $0.kind == "text" })
+
+    // F08: u-mid-3s (+3s) sorts before deleg-5s (+5s), and say_after_card clamps monotonically to +5s AFTER deleg-5s.
+    let interleaved = collapsed.rows.filter { $0.entryID == "u-mid-3s" || $0.entryID == "a-card-say" }
+    XCTAssertEqual(interleaved.map(\.kind), ["pa_bubble", "operationCard", "pa_bubble"])
+    let midUserRow = try XCTUnwrap(interleaved.first)
+    let clampedSayRow = try XCTUnwrap(interleaved.last)
+    XCTAssertEqual(midUserRow.paBubble?.targetId, "u-mid-3s")
+    XCTAssertEqual(clampedSayRow.paBubble?.targetId, "say_after_card")
+    XCTAssertEqual(clampedSayRow.paBubble?.timestampMs, 1_765_447_205_000.0)
+
+    // F09 + F08: `plan` and `delegation` split fallback blocks into desktop-aligned targetIds and monotonic timestamps.
+    let planFbRows = collapsed.rows.filter { $0.entryID == "a-plan-fb" }
+    XCTAssertEqual(planFbRows.map(\.kind), ["pa_bubble", "plan", "pa_bubble", "operationCard", "pa_bubble"])
+    let planBubbles = planFbRows.compactMap(\.paBubble)
+    XCTAssertEqual(planBubbles.map(\.targetId), ["a-plan-fb", "a-plan-fb-fallback-1", "a-plan-fb-fallback-2"])
+    XCTAssertEqual(planBubbles.map(\.timestampMs), [1_765_447_230_000.0, 1_765_447_230_000.0, 1_765_447_235_000.0])
   }
 }

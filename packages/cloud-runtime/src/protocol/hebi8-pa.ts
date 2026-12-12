@@ -385,24 +385,19 @@ export function normalizePaReactions(
 const PA_TOOL_SEPARATORS = /__|[./:]\s*|\s+/;
 const AGY_SINGLE_UNDERSCORE_PA_TOOL_RE =
   /^mcp_([a-z0-9_-]+)_(lody_pa_[a-z0-9_]+)$/i;
-const AGY_SINGLE_UNDERSCORE_DELEGATION_RE =
-  /^mcp_([a-z0-9_-]+)_(lody_session_(?:create|chat))$/i;
+const SINGLE_UNDERSCORE_LODY_TOOL_RE = /^mcp_([a-z0-9_-]+)_(lody_[a-z0-9_]+)$/i;
 
-function splitLodyToolName(
+function splitPaToolName(
   name: string,
 ): { server: string | null; tool: string } | null {
   const trimmed = name.trim();
   if (!trimmed) return null;
   if (!trimmed.includes('__')) {
-    const agyPa = trimmed.match(AGY_SINGLE_UNDERSCORE_PA_TOOL_RE);
-    if (agyPa && agyPa[1] && agyPa[2]) {
-      return { server: agyPa[1].toLowerCase(), tool: agyPa[2].toLowerCase() };
-    }
-    const agyDelegation = trimmed.match(AGY_SINGLE_UNDERSCORE_DELEGATION_RE);
-    if (agyDelegation && agyDelegation[1] && agyDelegation[2]) {
+    const agyMatch = trimmed.match(AGY_SINGLE_UNDERSCORE_PA_TOOL_RE);
+    if (agyMatch && agyMatch[1] && agyMatch[2]) {
       return {
-        server: agyDelegation[1].toLowerCase(),
-        tool: agyDelegation[2].toLowerCase(),
+        server: agyMatch[1].toLowerCase(),
+        tool: agyMatch[2].toLowerCase(),
       };
     }
   }
@@ -418,6 +413,29 @@ function splitLodyToolName(
   };
 }
 
+function splitDelegationToolName(
+  name: string,
+): { server: string | null; tool: string } | null {
+  const trimmed = name.trim();
+  if (!trimmed) return null;
+  if (!trimmed.includes('__')) {
+    const agyMatch = trimmed.match(SINGLE_UNDERSCORE_LODY_TOOL_RE);
+    if (agyMatch && agyMatch[1] && agyMatch[2]) {
+      return {
+        server: agyMatch[1].toLowerCase(),
+        tool: agyMatch[2].toLowerCase(),
+      };
+    }
+  }
+  const parts = trimmed
+    .split(PA_TOOL_SEPARATORS)
+    .filter((part) => part.length > 0);
+  const tool = parts.at(-1);
+  if (!tool || parts.length > 4) return null;
+  const server = parts.length >= 2 ? (parts.at(-2) ?? null) : null;
+  return { server, tool };
+}
+
 function isCodexEnvelope(
   raw: unknown,
 ): raw is { server: string; tool: string; arguments?: unknown } {
@@ -429,24 +447,34 @@ function isCodexEnvelope(
   );
 }
 
-function matchToolCandidates(item: {
+function extractCodexToolArguments(rawInput: unknown): unknown {
+  if (!rawInput) return undefined;
+  if (isCodexEnvelope(rawInput)) {
+    const args = rawInput.arguments;
+    if (typeof args === 'string') {
+      try {
+        return JSON.parse(args) as unknown;
+      } catch {
+        return undefined;
+      }
+    }
+    return args;
+  }
+  return rawInput;
+}
+
+function paToolNameCandidates(item: {
   toolName?: unknown;
   title?: unknown;
-  name?: unknown;
   rawInput?: unknown;
 }): Array<{ server: string | null; tool: string }> {
   if (isCodexEnvelope(item.rawInput)) {
-    return [
-      {
-        server: item.rawInput.server.toLowerCase(),
-        tool: item.rawInput.tool.toLowerCase(),
-      },
-    ];
+    return [{ server: item.rawInput.server, tool: item.rawInput.tool }];
   }
   const candidates: Array<{ server: string | null; tool: string }> = [];
-  for (const name of [item.toolName, item.title, item.name]) {
+  for (const name of [item.toolName, item.title]) {
     if (typeof name !== 'string') continue;
-    const split = splitLodyToolName(name);
+    const split = splitPaToolName(name);
     if (!split) continue;
     if (name === item.toolName && split.server !== null) {
       return [split];
@@ -454,6 +482,40 @@ function matchToolCandidates(item: {
     candidates.push(split);
   }
   return candidates;
+}
+
+function delegationToolNameCandidates(item: {
+  toolName?: unknown;
+  title?: unknown;
+  rawInput?: unknown;
+}): Array<{ server: string | null; tool: string }> {
+  if (isCodexEnvelope(item.rawInput)) {
+    return [{ server: item.rawInput.server, tool: item.rawInput.tool }];
+  }
+  const candidates: Array<{ server: string | null; tool: string }> = [];
+  for (const name of [item.toolName, item.title]) {
+    if (typeof name !== 'string') continue;
+    const split = splitDelegationToolName(name);
+    if (!split) continue;
+    if (name === item.toolName && split.server !== null) {
+      return [split];
+    }
+    candidates.push(split);
+  }
+  return candidates;
+}
+
+export function isPaSayToolCallName(item: {
+  toolName?: unknown;
+  title?: unknown;
+  rawInput?: unknown;
+}): boolean {
+  for (const { server, tool } of paToolNameCandidates(item)) {
+    if ((server === null || server === 'lody') && tool === 'lody_pa_say') {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function isPaSayToolItem(item: {
@@ -470,16 +532,10 @@ export function isPaSayToolItem(item: {
   ) {
     return true;
   }
-  const metaLody = asRecord(asRecord(item._meta)?.lody);
-  if (metaLody?.paSay !== undefined) {
+  if (isPaSayToolCallName(item)) {
     return true;
   }
-  for (const { server, tool } of matchToolCandidates(item)) {
-    if ((server === null || server === 'lody') && tool === 'lody_pa_say') {
-      return true;
-    }
-  }
-  return false;
+  return parseAuthoritativePaSayMeta(item._meta) !== null;
 }
 
 export function matchPaDelegationToolItem(item: {
@@ -488,7 +544,7 @@ export function matchPaDelegationToolItem(item: {
   name?: unknown;
   rawInput?: unknown;
 }): 'create' | 'chat' | null {
-  for (const { server, tool } of matchToolCandidates(item)) {
+  for (const { server, tool } of delegationToolNameCandidates(item)) {
     if (server !== null && server !== 'lody') continue;
     if (tool === 'lody_session_create') return 'create';
     if (tool === 'lody_session_chat') return 'chat';
@@ -1045,32 +1101,36 @@ function scanStreamingPaSayJsonAt(
   };
 }
 
-function parseStreamingPaSayInputAt(
+function parseStreamingPaSayObjectAt(
   rawInput: unknown,
-  depth: number,
+  seenObjects: Set<object>,
 ): ParsedStreamingPaSayInput | null {
-  if (depth > MAX_STREAMING_JSON_WRAP_DEPTH) return null;
   if (typeof rawInput === 'string') {
-    return scanStreamingPaSayJsonAt(rawInput, 0, depth).parsed;
+    return scanStreamingPaSayJsonAt(rawInput, 0, 0).parsed;
   }
   const record = asRecord(rawInput);
   if (!record) return null;
+  if (seenObjects.has(record) || seenObjects.size >= 64) return null;
+  seenObjects.add(record);
 
   if (isCodexEnvelope(record)) {
     const wrapped =
       record.arguments ?? (record as Record<string, unknown>).argumentsJson;
     return wrapped !== undefined
-      ? parseStreamingPaSayInputAt(wrapped, depth + 1)
+      ? parseStreamingPaSayObjectAt(wrapped, seenObjects)
       : null;
   }
 
   if (typeof record.argumentsJson === 'string') {
-    const parsed = parseStreamingPaSayInputAt(record.argumentsJson, depth + 1);
+    const parsed = parseStreamingPaSayObjectAt(
+      record.argumentsJson,
+      seenObjects,
+    );
     if (parsed) return parsed;
   }
 
   if (typeof record.arguments === 'string' || asRecord(record.arguments)) {
-    const parsed = parseStreamingPaSayInputAt(record.arguments, depth + 1);
+    const parsed = parseStreamingPaSayObjectAt(record.arguments, seenObjects);
     if (parsed) return parsed;
   }
 
@@ -1102,7 +1162,7 @@ function parseStreamingPaSayInputAt(
 export function parseStreamingPaSayInput(
   rawInput: unknown,
 ): ParsedStreamingPaSayInput | null {
-  return parseStreamingPaSayInputAt(rawInput, 0);
+  return parseStreamingPaSayObjectAt(rawInput, new Set());
 }
 
 export function parseStreamingPaSayParts(rawInput: unknown): string[] {
@@ -1135,34 +1195,19 @@ export function pickEarlierPaSayTimestampMs(
   return undefined;
 }
 
-export function extractPaSayFirstSeenTimestampMs(item: {
-  _meta?: unknown;
-  recordedAtMs?: unknown;
-}): number | undefined {
-  const metaLody = asRecord(asRecord(item._meta)?.lody);
-  const metaSay =
-    metaLody?.paSay !== undefined
-      ? parseAuthoritativePaSayRecord(metaLody, metaLody.paSayTimestamp)
-      : null;
-  const siblingMs =
-    metaSay?.timestampMs ?? parseIsoStringTimestampMs(metaLody?.paSayTimestamp);
-  const recordedMs = parseRecordedAtMs(item.recordedAtMs);
-  return pickEarlierPaSayTimestampMs(siblingMs, recordedMs);
-}
-
-function parseAuthoritativePaSayRecord(
-  record: Record<string, unknown>,
-  siblingTimestamp?: unknown,
-): {
+type ParsedAuthoritativePaSayPayload = {
   spokeId: string;
   parts: string[];
   timestampMs?: number;
   replyTo?: string;
   react?: string;
   end?: boolean;
-} | null {
-  const rawCandidate = record.paSay !== undefined ? record.paSay : record;
-  const payload = asRecord(rawCandidate);
+};
+
+function parseAuthoritativePaSayPayload(
+  candidate: unknown,
+): ParsedAuthoritativePaSayPayload | null {
+  const payload = asRecord(candidate);
   if (!payload) return null;
   if (typeof payload.spokeId !== 'string') return null;
   const spokeId = payload.spokeId.trim();
@@ -1200,10 +1245,7 @@ function parseAuthoritativePaSayRecord(
   ) {
     return null;
   }
-  const timestampMs =
-    parseIsoStringTimestampMs(siblingTimestamp) ??
-    parseIsoStringTimestampMs(record.paSayTimestamp) ??
-    parseIsoStringTimestampMs(payload.timestamp);
+  const timestampMs = parseIsoStringTimestampMs(payload.timestamp);
   return {
     spokeId,
     parts,
@@ -1212,6 +1254,47 @@ function parseAuthoritativePaSayRecord(
     ...(react ? { react } : {}),
     ...(end ? { end } : {}),
   };
+}
+
+export function parseAuthoritativePaSayMeta(
+  meta: unknown,
+): ParsedAuthoritativePaSayPayload | null {
+  const lody = asRecord(asRecord(meta)?.lody);
+  const candidate = lody?.paSay;
+  if (!candidate) return null;
+  const parsed = parseAuthoritativePaSayPayload(candidate);
+  if (!parsed) return null;
+  const timestampMs =
+    parseIsoStringTimestampMs(lody?.paSayTimestamp) ?? parsed.timestampMs;
+  return {
+    ...parsed,
+    ...(timestampMs !== undefined ? { timestampMs } : {}),
+  };
+}
+
+function parseAuthoritativePaSayRecord(
+  record: Record<string, unknown>,
+): ParsedAuthoritativePaSayPayload | null {
+  const parsed = parseAuthoritativePaSayPayload(record.paSay ?? record);
+  if (!parsed) return null;
+  const timestampMs =
+    parseIsoStringTimestampMs(record.paSayTimestamp) ?? parsed.timestampMs;
+  return {
+    ...parsed,
+    ...(timestampMs !== undefined ? { timestampMs } : {}),
+  };
+}
+
+export function extractPaSayFirstSeenTimestampMs(item: {
+  _meta?: unknown;
+  recordedAtMs?: unknown;
+}): number | undefined {
+  const metaLody = asRecord(asRecord(item._meta)?.lody);
+  const metaSay = parseAuthoritativePaSayMeta(item._meta);
+  const siblingMs =
+    metaSay?.timestampMs ?? parseIsoStringTimestampMs(metaLody?.paSayTimestamp);
+  const recordedMs = parseRecordedAtMs(item.recordedAtMs);
+  return pickEarlierPaSayTimestampMs(siblingMs, recordedMs);
 }
 
 export function extractPaSayFromToolItem(
@@ -1244,13 +1327,12 @@ export function extractPaSayFromToolItem(
 
   const metaLody = asRecord(asRecord(item._meta)?.lody);
   const recordedAtMs = parseRecordedAtMs(item.recordedAtMs);
-  const fromMeta =
-    metaLody?.paSay !== undefined
-      ? parseAuthoritativePaSayRecord(metaLody, metaLody.paSayTimestamp)
-      : null;
-  const siblingTimestampMs = pickEarlierPaSayTimestampMs(
+  const fromMeta = parseAuthoritativePaSayMeta(item._meta);
+  const siblingPayloadTimestampMs =
     fromMeta?.timestampMs ??
-      parseIsoStringTimestampMs(metaLody?.paSayTimestamp),
+    parseIsoStringTimestampMs(metaLody?.paSayTimestamp);
+  const siblingTimestampMs = pickEarlierPaSayTimestampMs(
+    siblingPayloadTimestampMs,
     recordedAtMs,
   );
   const fromMetaAuthoritative =
@@ -1272,7 +1354,7 @@ export function extractPaSayFromToolItem(
     };
   }
 
-  if (!isPaSayToolItem(item)) {
+  if (!isPaSayToolCallName(item)) {
     if (!fromMeta) return null;
     return {
       spokeId: fromMeta.spokeId,
@@ -1355,7 +1437,9 @@ export function extractPaSayFromToolItem(
     }
   }
 
-  const fromInput = parseStreamingPaSayInput(item.rawInput);
+  const fromInput =
+    parseStreamingPaSayInput(item.rawInput) ??
+    parseStreamingPaSayInput(extractCodexToolArguments(item.rawInput));
   if (fromInput) {
     const parts = isCompleted
       ? fromInput.parts
@@ -1528,7 +1612,8 @@ export type ReconcilablePaSayToolItem = {
   readonly status: string;
   readonly isPaSay?: boolean;
   readonly paSay?: PaSaySummary;
-  readonly firstSeenMs?: number;
+  readonly recordedAtMs?: number;
+  readonly permissionPending?: boolean;
 };
 
 export type ReconciledPaSayResult = {
@@ -1538,9 +1623,13 @@ export type ReconciledPaSayResult = {
 
 /**
  * Reconciles `isPaSay` tool items within an assistant turn against duplicate raw `toolCallId`s,
- * synthetic `pa_say_*` items, and duplicate `spokeId`s (1:1 with `@lody/shared` `resolvePaSayTimelineItems`):
- * - Merges records sharing the same raw `toolCallId` (preserving first `itemId`, earlier real timestamp,
- *   and preferring authoritative payloads).
+ * pending permission approvals, synthetic `pa_say_*` items, and duplicate `spokeId`s
+ * (1:1 with `@lody/shared` `resolvePaSayTimelineItems`):
+ * - Suppresses `paSay` across all physical copies sharing a `rawToolCallId` while any copy has
+ *   `permissionPending === true` so unapproved speech never leaks before user approval.
+ * - Merges non-empty records sharing the same raw `toolCallId` (preserving first non-empty `itemId`,
+ *   earlier real timestamp across non-empty records, and preferring authoritative payloads) without
+ *   polluting authoritative records from preceding empty in-progress records of the same `toolCallId`.
  * - Upgrades a matched non-synthetic provisional/empty `tool_call` in place to the authoritative
  *   `PaSaySummary` while preserving its stable `itemId`, earlier real `timestampMs`, and earliest
  *   logical `itemIndex` (`Math.min(auth.itemIndex, matched.itemIndex)`).
@@ -1570,28 +1659,37 @@ export function reconcilePaSayToolItems(
     realFirstSeenMs?: number;
   };
 
-  let needsReconcile = false;
-  const seenSpokeCheck = new Set<string>();
-  const seenRawIdCheck = new Set<string>();
+  const pendingRawIds = new Set<string>();
   for (const item of items) {
-    if (!item.isPaSay) continue;
-    const rawId = item.rawToolCallId ?? item.itemId;
-    if (seenRawIdCheck.has(rawId)) {
-      needsReconcile = true;
-      break;
+    if (item.permissionPending === true) {
+      pendingRawIds.add(item.rawToolCallId ?? item.itemId);
     }
-    seenRawIdCheck.add(rawId);
-    if (item.status === 'failed') continue;
-    if (rawId.startsWith('pa_say_')) {
-      needsReconcile = true;
-      break;
-    }
-    if (item.paSay) {
-      if (seenSpokeCheck.has(item.paSay.spokeId)) {
+  }
+
+  let needsReconcile = pendingRawIds.size > 0;
+  if (!needsReconcile) {
+    const seenSpokeCheck = new Set<string>();
+    const seenRawIdCheck = new Set<string>();
+    for (const item of items) {
+      if (!item.isPaSay) continue;
+      const rawId = item.rawToolCallId ?? item.itemId;
+      if (seenRawIdCheck.has(rawId)) {
         needsReconcile = true;
         break;
       }
-      seenSpokeCheck.add(item.paSay.spokeId);
+      seenRawIdCheck.add(rawId);
+      if (item.status === 'failed') continue;
+      if (rawId.startsWith('pa_say_')) {
+        needsReconcile = true;
+        break;
+      }
+      if (item.paSay) {
+        if (seenSpokeCheck.has(item.paSay.spokeId)) {
+          needsReconcile = true;
+          break;
+        }
+        seenSpokeCheck.add(item.paSay.spokeId);
+      }
     }
   }
   if (!needsReconcile) return null;
@@ -1606,16 +1704,20 @@ export function reconcilePaSayToolItems(
     const item = items[itemIndex]!;
     if (!item.isPaSay) continue;
     const rawId = item.rawToolCallId ?? item.itemId;
+    if (pendingRawIds.has(rawId)) {
+      emptyInProgressByRawId.delete(rawId);
+      if (item.paSay !== undefined) {
+        suppressedIndices.add(itemIndex);
+      }
+      continue;
+    }
     if (item.status === 'failed') {
       emptyInProgressByRawId.delete(rawId);
       continue;
     }
     const isSynthetic = rawId.startsWith('pa_say_');
     const isInProgress = item.status !== 'completed';
-    const realTs = pickEarlierPaSayTimestampMs(
-      item.firstSeenMs,
-      item.paSay?.timestampMs,
-    );
+    const recordedMs = parseRecordedAtMs(item.recordedAtMs);
     if (!item.paSay) {
       if (!seenRawIds.has(rawId) && !isSynthetic) {
         if (isInProgress) {
@@ -1626,7 +1728,7 @@ export function reconcilePaSayToolItems(
             rawId,
             realFirstSeenMs: pickEarlierPaSayTimestampMs(
               prevEmpty?.realFirstSeenMs,
-              realTs,
+              recordedMs,
             ),
           });
         } else {
@@ -1636,6 +1738,10 @@ export function reconcilePaSayToolItems(
       continue;
     }
     emptyInProgressByRawId.delete(rawId);
+    const realTs = pickEarlierPaSayTimestampMs(
+      recordedMs,
+      item.paSay.timestampMs,
+    );
     const authoritative = item.paSay.authoritative === true;
     const interactive =
       item.paSay.interactive ?? (authoritative || !isInProgress);
@@ -2228,6 +2334,15 @@ function readPaMessageAuthor(raw: unknown): ParsedPaMessageAuthor | undefined {
     if (
       rec.agentType !== undefined &&
       !isBoundedNonEmptyString(rec.agentType)
+    ) {
+      return undefined;
+    }
+    if (
+      rec.brandId !== undefined &&
+      rec.brandId !== 'deepseek' &&
+      rec.brandId !== 'mimo' &&
+      rec.brandId !== 'minimax' &&
+      rec.brandId !== 'glm'
     ) {
       return undefined;
     }

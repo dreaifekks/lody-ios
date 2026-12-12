@@ -63,6 +63,7 @@ export type ItemSummary =
       added?: number;
       removed?: number;
       hasDetail: boolean;
+      recordedAtMs?: number;
       isPaSay?: boolean;
       paSay?: PaSaySummary;
       paDelegationCards?: PaDelegationCardSummary[];

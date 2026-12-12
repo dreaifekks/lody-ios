@@ -334,7 +334,7 @@ extension LodyChatView {
     transcript.expandedThoughts = expandedThoughts
     var projected: [ChatRow]
     if paConfig.enabled && processEntryID.isEmpty {
-      projected = PaTranscript.rows(
+      let paProjected = PaTranscript.project(
         entries: transcript.entries,
         config: paConfig,
         expandedWork: expandedWork,
@@ -342,6 +342,25 @@ extension LodyChatView {
         now: now,
         turnStartedAt: turnStartedAt
       )
+      projected = paProjected.rows
+      if let dup = paProjected.duplicateDiagnostics.first {
+        let normalizedKind = dup.droppedKind
+          .lowercased()
+          .map { ($0.isASCII && ($0.isLetter || $0.isNumber)) ? String($0) : "_" }
+          .joined()
+        let syncCode = DiagnosticsStore.syncCode("duplicate_row_" + normalizedKind) ?? "duplicate_row_other"
+        var fields = [
+          "syncCode": syncCode,
+          "count": String(paProjected.duplicateDiagnostics.count),
+          "keptKind": dup.keptKind,
+          "droppedKind": dup.droppedKind,
+          "entry": DiagnosticsStore.correlation(dup.entryId),
+          "pendingPermission": dup.hasPendingPermission ? "true" : "false",
+        ]
+        if !dup.itemId.isEmpty { fields["item"] = DiagnosticsStore.correlation(dup.itemId) }
+        if !imageSession.isEmpty { fields["session"] = DiagnosticsStore.correlation(imageSession) }
+        DiagnosticsStore.shared.record("session-sync", "transcript_duplicate_row", fields: fields)
+      }
     } else {
       projected = transcript.rows(
         processEntryID: processEntryID,
@@ -423,10 +442,12 @@ extension LodyChatView {
           let bodyText = (pendingSend.displayText ?? pendingSend.text).trimmingCharacters(in: .whitespacesAndNewlines)
           if !bodyText.isEmpty {
             let pendingTime = pendingSend.startedAt ?? now
+            let uncertainDelivery = pendingSend.reconnect == true
+              || ["unknown", "uploaded"].contains(pendingSend.phase ?? "")
             let pendingDelivery: String
             if pendingSend.guide == true {
               pendingDelivery = "queued_mid_round"
-            } else if paConfig.holdMs > 0 && !trimmedText.hasPrefix("/") {
+            } else if uncertainDelivery || (paConfig.holdMs > 0 && !trimmedText.hasPrefix("/")) {
               pendingDelivery = "holding"
             } else {
               pendingDelivery = "delivered"
@@ -470,6 +491,29 @@ extension LodyChatView {
             text: reason,
             actionable: true,
             attention: true
+          ))
+        } else if pendingSend.reconnect == true || ["unknown", "uploaded"].contains(pendingSend.phase ?? "") {
+          let recoverable = ["unknown", "uploaded"].contains(pendingSend.phase ?? "") && pendingSend.guide != true
+          let baseStatus = pendingSend.status.isEmpty
+            ? String(localized: "send.status.awaitingConnection", bundle: .lody)
+            : pendingSend.status
+          let label: String
+          if pendingSend.phase == "unknown" && pendingSend.reconciling == true {
+            label = baseStatus
+          } else if pendingSend.phase == "unknown" && recoverable {
+            label = String(localized: "send.recover.title", bundle: .lody) + " · " + String(localized: "send.recover.action", bundle: .lody)
+          } else if pendingSend.phase == "unknown" {
+            label = String(localized: "send.recover.title", bundle: .lody) + " · " + String(localized: "send.forget.hint", bundle: .lody)
+          } else {
+            label = baseStatus
+          }
+          projected.append(ChatRow(
+            id: pendingSend.id + ":delivery",
+            entryID: pendingSend.id,
+            kind: "delivery",
+            text: label,
+            actionable: pendingSend.phase == "unknown" || recoverable,
+            attention: pendingSend.phase == "unknown"
           ))
         }
       } else {
