@@ -1,3 +1,12 @@
+import {
+  PaEnsureParams,
+  PaLineExpandParams,
+  PaLineFoldParams,
+  PaLinePinParams,
+  PaReactParams,
+  PaSwitchHostParams,
+  PaUpdateSettingsParams,
+} from '../../contract/pa.ts';
 import type { Catalog } from '../../models/catalog.ts';
 import type { MachinePresence } from '../../models/machines.ts';
 import {
@@ -55,7 +64,7 @@ export function resolvePaRpcTargetMachineId(input: {
   for (const id of machineIds) {
     if (eligible(id)) return id;
   }
-  return hostId ?? preferredMachineId;
+  return undefined;
 }
 
 export type PaRpcTransport = (
@@ -161,7 +170,8 @@ export function registerPa(ctx: RuntimeContext, transport?: PaRpcTransport) {
     ctx.publish();
   }
 
-  channel.handle('paEnsure', async (args) => {
+  channel.handle('paEnsure', async (rawArgs) => {
+    const args = PaEnsureParams.parse(rawArgs);
     const workspaceId = state.workspace;
     const rpcParams: Record<string, unknown> = { schemaVersion: 2 };
     if (args.hostMachineId) rpcParams.hostMachineId = args.hostMachineId;
@@ -213,7 +223,8 @@ export function registerPa(ctx: RuntimeContext, transport?: PaRpcTransport) {
     };
   });
 
-  channel.handle('paLineExpand', async (args) => {
+  channel.handle('paLineExpand', async (rawArgs) => {
+    const args = PaLineExpandParams.parse(rawArgs);
     const rpcParams: Record<string, unknown> = { nodeId: args.nodeId };
     if (args.offset !== undefined) rpcParams.offset = args.offset;
     if (args.limit !== undefined) rpcParams.limit = args.limit;
@@ -253,7 +264,8 @@ export function registerPa(ctx: RuntimeContext, transport?: PaRpcTransport) {
     };
   });
 
-  channel.handle('paLinePin', async (args) => {
+  channel.handle('paLinePin', async (rawArgs) => {
+    const args = PaLinePinParams.parse(rawArgs);
     const { result } = await invokePaRpc<{
       ok: boolean;
       nodeId: string;
@@ -276,7 +288,8 @@ export function registerPa(ctx: RuntimeContext, transport?: PaRpcTransport) {
     };
   });
 
-  channel.handle('paLineFold', async (args) => {
+  channel.handle('paLineFold', async (rawArgs) => {
+    const args = PaLineFoldParams.parse(rawArgs);
     const rpcParams: Record<string, unknown> = {
       trigger: args.trigger ?? 'manual',
     };
@@ -302,7 +315,8 @@ export function registerPa(ctx: RuntimeContext, transport?: PaRpcTransport) {
     };
   });
 
-  channel.handle('paSwitchHost', async (args) => {
+  channel.handle('paSwitchHost', async (rawArgs) => {
+    const args = PaSwitchHostParams.parse(rawArgs);
     const workspaceId = state.workspace;
     const { result, targetMachineId } = await invokePaRpc<{
       ok: boolean;
@@ -341,7 +355,8 @@ export function registerPa(ctx: RuntimeContext, transport?: PaRpcTransport) {
     };
   });
 
-  channel.handle('paUpdateSettings', async (args) => {
+  channel.handle('paUpdateSettings', async (rawArgs) => {
+    const args = PaUpdateSettingsParams.parse(rawArgs);
     const workspaceId = state.workspace;
     const rpcParams: Record<string, unknown> = { schemaVersion: 2 };
     const patch = args.patch;
@@ -374,7 +389,8 @@ export function registerPa(ctx: RuntimeContext, transport?: PaRpcTransport) {
     };
   });
 
-  channel.handle('paReact', async (args) => {
+  channel.handle('paReact', async (rawArgs) => {
+    const args = PaReactParams.parse(rawArgs);
     const rpcParams: Record<string, unknown> = {
       targetId: args.targetId,
       emoji: args.emoji,

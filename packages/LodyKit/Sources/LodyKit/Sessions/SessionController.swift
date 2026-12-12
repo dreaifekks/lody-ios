@@ -899,7 +899,11 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
       configuration.baseForegroundColor = .label
       configuration.cornerStyle = .capsule
       button.configuration = configuration
-      NSLayoutConstraint.activate([button.widthAnchor.constraint(equalToConstant: 44), button.heightAnchor.constraint(equalToConstant: 44)])
+      let width = button.widthAnchor.constraint(equalToConstant: 44)
+      if button === paTreeButton || button === paSettingsButton {
+        width.priority = UILayoutPriority(999)
+      }
+      NSLayoutConstraint.activate([width, button.heightAnchor.constraint(equalToConstant: 44)])
     }
     paTreeButton.accessibilityIdentifier = "pa-context-tree-button"
     paTreeButton.accessibilityLabel = String(localized: "pa.tree.title", bundle: .lody)

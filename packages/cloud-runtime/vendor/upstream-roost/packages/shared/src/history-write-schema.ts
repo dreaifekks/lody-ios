@@ -6,6 +6,9 @@ import {
   MessageContentSchema,
   PlanEntrySchema,
   normalizeLegacyAcpSessionConfig,
+  PaDeliveryStateSchema,
+  PaReactionsMapSchema,
+  PaReplyToSchema,
 } from './message-schemas';
 import { SessionTurnTokenUsageSchema } from './session-data/token-usage';
 
@@ -90,6 +93,9 @@ export const HistoryEntryWriteSchema = z.object({
     .optional(),
   finished: z.boolean().optional(),
   sendStatus: z.literal('timeout').optional(),
+  paDelivery: PaDeliveryStateSchema.optional(),
+  paReplyTo: PaReplyToSchema.optional(),
+  paReactions: PaReactionsMapSchema.optional(),
 });
 
 export type HistoryEntryWrite = z.output<typeof HistoryEntryWriteSchema>;

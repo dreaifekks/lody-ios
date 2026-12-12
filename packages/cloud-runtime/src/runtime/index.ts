@@ -1224,10 +1224,6 @@ function publishNow() {
     const hasSyncedCatalog = catalogs.has(id);
     const syncedConfigCount = agentUsage[id]?.configs.length ?? 0;
     const lanAgentCount = meta.machineLanAgentCounts?.[id] ?? 0;
-    const hosting = machineLanHubHosting[id];
-    if (hosting === 'hub_only' && syncedConfigCount > 0) {
-      machineLanHubHosting[id] = 'hub_and_agent';
-    }
     const effectiveHosting = machineLanHubHosting[id];
     machinePaHostEligible[id] = isEligiblePaHostMachine({
       lanHubHosting: effectiveHosting,

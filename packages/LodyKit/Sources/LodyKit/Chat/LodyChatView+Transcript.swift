@@ -447,7 +447,8 @@ extension LodyChatView {
               quickReactions: paConfig.quickReactions,
               groupPosition: .single,
               style: paConfig.style,
-              streaming: false
+              streaming: false,
+              interactive: false
             )
             projected.append(ChatRow(
               id: pendingSend.id + ":user",
@@ -669,51 +670,14 @@ extension LodyChatView {
     measurements = measurements.filter { retainedIDs.contains($0.key) }
     store.retain(retainedIDs)
     var snapshot = NSDiffableDataSourceSnapshot<String, String>()
-    // Preserve contiguous runs of rows by entryID so interleaved PA timelines
-    // (`a1[say_1]`, `u2[user_2]`, `a1[say_2]`) never collapse back into one section.
-    var runs: [(entryID: String, rows: [ChatRow])] = []
-    for row in projected {
-      if let last = runs.last, last.entryID == row.entryID {
-        runs[runs.count - 1].rows.append(row)
-      } else {
-        runs.append((row.entryID, [row]))
-      }
-    }
-    var sectionOccurrences: [String: Int] = [:]
+    let diffableSections = Self.buildDiffableSections(for: projected)
     var nextSectionBounds: [String: (first: String, last: String)] = [:]
-    nextSectionBounds.reserveCapacity(runs.count + 1)
-    for run in runs {
-      let id = run.entryID
-      let entryRows = run.rows
-      guard !entryRows.isEmpty else { continue }
-      let occurrence = sectionOccurrences[id, default: 0]
-      sectionOccurrences[id] = occurrence + 1
-      let sectionID = occurrence == 0 ? id : "\(id)#\(occurrence)"
-      if let duration = entryRows.firstIndex(where: { $0.kind == "duration" }) {
-        // The local timer already occupies the reply section. Server takeover
-        // replaces its contents without moving the timer across section insets.
-        if duration > 0 {
-          let headIds = entryRows[..<duration].map(\.id)
-          snapshot.appendSections([sectionID])
-          snapshot.appendItems(headIds, toSection: sectionID)
-          if let first = headIds.first, let last = headIds.last {
-            nextSectionBounds[sectionID] = (first: first, last: last)
-          }
-        }
-        let tailIds = entryRows[duration...].map(\.id)
-        let replySection = entryRows[duration].id
-        snapshot.appendSections([replySection])
-        snapshot.appendItems(tailIds, toSection: replySection)
-        if let first = tailIds.first, let last = tailIds.last {
-          nextSectionBounds[replySection] = (first: first, last: last)
-        }
-      } else {
-        let itemIds = entryRows.map(\.id)
-        snapshot.appendSections([sectionID])
-        snapshot.appendItems(itemIds, toSection: sectionID)
-        if let first = itemIds.first, let last = itemIds.last {
-          nextSectionBounds[sectionID] = (first: first, last: last)
-        }
+    nextSectionBounds.reserveCapacity(diffableSections.count)
+    for section in diffableSections {
+      snapshot.appendSections([section.sectionID])
+      snapshot.appendItems(section.itemIDs, toSection: section.sectionID)
+      if let first = section.itemIDs.first, let last = section.itemIDs.last {
+        nextSectionBounds[section.sectionID] = (first: first, last: last)
       }
     }
     retiringPaSectionBounds = paSectionBounds
@@ -1046,5 +1010,79 @@ extension LodyChatView {
       try? data.write(to: FileManager.default.temporaryDirectory.appendingPathComponent("lody-chat-loading.json"), options: .atomic)
     }
     historyLoadStarted = 0
+  }
+
+  /// Builds contiguous diffable sections by `entryID` while guaranteeing globally unique section IDs
+  /// even when `project.ts` has deduplicated duplicate history entry IDs as `a`, `a#1`, etc.
+  static func buildDiffableSections(for projected: [ChatRow]) -> [(sectionID: String, itemIDs: [String])] {
+    var runs: [(entryID: String, rows: [ChatRow])] = []
+    var reservedIDs = Set<String>()
+    for row in projected {
+      reservedIDs.insert(row.entryID)
+      if row.kind == "duration" {
+        reservedIDs.insert(row.id)
+      }
+      if let last = runs.last, last.entryID == row.entryID {
+        runs[runs.count - 1].rows.append(row)
+      } else {
+        runs.append((row.entryID, [row]))
+      }
+    }
+
+    var emittedSectionIDs = Set<String>()
+    var sectionOccurrences: [String: Int] = [:]
+    var sections: [(sectionID: String, itemIDs: [String])] = []
+    sections.reserveCapacity(runs.count + 1)
+
+    func allocateSectionID(preferred: String, allowPreferredIfUnused: Bool, hintIndex: Int) -> String {
+      if allowPreferredIfUnused && !emittedSectionIDs.contains(preferred) {
+        emittedSectionIDs.insert(preferred)
+        return preferred
+      }
+      var seq = max(1, hintIndex)
+      var candidate = "\(preferred)##run\(seq)"
+      while emittedSectionIDs.contains(candidate) || reservedIDs.contains(candidate) {
+        seq += 1
+        candidate = "\(preferred)##run\(seq)"
+      }
+      emittedSectionIDs.insert(candidate)
+      return candidate
+    }
+
+    for run in runs {
+      let id = run.entryID
+      let entryRows = run.rows
+      guard !entryRows.isEmpty else { continue }
+      let occurrence = sectionOccurrences[id, default: 0]
+      sectionOccurrences[id] = occurrence + 1
+      if let duration = entryRows.firstIndex(where: { $0.kind == "duration" }) {
+        // The local timer already occupies the reply section. Server takeover
+        // replaces its contents without moving the timer across section insets.
+        if duration > 0 {
+          let headSectionID = allocateSectionID(
+            preferred: id,
+            allowPreferredIfUnused: occurrence == 0,
+            hintIndex: occurrence
+          )
+          let headIds = entryRows[..<duration].map(\.id)
+          sections.append((sectionID: headSectionID, itemIDs: headIds))
+        }
+        let replySectionID = allocateSectionID(
+          preferred: entryRows[duration].id,
+          allowPreferredIfUnused: true,
+          hintIndex: occurrence
+        )
+        let tailIds = entryRows[duration...].map(\.id)
+        sections.append((sectionID: replySectionID, itemIDs: tailIds))
+      } else {
+        let sectionID = allocateSectionID(
+          preferred: id,
+          allowPreferredIfUnused: occurrence == 0,
+          hintIndex: occurrence
+        )
+        sections.append((sectionID: sectionID, itemIDs: entryRows.map(\.id)))
+      }
+    }
+    return sections
   }
 }

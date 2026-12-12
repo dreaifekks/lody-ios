@@ -23,6 +23,7 @@ export const SESSION_DIRECTORY_SCALAR_KEYS = [
   'acpTurnId',
   'startedAt',
   'permissionWaitMs',
+  'paDelivery',
 ] as const;
 
 const record = (value: unknown): value is Record<string, unknown> =>
@@ -50,6 +51,12 @@ export function pickDirectoryScalars(source: unknown): SessionDirectoryScalars |
   if (typeof source.startedAt === 'number') scalars.startedAt = source.startedAt;
   if (typeof source.permissionWaitMs === 'number')
     scalars.permissionWaitMs = source.permissionWaitMs;
+  if (
+    source.paDelivery === 'holding' ||
+    source.paDelivery === 'queued_mid_round' ||
+    source.paDelivery === 'delivered'
+  )
+    scalars.paDelivery = source.paDelivery;
   return scalars as SessionDirectoryScalars;
 }
 

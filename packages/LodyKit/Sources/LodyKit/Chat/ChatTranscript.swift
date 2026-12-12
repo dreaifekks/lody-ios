@@ -524,6 +524,7 @@ struct ChatPaSay: Decodable, Equatable, Sendable {
   var react: React? = nil
   var streaming: Bool = false
   var authoritative: Bool? = nil
+  var interactive: Bool? = nil
   var provisional: Bool? = nil
   var end: Bool? = nil
   var timestampMs: Double? = nil
@@ -531,6 +532,12 @@ struct ChatPaSay: Decodable, Equatable, Sendable {
   var isProvisional: Bool {
     if let provisional { return provisional }
     return authoritative == false
+  }
+
+  var isInteractive: Bool {
+    if let interactive { return interactive }
+    if !isProvisional { return true }
+    return !streaming
   }
 }
 
@@ -587,6 +594,7 @@ struct ChatPaBubbleData: Equatable, Sendable {
   var groupPosition: ChatPaBubbleGroupPosition
   let style: String
   let streaming: Bool
+  var interactive: Bool = true
 }
 
 struct ChatPaConfig: Equatable, Sendable {

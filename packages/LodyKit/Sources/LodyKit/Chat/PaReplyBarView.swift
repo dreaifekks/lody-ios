@@ -64,34 +64,52 @@ final class PaReplyBarView: UIView {
       subview.translatesAutoresizingMaskIntoConstraints = false
     }
 
+    let collapsiblePriority = UILayoutPriority(999)
+    let containerTop = container.topAnchor.constraint(equalTo: topAnchor, constant: 4)
+    containerTop.priority = collapsiblePriority
+    let containerBottom = container.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2)
+    containerBottom.priority = collapsiblePriority
+    let stripeTop = stripe.topAnchor.constraint(equalTo: container.topAnchor, constant: 6)
+    stripeTop.priority = collapsiblePriority
+    let stripeBottom = stripe.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -6)
+    stripeBottom.priority = collapsiblePriority
+    let iconHeight = icon.heightAnchor.constraint(equalToConstant: 12)
+    iconHeight.priority = collapsiblePriority
+    let authorTop = authorLabel.topAnchor.constraint(equalTo: container.topAnchor, constant: 4)
+    authorTop.priority = collapsiblePriority
+    let quoteTop = quoteLabel.topAnchor.constraint(equalTo: authorLabel.bottomAnchor, constant: 1)
+    quoteTop.priority = collapsiblePriority
+    let clearHeight = clearButton.heightAnchor.constraint(equalToConstant: 44)
+    clearHeight.priority = collapsiblePriority
+
     NSLayoutConstraint.activate([
-      container.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+      containerTop,
       container.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
       container.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-      container.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
+      containerBottom,
 
       stripe.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 8),
-      stripe.topAnchor.constraint(equalTo: container.topAnchor, constant: 6),
-      stripe.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -6),
+      stripeTop,
+      stripeBottom,
       stripe.widthAnchor.constraint(equalToConstant: 2.5),
 
       icon.leadingAnchor.constraint(equalTo: stripe.trailingAnchor, constant: 8),
       icon.centerYAnchor.constraint(equalTo: authorLabel.centerYAnchor),
       icon.widthAnchor.constraint(equalToConstant: 12),
-      icon.heightAnchor.constraint(equalToConstant: 12),
+      iconHeight,
 
       authorLabel.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 4),
-      authorLabel.topAnchor.constraint(equalTo: container.topAnchor, constant: 4),
+      authorTop,
       authorLabel.trailingAnchor.constraint(lessThanOrEqualTo: clearButton.leadingAnchor, constant: -4),
 
       quoteLabel.leadingAnchor.constraint(equalTo: stripe.trailingAnchor, constant: 8),
-      quoteLabel.topAnchor.constraint(equalTo: authorLabel.bottomAnchor, constant: 1),
+      quoteTop,
       quoteLabel.trailingAnchor.constraint(lessThanOrEqualTo: clearButton.leadingAnchor, constant: -4),
 
       clearButton.trailingAnchor.constraint(equalTo: container.trailingAnchor),
       clearButton.centerYAnchor.constraint(equalTo: container.centerYAnchor),
       clearButton.widthAnchor.constraint(equalToConstant: 44),
-      clearButton.heightAnchor.constraint(equalToConstant: 44),
+      clearHeight,
     ])
   }
 

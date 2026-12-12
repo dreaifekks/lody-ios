@@ -18,9 +18,9 @@ export const PaAttentionPromptScope = z
 
 export const PaReplyTo = z
   .object({
-    targetId: z.string().min(1).max(256),
+    targetId: z.string().trim().min(1).max(256),
     from: z.enum(['pa', 'user', 'session_card']),
-    linkedSessionId: z.string().min(1).max(256).optional(),
+    linkedSessionId: z.string().trim().min(1).max(256).optional(),
     quote: z.string().max(1_000),
   })
   .meta({ id: 'PaReplyTo' });
@@ -44,10 +44,10 @@ export const PaSetting = z
 
 export const PaEnsureParams = z
   .object({
-    hostMachineId: z.string().min(1).max(256).optional(),
-    agentConfigId: z.string().min(1).max(256).optional(),
-    modelId: z.string().min(1).max(256).optional(),
-    modeId: z.string().min(1).max(128).optional(),
+    hostMachineId: z.string().trim().min(1).max(256).optional(),
+    agentConfigId: z.string().trim().min(1).max(256).optional(),
+    modelId: z.string().trim().min(1).max(256).optional(),
+    modeId: z.string().trim().min(1).max(128).optional(),
     legacyBoardsMode: PaLegacyBoardsMode.optional(),
     holdMs: z.number().int().min(0).max(10_000).optional(),
   })
@@ -196,7 +196,7 @@ export const PaLineFoldResult = z
 
 export const PaSwitchHostParams = z
   .object({
-    targetMachineId: z.string().min(1).max(256),
+    targetMachineId: z.string().trim().min(1).max(256),
   })
   .meta({ id: 'PaSwitchHostParams' });
 
@@ -220,14 +220,14 @@ export const PaFlushHoldResult = z
 
 export const PaSettingsPatch = z
   .object({
-    hostMachineId: z.string().min(1).max(256).optional(),
+    hostMachineId: z.string().trim().min(1).max(256).optional(),
     legacyBoardsMode: PaLegacyBoardsMode.optional(),
     holdMs: z.number().int().min(0).max(10_000).optional(),
     messageStyle: PaMessageStyle.optional(),
-    displayName: z.string().min(1).max(48).optional(),
-    avatar: z.string().max(512).optional(),
+    displayName: z.string().trim().min(1).max(48).optional(),
+    avatar: z.string().trim().max(512).optional(),
     quickReactions: z
-      .array(z.string().min(1).max(16))
+      .array(z.string().trim().min(1).max(16))
       .min(1)
       .max(12)
       .optional(),
@@ -251,10 +251,10 @@ export const PaUpdateSettingsResult = z
 
 export const PaReactParams = z
   .object({
-    turnId: z.string().min(1).max(256).optional(),
-    targetId: z.string().min(1).max(256),
+    turnId: z.string().trim().min(1).max(256).optional(),
+    targetId: z.string().trim().min(1).max(256),
     quote: z.string().max(1_000).optional(),
-    emoji: z.string().min(1).max(32),
+    emoji: z.string().trim().min(1).max(32),
     active: z.boolean(),
   })
   .meta({ id: 'PaReactParams' });

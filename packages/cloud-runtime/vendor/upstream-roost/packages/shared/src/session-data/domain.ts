@@ -59,6 +59,9 @@ export type SessionTurn = {
   readonly permissionWaitMs?: number;
   readonly finished?: boolean;
   readonly sendStatus?: 'timeout';
+  readonly paDelivery?: import('../message-schemas').PaDeliveryState;
+  readonly paReplyTo?: import('../message-schemas').PaReplyTo;
+  readonly paReactions?: import('../message-schemas').PaReactionsMap;
 };
 
 /**
@@ -86,6 +89,9 @@ export interface SessionTurnWritableValues {
   plan: readonly unknown[] | undefined;
   finished: boolean | undefined;
   sendStatus: 'timeout' | undefined;
+  paDelivery: import('../message-schemas').PaDeliveryState | undefined;
+  paReplyTo: import('../message-schemas').PaReplyTo | undefined;
+  paReactions: import('../message-schemas').PaReactionsMap | undefined;
 }
 
 export type SessionWritableField = keyof SessionTurnWritableValues;
@@ -146,6 +152,7 @@ export type SessionDirectoryScalars = {
   readonly acpTurnId?: string;
   readonly startedAt?: number;
   readonly permissionWaitMs?: number;
+  readonly paDelivery?: import('../message-schemas').PaDeliveryState;
 };
 
 /** Detached identity, state and configuration fields. */

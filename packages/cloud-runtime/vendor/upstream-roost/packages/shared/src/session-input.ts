@@ -19,6 +19,8 @@ import {
   AgentConfigCliTypeSchema,
   SessionInputBlocksSchema,
   normalizeSessionTurnInputConfig,
+  type PaDeliveryState,
+  type PaReplyTo,
 } from './message-schemas';
 
 type BaseSessionHistoryItem = NonNullable<SessionHistoryInput['items']>[number];
@@ -55,6 +57,8 @@ export type PendingUserHistoryEntry = {
   read: false;
   fileDiff: [];
   finished: true;
+  paDelivery?: PaDeliveryState;
+  paReplyTo?: PaReplyTo;
 };
 
 export type SessionConversationConfig = {
@@ -870,5 +874,11 @@ export const buildPendingUserHistoryEntry = (args: {
     read: false,
     fileDiff: [],
     finished: true,
+    ...((args.inputConfig as { paDelivery?: PaDeliveryState } | undefined)?.paDelivery
+      ? { paDelivery: (args.inputConfig as { paDelivery: PaDeliveryState }).paDelivery }
+      : {}),
+    ...((args.inputConfig as { paReplyTo?: PaReplyTo } | undefined)?.paReplyTo
+      ? { paReplyTo: (args.inputConfig as { paReplyTo: PaReplyTo }).paReplyTo }
+      : {}),
   };
 };

@@ -82,6 +82,7 @@ export type PaSaySummary = {
   timestampMs: number;
   streaming: boolean;
   authoritative?: boolean;
+  interactive?: boolean;
   replyTo?: string;
   react?: string;
   end?: boolean;
@@ -245,24 +246,22 @@ export function normalizeWorkspaceHebi8PaSetting(
 export function classifyLanHubHosting(
   lanHubRole: unknown,
   lanAgentCount: number,
-  syncedConfigCount = 0,
+  _syncedConfigCount = 0,
 ): LanHubHostingKind | undefined {
   const role = asRecord(lanHubRole);
   if (!role) return undefined;
   if (role.hosting === 'hub_only') return 'hub_only';
   if (role.hosting === 'hub_and_agent') return 'hub_and_agent';
   if (role.hosting === true) {
-    return lanAgentCount > 0 || syncedConfigCount > 0
-      ? 'hub_and_agent'
-      : 'hub_only';
+    return lanAgentCount > 0 ? 'hub_and_agent' : 'hub_only';
   }
   return undefined;
 }
 
 /**
- * Filters out `--no-agent` hub-only machines (hosting without active `lanAgents`
- * or synced configs) and machines whose synced agent catalog has zero agents
- * (aligned with CLI `isEligiblePaHostMachine`).
+ * Filters out `--no-agent` hub-only machines (hosting without active `lanAgents`)
+ * and non-hub machines whose synced agent catalog has zero agents
+ * (1:1 with `@lody/shared` `isEligiblePaHostMachine`).
  */
 export function isEligiblePaHostMachine(input: {
   lanHubHosting?: LanHubHostingKind | boolean;
@@ -281,8 +280,11 @@ export function isEligiblePaHostMachine(input: {
     Number.isFinite(input.syncedConfigCount)
       ? Math.max(0, input.syncedConfigCount)
       : 0;
-  if (input.lanHubHosting === 'hub_only' || input.lanHubHosting === true) {
-    return lanAgentCount > 0 || syncedConfigCount > 0;
+  if (
+    input.lanHubHosting === 'hub_only' ||
+    (input.lanHubHosting === true && lanAgentCount === 0)
+  ) {
+    return false;
   }
   if (
     input.hasAgentCatalog === true &&
@@ -891,8 +893,6 @@ function scanStreamingPaSayJsonAt(
   i += 1;
 
   const parts: string[] = [];
-  let fallbackText: string | undefined;
-  let sawEnvelopeFields = false;
   let replyTo: string | undefined;
   let react: string | undefined;
   let end: boolean | undefined;
@@ -921,10 +921,6 @@ function scanStreamingPaSayJsonAt(
     if (i >= src.length || src[i] !== ':') break;
     i = skipJsonWhitespace(src, i + 1);
     if (i >= src.length) break;
-
-    if (key.value === 'server' || key.value === 'tool') {
-      sawEnvelopeFields = true;
-    }
 
     if (key.value === 'parts' && src[i] === '[') {
       i += 1;
@@ -960,9 +956,7 @@ function scanStreamingPaSayJsonAt(
     }
 
     if (
-      (key.value === 'arguments' ||
-        key.value === 'argumentsJson' ||
-        key.value === 'input') &&
+      (key.value === 'arguments' || key.value === 'argumentsJson') &&
       depth < MAX_STREAMING_JSON_WRAP_DEPTH
     ) {
       if (src[i] === '"') {
@@ -975,10 +969,7 @@ function scanStreamingPaSayJsonAt(
         if (!val.complete) break;
         continue;
       }
-      if (
-        (key.value === 'arguments' || key.value === 'input') &&
-        src[i] === '{'
-      ) {
+      if (key.value === 'arguments' && src[i] === '{') {
         const inner = scanStreamingPaSayJsonAt(src, i, depth + 1);
         if (inner.parsed && !nestedFromEnvelope) {
           nestedFromEnvelope = inner.parsed;
@@ -987,17 +978,6 @@ function scanStreamingPaSayJsonAt(
         i = inner.nextIndex;
         continue;
       }
-    }
-
-    if (key.value === 'text' && src[i] === '"') {
-      const val = decodeStreamingJsonStringAt(src, i);
-      i = val.nextIndex;
-      const cleaned = trimOuterBlankLines(val.value);
-      if (cleaned.length > 0) {
-        fallbackText = cleaned;
-      }
-      if (!val.complete) break;
-      continue;
     }
 
     if (key.value === 'replyTo' && src[i] === '"') {
@@ -1049,10 +1029,6 @@ function scanStreamingPaSayJsonAt(
     if (i <= loopStart) break;
   }
 
-  if (parts.length === 0 && !sawEnvelopeFields && fallbackText) {
-    parts.push(fallbackText);
-  }
-
   const direct: ParsedStreamingPaSayInput | null =
     parts.length > 0 || react || end
       ? {
@@ -1082,9 +1058,7 @@ function parseStreamingPaSayInputAt(
 
   if (isCodexEnvelope(record)) {
     const wrapped =
-      record.arguments ??
-      (record as Record<string, unknown>).argumentsJson ??
-      (record as Record<string, unknown>).input;
+      record.arguments ?? (record as Record<string, unknown>).argumentsJson;
     return wrapped !== undefined
       ? parseStreamingPaSayInputAt(wrapped, depth + 1)
       : null;
@@ -1100,21 +1074,12 @@ function parseStreamingPaSayInputAt(
     if (parsed) return parsed;
   }
 
-  if (typeof record.input === 'string' || asRecord(record.input)) {
-    const parsed = parseStreamingPaSayInputAt(record.input, depth + 1);
-    if (parsed) return parsed;
-  }
-
   const parts = Array.isArray(record.parts)
     ? record.parts
         .filter((part): part is string => typeof part === 'string')
         .map((part) => trimOuterBlankLines(part))
         .filter((part) => part.length > 0)
     : [];
-  if (parts.length === 0 && typeof record.text === 'string') {
-    const fallback = trimOuterBlankLines(record.text);
-    if (fallback.length > 0) parts.push(fallback);
-  }
   const replyTo = nonEmptyString(record.replyTo);
   const react = nonEmptyString(record.react);
   const end = record.end === true ? true : undefined;
@@ -1129,9 +1094,10 @@ function parseStreamingPaSayInputAt(
 }
 
 /**
- * Linear-time incremental parser for streaming `lody_pa_say` `rawInput`:
+ * Linear-time incremental parser for streaming `lody_pa_say` `rawInput`
+ * (1:1 with `@lody/shared` `parseStreamingPaSayInput`):
  * supports incomplete JSON strings, Codex `{ server, tool, arguments }` envelopes
- * (while isolating `toolSummary`), `argumentsJson` / `input` wrappers, and parsed objects.
+ * (while isolating `toolSummary`), `argumentsJson` wrappers, and parsed objects.
  */
 export function parseStreamingPaSayInput(
   rawInput: unknown,
@@ -1143,15 +1109,18 @@ export function parseStreamingPaSayParts(rawInput: unknown): string[] {
   return parseStreamingPaSayInput(rawInput)?.parts ?? [];
 }
 
-function parseIsoTimestampMs(value: unknown): number | undefined {
-  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
-    return value;
-  }
+function parseIsoStringTimestampMs(value: unknown): number | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > 64) return undefined;
   const parsed = Date.parse(trimmed);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function parseRecordedAtMs(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? value
+    : undefined;
 }
 
 export function pickEarlierPaSayTimestampMs(
@@ -1171,11 +1140,13 @@ export function extractPaSayFirstSeenTimestampMs(item: {
   recordedAtMs?: unknown;
 }): number | undefined {
   const metaLody = asRecord(asRecord(item._meta)?.lody);
-  const metaSay = asRecord(metaLody?.paSay);
+  const metaSay =
+    metaLody?.paSay !== undefined
+      ? parseAuthoritativePaSayRecord(metaLody, metaLody.paSayTimestamp)
+      : null;
   const siblingMs =
-    parseIsoTimestampMs(metaLody?.paSayTimestamp) ??
-    parseIsoTimestampMs(metaSay?.timestamp);
-  const recordedMs = parseIsoTimestampMs(item.recordedAtMs);
+    metaSay?.timestampMs ?? parseIsoStringTimestampMs(metaLody?.paSayTimestamp);
+  const recordedMs = parseRecordedAtMs(item.recordedAtMs);
   return pickEarlierPaSayTimestampMs(siblingMs, recordedMs);
 }
 
@@ -1190,24 +1161,49 @@ function parseAuthoritativePaSayRecord(
   react?: string;
   end?: boolean;
 } | null {
-  const payload = asRecord(record.paSay) ?? record;
-  const spokeId = nonEmptyString(payload.spokeId);
+  const rawCandidate = record.paSay !== undefined ? record.paSay : record;
+  const payload = asRecord(rawCandidate);
+  if (!payload) return null;
+  if (typeof payload.spokeId !== 'string') return null;
+  const spokeId = payload.spokeId.trim();
   if (!spokeId || spokeId.length > 128) return null;
-  if (!Array.isArray(payload.parts)) return null;
+  if (!Array.isArray(payload.parts) || payload.parts.length > 32) return null;
   const parts: string[] = [];
   for (const part of payload.parts) {
-    if (typeof part !== 'string') continue;
-    if (part.length > 64 * 1024) parts.push(part.slice(0, 64 * 1024));
-    else parts.push(part);
-    if (parts.length >= 32) break;
+    if (typeof part !== 'string' || part.length > 64 * 1024) return null;
+    parts.push(part);
   }
-  const replyTo = nonEmptyString(payload.replyTo);
-  const react = nonEmptyString(payload.react);
-  const end = payload.end === true ? true : undefined;
+  let replyTo: string | undefined;
+  if (payload.replyTo !== undefined) {
+    if (typeof payload.replyTo !== 'string') return null;
+    const trimmed = payload.replyTo.trim();
+    if (!trimmed || trimmed.length > 256) return null;
+    replyTo = trimmed;
+  }
+  let react: string | undefined;
+  if (payload.react !== undefined) {
+    if (typeof payload.react !== 'string') return null;
+    const trimmed = payload.react.trim();
+    if (!trimmed || trimmed.length > 32) return null;
+    react = trimmed;
+  }
+  let end: boolean | undefined;
+  if (payload.end !== undefined) {
+    if (typeof payload.end !== 'boolean') return null;
+    if (payload.end) end = true;
+  }
+  if (
+    payload.timestamp !== undefined &&
+    (typeof payload.timestamp !== 'string' ||
+      payload.timestamp.length < 1 ||
+      payload.timestamp.length > 64)
+  ) {
+    return null;
+  }
   const timestampMs =
-    parseIsoTimestampMs(siblingTimestamp) ??
-    parseIsoTimestampMs(record.paSayTimestamp) ??
-    parseIsoTimestampMs(payload.timestamp);
+    parseIsoStringTimestampMs(siblingTimestamp) ??
+    parseIsoStringTimestampMs(record.paSayTimestamp) ??
+    parseIsoStringTimestampMs(payload.timestamp);
   return {
     spokeId,
     parts,
@@ -1247,13 +1243,14 @@ export function extractPaSayFromToolItem(
   const provisionalId = provisionalPaSaySpokeId(toolCallId);
 
   const metaLody = asRecord(asRecord(item._meta)?.lody);
-  const recordedAtMs = parseIsoTimestampMs(item.recordedAtMs);
+  const recordedAtMs = parseRecordedAtMs(item.recordedAtMs);
   const fromMeta =
     metaLody?.paSay !== undefined
       ? parseAuthoritativePaSayRecord(metaLody, metaLody.paSayTimestamp)
       : null;
   const siblingTimestampMs = pickEarlierPaSayTimestampMs(
-    fromMeta?.timestampMs ?? parseIsoTimestampMs(metaLody?.paSayTimestamp),
+    fromMeta?.timestampMs ??
+      parseIsoStringTimestampMs(metaLody?.paSayTimestamp),
     recordedAtMs,
   );
   const fromMetaAuthoritative =
@@ -1268,6 +1265,7 @@ export function extractPaSayFromToolItem(
       timestampMs: resolvedTs,
       streaming: false,
       authoritative: true,
+      interactive: true,
       ...(fromMeta.replyTo ? { replyTo: fromMeta.replyTo } : {}),
       ...(fromMeta.react ? { react: fromMeta.react } : {}),
       ...(fromMeta.end ? { end: true } : {}),
@@ -1286,6 +1284,7 @@ export function extractPaSayFromToolItem(
         fallbackTimestampMs,
       streaming,
       authoritative: false,
+      interactive: isCompleted,
       ...(fromMeta.replyTo ? { replyTo: fromMeta.replyTo } : {}),
       ...(fromMeta.react ? { react: fromMeta.react } : {}),
       ...(fromMeta.end ? { end: true } : {}),
@@ -1307,6 +1306,7 @@ export function extractPaSayFromToolItem(
         timestampMs: mergedTs,
         streaming: false,
         authoritative: true,
+        interactive: true,
         ...(parsedOut.replyTo ? { replyTo: parsedOut.replyTo } : {}),
         ...(parsedOut.react ? { react: parsedOut.react } : {}),
         ...(parsedOut.end ? { end: true } : {}),
@@ -1341,6 +1341,7 @@ export function extractPaSayFromToolItem(
                 timestampMs: mergedTs,
                 streaming: false,
                 authoritative: true,
+                interactive: true,
                 ...(parsed.replyTo ? { replyTo: parsed.replyTo } : {}),
                 ...(parsed.react ? { react: parsed.react } : {}),
                 ...(parsed.end ? { end: true } : {}),
@@ -1366,6 +1367,7 @@ export function extractPaSayFromToolItem(
         timestampMs: siblingTimestampMs ?? fallbackTimestampMs,
         streaming,
         authoritative: false,
+        interactive: isCompleted,
         ...(fromInput.replyTo ? { replyTo: fromInput.replyTo } : {}),
         ...(fromInput.react ? { react: fromInput.react } : {}),
         ...(fromInput.end ? { end: true } : {}),
@@ -1382,6 +1384,7 @@ export function extractPaSayFromToolItem(
       timestampMs: siblingTimestampMs ?? fallbackTimestampMs,
       streaming,
       authoritative: false,
+      interactive: isCompleted,
       ...(fromMeta.replyTo ? { replyTo: fromMeta.replyTo } : {}),
       ...(fromMeta.react ? { react: fromMeta.react } : {}),
       ...(fromMeta.end ? { end: true } : {}),
@@ -1521,89 +1524,170 @@ export function selectProvisionalPaSayMatchIndex<T>(
 
 export type ReconcilablePaSayToolItem = {
   readonly itemId: string;
+  readonly rawToolCallId?: string;
   readonly status: string;
   readonly isPaSay?: boolean;
   readonly paSay?: PaSaySummary;
   readonly firstSeenMs?: number;
 };
 
+export type ReconciledPaSayResult = {
+  readonly overrides: Map<number, PaSaySummary | undefined>;
+  readonly orderRanks: Map<number, number>;
+};
+
 /**
- * Reconciles `isPaSay` tool items within an assistant turn against synthetic `pa_say_*`
- * items and duplicate `spokeId`s (1:1 with `@lody/shared` `resolvePaSayTimelineItems`):
+ * Reconciles `isPaSay` tool items within an assistant turn against duplicate raw `toolCallId`s,
+ * synthetic `pa_say_*` items, and duplicate `spokeId`s (1:1 with `@lody/shared` `resolvePaSayTimelineItems`):
+ * - Merges records sharing the same raw `toolCallId` (preserving first `itemId`, earlier real timestamp,
+ *   and preferring authoritative payloads).
  * - Upgrades a matched non-synthetic provisional/empty `tool_call` in place to the authoritative
- *   `PaSaySummary` while preserving its stable `itemId` and earlier first-seen `timestampMs`.
+ *   `PaSaySummary` while preserving its stable `itemId`, earlier real `timestampMs`, and earliest
+ *   logical `itemIndex` (`Math.min(auth.itemIndex, matched.itemIndex)`).
  * - Clears `paSay` on consumed synthetic/duplicate items (and defers ambiguous concurrent
  *   in-progress prefix synthetics until disambiguated) so double-display never occurs.
  * Returns `null` when no overrides are needed.
  */
 export function reconcilePaSayToolItems(
   items: readonly ReconcilablePaSayToolItem[],
-): Map<number, PaSaySummary | undefined> | null {
+): ReconciledPaSayResult | null {
   type ExtractedEntry = {
     itemIndex: number;
+    logicalOrderIndex: number;
     itemId: string;
+    rawId: string;
     say: PaSaySummary;
     authoritative: boolean;
+    interactive: boolean;
     synthetic: boolean;
     isInProgress: boolean;
-    firstSeenMs?: number;
+    realFirstSeenMs?: number;
   };
   type EmptyInProgressEntry = {
     itemIndex: number;
     itemId: string;
-    firstSeenMs?: number;
+    rawId: string;
+    realFirstSeenMs?: number;
   };
 
-  let hasSyntheticOrDuplicate = false;
+  let needsReconcile = false;
   const seenSpokeCheck = new Set<string>();
+  const seenRawIdCheck = new Set<string>();
   for (const item of items) {
-    if (!item.isPaSay || item.status === 'failed') continue;
-    if (item.itemId.startsWith('pa_say_')) {
-      hasSyntheticOrDuplicate = true;
+    if (!item.isPaSay) continue;
+    const rawId = item.rawToolCallId ?? item.itemId;
+    if (seenRawIdCheck.has(rawId)) {
+      needsReconcile = true;
+      break;
+    }
+    seenRawIdCheck.add(rawId);
+    if (item.status === 'failed') continue;
+    if (rawId.startsWith('pa_say_')) {
+      needsReconcile = true;
       break;
     }
     if (item.paSay) {
       if (seenSpokeCheck.has(item.paSay.spokeId)) {
-        hasSyntheticOrDuplicate = true;
+        needsReconcile = true;
         break;
       }
       seenSpokeCheck.add(item.paSay.spokeId);
     }
   }
-  if (!hasSyntheticOrDuplicate) return null;
+  if (!needsReconcile) return null;
 
-  const bySpokeId: ExtractedEntry[] = [];
-  const spokeIdIndex = new Map<string, number>();
-  const emptyInProgressList: EmptyInProgressEntry[] = [];
+  const extracted: ExtractedEntry[] = [];
+  const seenRawIds = new Map<string, number>();
+  const emptyInProgressByRawId = new Map<string, EmptyInProgressEntry>();
   const suppressedIndices = new Set<number>();
+  const orderRanks = new Map<number, number>();
 
   for (let itemIndex = 0; itemIndex < items.length; itemIndex += 1) {
     const item = items[itemIndex]!;
-    if (!item.isPaSay || item.status === 'failed') continue;
-    const isSynthetic = item.itemId.startsWith('pa_say_');
+    if (!item.isPaSay) continue;
+    const rawId = item.rawToolCallId ?? item.itemId;
+    if (item.status === 'failed') {
+      emptyInProgressByRawId.delete(rawId);
+      continue;
+    }
+    const isSynthetic = rawId.startsWith('pa_say_');
     const isInProgress = item.status !== 'completed';
+    const realTs = pickEarlierPaSayTimestampMs(
+      item.firstSeenMs,
+      item.paSay?.timestampMs,
+    );
     if (!item.paSay) {
-      if (!isSynthetic && isInProgress) {
-        emptyInProgressList.push({
-          itemIndex,
-          itemId: item.itemId,
-          firstSeenMs: item.firstSeenMs,
-        });
+      if (!seenRawIds.has(rawId) && !isSynthetic) {
+        if (isInProgress) {
+          const prevEmpty = emptyInProgressByRawId.get(rawId);
+          emptyInProgressByRawId.set(rawId, {
+            itemIndex: prevEmpty ? prevEmpty.itemIndex : itemIndex,
+            itemId: prevEmpty ? prevEmpty.itemId : item.itemId,
+            rawId,
+            realFirstSeenMs: pickEarlierPaSayTimestampMs(
+              prevEmpty?.realFirstSeenMs,
+              realTs,
+            ),
+          });
+        } else {
+          emptyInProgressByRawId.delete(rawId);
+        }
       }
       continue;
     }
+    emptyInProgressByRawId.delete(rawId);
+    const authoritative = item.paSay.authoritative === true;
+    const interactive =
+      item.paSay.interactive ?? (authoritative || !isInProgress);
     const entry: ExtractedEntry = {
       itemIndex,
+      logicalOrderIndex: itemIndex,
       itemId: item.itemId,
-      say: item.paSay,
-      authoritative: item.paSay.authoritative === true,
+      rawId,
+      say:
+        (realTs ?? 0) !== item.paSay.timestampMs ||
+        interactive !== item.paSay.interactive
+          ? { ...item.paSay, timestampMs: realTs ?? 0, interactive }
+          : item.paSay,
+      authoritative,
+      interactive,
       synthetic: isSynthetic,
       isInProgress,
-      firstSeenMs: pickEarlierPaSayTimestampMs(
-        item.firstSeenMs,
-        item.paSay.timestampMs,
-      ),
+      realFirstSeenMs: realTs,
     };
+    const existingRawIdx = seenRawIds.get(rawId);
+    if (existingRawIdx !== undefined) {
+      const prev = extracted[existingRawIdx]!;
+      const preferNext = entry.authoritative || !prev.authoritative;
+      const chosen = preferNext ? entry : prev;
+      const mergedRealTs = pickEarlierPaSayTimestampMs(
+        prev.realFirstSeenMs,
+        entry.realFirstSeenMs,
+      );
+      const mergedInteractive = prev.interactive || entry.interactive;
+      suppressedIndices.add(entry.itemIndex);
+      extracted[existingRawIdx] = {
+        ...chosen,
+        itemIndex: prev.itemIndex,
+        logicalOrderIndex: prev.logicalOrderIndex,
+        itemId: prev.itemId,
+        interactive: mergedInteractive,
+        realFirstSeenMs: mergedRealTs,
+        say: {
+          ...chosen.say,
+          interactive: mergedInteractive,
+          timestampMs: mergedRealTs ?? 0,
+        },
+      };
+    } else {
+      seenRawIds.set(rawId, extracted.length);
+      extracted.push(entry);
+    }
+  }
+
+  const bySpokeId: ExtractedEntry[] = [];
+  const spokeIdIndex = new Map<string, number>();
+  for (const entry of extracted) {
     const existingIdx = spokeIdIndex.get(entry.say.spokeId);
     if (existingIdx === undefined) {
       spokeIdIndex.set(entry.say.spokeId, bySpokeId.length);
@@ -1618,14 +1702,15 @@ export function reconcilePaSayToolItems(
         prev.synthetic);
     const chosen = preferNext ? entry : prev;
     const other = preferNext ? prev : entry;
-    const mergedTs =
-      pickEarlierPaSayTimestampMs(
-        pickEarlierPaSayTimestampMs(
-          chosen.say.timestampMs,
-          other.say.timestampMs,
-        ),
-        pickEarlierPaSayTimestampMs(chosen.firstSeenMs, other.firstSeenMs),
-      ) ?? chosen.say.timestampMs;
+    const mergedRealTs = pickEarlierPaSayTimestampMs(
+      prev.realFirstSeenMs,
+      entry.realFirstSeenMs,
+    );
+    const mergedInteractive = prev.interactive || entry.interactive;
+    const logicalOrderIndex = Math.min(
+      prev.logicalOrderIndex,
+      entry.logicalOrderIndex,
+    );
     const targetItemIndex = !chosen.synthetic
       ? chosen.itemIndex
       : !other.synthetic
@@ -1634,18 +1719,25 @@ export function reconcilePaSayToolItems(
     const droppedItemIndex =
       targetItemIndex === prev.itemIndex ? entry.itemIndex : prev.itemIndex;
     suppressedIndices.add(droppedItemIndex);
+    if (logicalOrderIndex !== targetItemIndex) {
+      orderRanks.set(targetItemIndex, logicalOrderIndex);
+    }
     bySpokeId[existingIdx] = {
       ...chosen,
       itemIndex: targetItemIndex,
+      logicalOrderIndex,
       itemId: items[targetItemIndex]!.itemId,
-      firstSeenMs: mergedTs,
-      say:
-        mergedTs !== chosen.say.timestampMs
-          ? { ...chosen.say, timestampMs: mergedTs }
-          : chosen.say,
+      interactive: mergedInteractive,
+      realFirstSeenMs: mergedRealTs,
+      say: {
+        ...chosen.say,
+        interactive: mergedInteractive,
+        timestampMs: mergedRealTs ?? 0,
+      },
     };
   }
 
+  const emptyInProgressList = [...emptyInProgressByRawId.values()];
   const consumedEmptyIndices = new Set<number>();
   const consumedProvisionals = new Set<number>();
   const matchedSynthetics = new Set<number>();
@@ -1660,18 +1752,23 @@ export function reconcilePaSayToolItems(
     const matched = bySpokeId[matchIdx]!;
     matchedSynthetics.add(authIdx);
     consumedProvisionals.add(matchIdx);
-    const provisionalTs = pickEarlierPaSayTimestampMs(
-      matched.say.timestampMs,
-      matched.firstSeenMs,
+    const mergedRealTs = pickEarlierPaSayTimestampMs(
+      matched.realFirstSeenMs,
+      auth.realFirstSeenMs,
     );
-    const mergedTs =
-      pickEarlierPaSayTimestampMs(provisionalTs, auth.say.timestampMs) ??
-      auth.say.timestampMs;
+    const logicalOrderIndex = Math.min(
+      auth.logicalOrderIndex,
+      matched.logicalOrderIndex,
+    );
+    if (logicalOrderIndex !== matched.itemIndex) {
+      orderRanks.set(matched.itemIndex, logicalOrderIndex);
+    }
     overrides.set(matched.itemIndex, {
       ...auth.say,
-      timestampMs: mergedTs,
+      timestampMs: mergedRealTs ?? 0,
       streaming: false,
       authoritative: true,
+      interactive: true,
     });
     overrides.set(auth.itemIndex, undefined);
   };
@@ -1681,14 +1778,20 @@ export function reconcilePaSayToolItems(
     const empty = emptyInProgressList[emptyIdx]!;
     matchedSynthetics.add(authIdx);
     consumedEmptyIndices.add(emptyIdx);
-    const mergedTs =
-      pickEarlierPaSayTimestampMs(empty.firstSeenMs, auth.say.timestampMs) ??
-      auth.say.timestampMs;
+    const mergedRealTs = pickEarlierPaSayTimestampMs(
+      empty.realFirstSeenMs,
+      auth.realFirstSeenMs,
+    );
+    const logicalOrderIndex = Math.min(auth.logicalOrderIndex, empty.itemIndex);
+    if (logicalOrderIndex !== empty.itemIndex) {
+      orderRanks.set(empty.itemIndex, logicalOrderIndex);
+    }
     overrides.set(empty.itemIndex, {
       ...auth.say,
-      timestampMs: mergedTs,
+      timestampMs: mergedRealTs ?? 0,
       streaming: false,
       authoritative: true,
+      interactive: true,
     });
     overrides.set(auth.itemIndex, undefined);
   };
@@ -1808,7 +1911,9 @@ export function reconcilePaSayToolItems(
     }
   }
 
-  for (const entry of bySpokeId) {
+  for (let idx = 0; idx < bySpokeId.length; idx += 1) {
+    if (consumedProvisionals.has(idx) || deferredSynthetics.has(idx)) continue;
+    const entry = bySpokeId[idx]!;
     if (
       !overrides.has(entry.itemIndex) &&
       entry.say !== items[entry.itemIndex]!.paSay
@@ -1817,7 +1922,9 @@ export function reconcilePaSayToolItems(
     }
   }
 
-  return overrides.size > 0 ? overrides : null;
+  return overrides.size > 0 || orderRanks.size > 0
+    ? { overrides, orderRanks }
+    : null;
 }
 
 function parseJsonObjectString(
@@ -2069,48 +2176,110 @@ function extractSourceSessionTitle(text: string): string | undefined {
 
 type ParsedPaMessageAuthor =
   | { kind: 'human'; userId: string }
-  | { kind: 'agent'; name?: string; roleName?: string }
+  | { kind: 'agent'; name: string; roleName?: string }
   | { kind: 'system' };
+
+function isBoundedNonEmptyString(
+  value: unknown,
+  maxLen = 256,
+): value is string {
+  return (
+    typeof value === 'string' &&
+    value.trim().length >= 1 &&
+    value.trim().length <= maxLen
+  );
+}
 
 function readPaMessageAuthor(raw: unknown): ParsedPaMessageAuthor | undefined {
   const rec = asRecord(raw);
-  if (!rec) return undefined;
-  if (rec.v === 1 && rec.kind === 'human') {
-    const userId = nonEmptyString(rec.userId);
-    if (!userId || userId.length > 256) return undefined;
-    return { kind: 'human', userId };
+  if (!rec || rec.v !== 1) return undefined;
+  if (rec.kind === 'human') {
+    if (!isBoundedNonEmptyString(rec.userId)) return undefined;
+    if (rec.name !== undefined && !isBoundedNonEmptyString(rec.name)) {
+      return undefined;
+    }
+    return { kind: 'human', userId: rec.userId.trim() };
   }
-  if (rec.v === 1 && rec.kind === 'system') {
+  if (rec.kind === 'system') {
     return { kind: 'system' };
   }
   if (rec.kind === 'agent') {
-    if (rec.v !== undefined && rec.v !== 1) return undefined;
-    if (rec.v === 1) {
-      const sessionId = nonEmptyString(rec.sessionId);
-      const turnId = nonEmptyString(rec.turnId);
-      const name = nonEmptyString(rec.name);
+    if (
+      !isBoundedNonEmptyString(rec.sessionId) ||
+      !isBoundedNonEmptyString(rec.turnId) ||
+      !isBoundedNonEmptyString(rec.name)
+    ) {
+      return undefined;
+    }
+    if (
+      rec.agentConfigId !== undefined &&
+      !isBoundedNonEmptyString(rec.agentConfigId)
+    ) {
+      return undefined;
+    }
+    if (
+      rec.cliType !== undefined &&
+      rec.cliType !== 'builtin' &&
+      rec.cliType !== 'registry' &&
+      rec.cliType !== 'custom'
+    ) {
+      return undefined;
+    }
+    if (
+      rec.agentType !== undefined &&
+      !isBoundedNonEmptyString(rec.agentType)
+    ) {
+      return undefined;
+    }
+    if (
+      rec.reasoningEffort !== undefined &&
+      !isBoundedNonEmptyString(rec.reasoningEffort)
+    ) {
+      return undefined;
+    }
+    if (rec.fastMode !== undefined && typeof rec.fastMode !== 'boolean') {
+      return undefined;
+    }
+    if (rec.planMode !== undefined && typeof rec.planMode !== 'boolean') {
+      return undefined;
+    }
+    let roleName: string | undefined;
+    if (rec.role !== undefined) {
+      const role = asRecord(rec.role);
       if (
-        !sessionId ||
-        sessionId.length > 256 ||
-        !turnId ||
-        turnId.length > 256 ||
-        !name ||
-        name.length > 256
+        !role ||
+        !isBoundedNonEmptyString(role.id) ||
+        typeof role.revision !== 'number' ||
+        !Number.isInteger(role.revision) ||
+        role.revision < 0 ||
+        !isBoundedNonEmptyString(role.name) ||
+        typeof role.emoji !== 'string' ||
+        role.emoji.length > 64 ||
+        (role.instanceId !== undefined &&
+          !isBoundedNonEmptyString(role.instanceId)) ||
+        (role.instanceLabel !== undefined &&
+          !isBoundedNonEmptyString(role.instanceLabel))
+      ) {
+        return undefined;
+      }
+      roleName = role.name.trim();
+    }
+    if (rec.model !== undefined) {
+      const model = asRecord(rec.model);
+      if (
+        !model ||
+        !isBoundedNonEmptyString(model.id) ||
+        (model.name !== undefined && !isBoundedNonEmptyString(model.name)) ||
+        (model.source !== 'configured' && model.source !== 'runtime')
       ) {
         return undefined;
       }
     }
-    const role = asRecord(rec.role);
-    const roleName = nonEmptyString(role?.name) ?? nonEmptyString(rec.roleName);
-    const name = nonEmptyString(rec.name);
     return {
       kind: 'agent',
-      ...(name ? { name } : {}),
+      name: rec.name.trim(),
       ...(roleName ? { roleName } : {}),
     };
-  }
-  if (rec.kind === 'system' && rec.v === undefined) {
-    return { kind: 'system' };
   }
   return undefined;
 }
@@ -2150,15 +2319,10 @@ export function classifyPaUserTurn(
     return { kind: 'system_wake', label: '子任务回执' };
   }
 
-  const scheduleRun = entry.scheduleRun ?? inputConfig?.scheduleRun;
-  if (inputConfig?._lodyScheduleId || scheduleRun) {
-    const schedRec = asRecord(scheduleRun);
+  if (inputConfig?._lodyScheduleId || entry.scheduleRun) {
+    const schedRec = asRecord(entry.scheduleRun);
     const title =
-      pickNonEmptyString(
-        schedRec?.title,
-        schedRec?.scheduleTitle,
-        schedRec?.name,
-      ) ?? '';
+      typeof schedRec?.title === 'string' ? schedRec.title.trim() : '';
     return {
       kind: 'system_wake',
       label: title ? `定时任务 · ${title.slice(0, 36)}` : '定时任务',
@@ -2318,7 +2482,6 @@ function deriveWakeupSource(
   if (
     inputConfig?._lodyScheduleId ||
     entry.scheduleRun ||
-    inputConfig?.scheduleRun ||
     label.startsWith('定时任务')
   ) {
     return 'schedule';
@@ -2348,10 +2511,10 @@ function deriveWakeupSource(
 }
 
 /**
- * Option A non-human wakeup classifier for PA user turns, backed by `classifyPaUserTurn`:
+ * Option A non-human wakeup projection for PA user turns, strictly 1:1 with `classifyPaUserTurn`:
  * - `pa-react-*` -> `{ kind: 'hidden_reaction' }` (never render as user bubble)
- * - `system_wake` (or legacy non-human `inputOrigin`) -> `{ kind: 'wakeup', source, summary, detail }`
- * - `continue` / `human` -> `null`
+ * - `system_wake` -> `{ kind: 'wakeup', source, summary, detail }`
+ * - `continue` / `human` -> `null` (never reclassify human turns)
  */
 export function classifyPaUserWakeup(entry: {
   id?: unknown;
@@ -2367,12 +2530,9 @@ export function classifyPaUserWakeup(entry: {
   if (classification.kind === 'reaction_wake') {
     return { kind: 'hidden_reaction' };
   }
-  if (classification.kind === 'continue') {
-    return null;
-  }
-  const inputConfig = asRecord(entry.inputConfig);
-  const items = Array.isArray(entry.items) ? entry.items : [];
   if (classification.kind === 'system_wake') {
+    const inputConfig = asRecord(entry.inputConfig);
+    const items = Array.isArray(entry.items) ? entry.items : [];
     const detail = summarizeWakeupDetail(items, inputConfig);
     return {
       kind: 'wakeup',
@@ -2380,26 +2540,6 @@ export function classifyPaUserWakeup(entry: {
       summary: classification.label,
       ...(detail ? { detail } : {}),
     };
-  }
-  if (entry.author === undefined) {
-    const inputOrigin = nonEmptyString(
-      entry.inputOrigin ?? inputConfig?._lodyInputOrigin,
-    );
-    if (
-      inputOrigin === 'agent' ||
-      inputOrigin === 'automation' ||
-      inputOrigin === 'schedule' ||
-      inputOrigin === 'system'
-    ) {
-      const detail = summarizeWakeupDetail(items, inputConfig);
-      const firstLine = detail?.split('\n')[0]?.trim().slice(0, 120);
-      return {
-        kind: 'wakeup',
-        source: inputOrigin,
-        summary: firstLine || inputOrigin,
-        ...(detail ? { detail } : {}),
-      };
-    }
   }
   return null;
 }

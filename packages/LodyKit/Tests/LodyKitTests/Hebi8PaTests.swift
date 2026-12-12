@@ -782,4 +782,416 @@ final class Hebi8PaTests: XCTestCase {
     XCTAssertEqual(dupProjection.duplicateRowIds, ["a-dup:dup-warn"])
     XCTAssertEqual(dupProjection.rows.filter { $0.id == "a-dup:dup-warn" }.count, 1)
   }
+
+  func testDuplicateEntryIdRunsProduceGloballyUniqueDiffableSections() async throws {
+    // R3 B01 counterexample: runtime deduplicates duplicate history entry IDs as `a` and `a#1`.
+    // Chronological interleaving produces 4 runs: a (c1@+1s) -> u (@+2s) -> a (c2@+3s) -> a#1 (c3@+4s).
+    let entries = try decodeEntries([
+      [
+        "id": "a",
+        "role": "assistant",
+        "status": "completed",
+        "finished": true,
+        "timestamp": "2025-12-11T10:00:00.000Z",
+        "startedAt": 1_765_447_200_000.0,
+        "endedAt": 1_765_447_203_500.0,
+        "items": [
+          [
+            "itemId": "c1",
+            "type": "tool_call",
+            "toolName": "lody_pa_say",
+            "isPaSay": true,
+            "status": "completed",
+            "paSay": [
+              "spokeId": "say_c1",
+              "parts": ["First from a"],
+              "streaming": false,
+              "authoritative": true,
+              "timestampMs": 1_765_447_201_000.0,
+            ],
+          ],
+          [
+            "itemId": "c2",
+            "type": "tool_call",
+            "toolName": "lody_pa_say",
+            "isPaSay": true,
+            "status": "completed",
+            "paSay": [
+              "spokeId": "say_c2",
+              "parts": ["Second from a"],
+              "streaming": false,
+              "authoritative": true,
+              "timestampMs": 1_765_447_203_000.0,
+            ],
+          ],
+        ],
+      ],
+      [
+        "id": "a#1",
+        "role": "assistant",
+        "status": "completed",
+        "finished": true,
+        "timestamp": "2025-12-11T10:00:03.800Z",
+        "startedAt": 1_765_447_203_800.0,
+        "endedAt": 1_765_447_204_500.0,
+        "items": [
+          [
+            "itemId": "c3",
+            "type": "tool_call",
+            "toolName": "lody_pa_say",
+            "isPaSay": true,
+            "status": "completed",
+            "paSay": [
+              "spokeId": "say_c3",
+              "parts": ["First from a#1"],
+              "streaming": false,
+              "authoritative": true,
+              "timestampMs": 1_765_447_204_000.0,
+            ],
+          ],
+        ],
+      ],
+      [
+        "id": "u",
+        "role": "user",
+        "status": "completed",
+        "finished": true,
+        "timestamp": "2025-12-11T10:00:02.000Z",
+        "items": [["itemId": "tu", "type": "text", "text": "Mid-round user interjection"]],
+      ],
+    ])
+
+    let config = ChatPaConfig(enabled: true, style: "telegram", displayName: "Hebi8")
+    let projected = PaTranscript.project(entries: entries, config: config)
+    XCTAssertTrue(projected.duplicateRowIds.isEmpty)
+
+    let sections = LodyChatView.buildDiffableSections(for: projected.rows)
+    XCTAssertEqual(sections.count, 4)
+    let sectionIDs = sections.map(\.sectionID)
+    XCTAssertEqual(Set(sectionIDs).count, 4, "Diffable section IDs must be globally unique: \(sectionIDs)")
+
+    let chat = LodyChatView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+    chat.transcript = ChatTranscript(entries: entries)
+    chat.paConfig = config
+    await settle(chat)
+
+    let snapshot = chat.dataSource.snapshot()
+    XCTAssertEqual(snapshot.sectionIdentifiers.count, 4)
+    XCTAssertEqual(Set(snapshot.sectionIdentifiers).count, 4)
+    let bubbleTargets = snapshot.itemIdentifiers.compactMap { chat.rows[$0]?.paBubble?.targetId }
+    XCTAssertEqual(bubbleTargets, ["say_c1", "u", "say_c2", "say_c3"])
+  }
+
+  func testPendingPermissionTakesTopPriorityAcrossOrdinaryDelegationAndPaSayTools() throws {
+    // R3 B02: pending permission must render as 1 actionable attention row across:
+    // (1) ordinary Bash, (2) delegation tool with paDelegationCards, (3) lody_pa_say with isPaSay/paSay,
+    // in all 4 combinations of ongoing/finished x collapsed/expanded.
+    let toolFixtures: [(label: String, item: [String: Any])] = [
+      (
+        "bash",
+        [
+          "itemId": "perm-item",
+          "type": "tool_call",
+          "toolName": "Bash",
+          "title": "rm -rf build",
+          "status": "pending",
+          "permission": ["pending": true, "requestId": "req-bash"],
+        ]
+      ),
+      (
+        "delegation",
+        [
+          "itemId": "perm-item",
+          "type": "tool_call",
+          "toolName": "lody_session_chat",
+          "title": "lody_session_chat",
+          "status": "pending",
+          "paDelegationCards": [
+            ["kind": "chat", "sessionId": "child-1", "status": "running", "title": "Child Worker"],
+          ],
+          "permission": ["pending": true, "requestId": "req-deleg"],
+        ]
+      ),
+      (
+        "pa_say",
+        [
+          "itemId": "perm-item",
+          "type": "tool_call",
+          "toolName": "lody_pa_say",
+          "title": "lody_pa_say",
+          "isPaSay": true,
+          "status": "pending",
+          "paSay": [
+            "spokeId": "say_permpending",
+            "parts": ["Unapproved provisional speech"],
+            "streaming": true,
+            "authoritative": false,
+            "interactive": false,
+            "timestampMs": 1_765_447_205_000.0,
+          ],
+          "permission": ["pending": true, "requestId": "req-say"],
+        ]
+      ),
+    ]
+
+    let config = ChatPaConfig(enabled: true, style: "telegram", displayName: "Hebi8")
+    for fixture in toolFixtures {
+      for finished in [false, true] {
+        var entryDict: [String: Any] = [
+          "id": "a-perm",
+          "role": "assistant",
+          "status": finished ? "completed" : "streaming",
+          "finished": finished,
+          "timestamp": "2025-12-11T10:00:00.000Z",
+          "startedAt": 1_765_447_200_000.0,
+          "items": [
+            ["itemId": "th-1", "type": "thought", "text": "Checking approval gate"],
+            fixture.item,
+          ],
+        ]
+        if finished {
+          entryDict["endedAt"] = 1_765_447_210_000.0
+        }
+        let entries = try decodeEntries([entryDict])
+        for expanded in [Set<String>(), Set(["a-perm"])] {
+          let projection = PaTranscript.project(
+            entries: entries,
+            config: config,
+            expandedWork: expanded,
+            now: 1_765_447_215_000.0
+          )
+          XCTAssertTrue(
+            projection.duplicateRowIds.isEmpty,
+            "Duplicate row IDs for \(fixture.label) finished=\(finished) expanded=\(!expanded.isEmpty)"
+          )
+          let permRows = projection.rows.filter { $0.id == "a-perm:perm-item" }
+          XCTAssertEqual(
+            permRows.count,
+            1,
+            "Expected 1 permission row for \(fixture.label) finished=\(finished) expanded=\(!expanded.isEmpty)"
+          )
+          XCTAssertEqual(permRows[0].kind, "tool_call")
+          XCTAssertTrue(permRows[0].attention)
+          XCTAssertTrue(permRows[0].actionable)
+          // Unapproved pa_say / delegation must not simultaneously render a speech bubble or delegation card.
+          XCTAssertFalse(projection.rows.contains { $0.kind == "pa_bubble" })
+          XCTAssertFalse(projection.rows.contains { $0.kind == "operationCard" })
+        }
+      }
+    }
+  }
+
+  func testEmptyPartsReactAndEndNonHumanOwningTurnInteractiveGatingAndFallbackGrouping() throws {
+    // Covers R3 B06.3 (monotonic say timestamps & atomic multi-part say), B07 (empty-parts react/end + non-human userTurnId),
+    // and B08 (provisional interactive gating + desktop-aligned contiguous fallback targetIds).
+    let entries = try decodeEntries([
+      [
+        "id": "u-human",
+        "role": "user",
+        "status": "completed",
+        "finished": true,
+        "timestamp": "2025-12-11T10:00:00.000Z",
+        "items": [["itemId": "tu1", "type": "text", "text": "Deploy when tests finish"]],
+      ],
+      [
+        "id": "u-cont",
+        "role": "user",
+        "status": "completed",
+        "finished": true,
+        "deliveryKind": "continue",
+        "timestamp": "2025-12-11T10:00:05.000Z",
+        "items": [["itemId": "tuc", "type": "text", "text": "Continue"]],
+      ],
+      [
+        "id": "u-wake",
+        "role": "user",
+        "status": "completed",
+        "finished": true,
+        "timestamp": "2025-12-11T10:00:08.000Z",
+        "paWakeup": ["kind": "wakeup", "source": "receipt", "summary": "子任务回执"],
+        "items": [["itemId": "tuw", "type": "text", "text": "Worker done"]],
+      ],
+      [
+        "id": "a-pure-react",
+        "role": "assistant",
+        "userTurnId": "u-cont",
+        "status": "completed",
+        "finished": true,
+        "timestamp": "2025-12-11T10:00:10.000Z",
+        "startedAt": 1_765_447_210_000.0,
+        "endedAt": 1_765_447_212_000.0,
+        "items": [
+          ["itemId": "draft-1", "type": "text", "text": "Internal draft prose that must stay folded"],
+          [
+            "itemId": "say-pure-react",
+            "type": "tool_call",
+            "toolName": "lody_pa_say",
+            "isPaSay": true,
+            "status": "completed",
+            "paSay": [
+              "spokeId": "say_react_only",
+              "parts": [String](),
+              "react": "\u{1F44D}",
+              "streaming": false,
+              "authoritative": true,
+              "interactive": true,
+              "timestampMs": 1_765_447_211_000.0,
+            ],
+          ],
+        ],
+      ],
+      [
+        "id": "a-pure-end",
+        "role": "assistant",
+        "userTurnId": "u-wake",
+        "status": "completed",
+        "finished": true,
+        "timestamp": "2025-12-11T10:00:13.000Z",
+        "startedAt": 1_765_447_213_000.0,
+        "endedAt": 1_765_447_214_000.0,
+        "items": [
+          ["itemId": "draft-2", "type": "text", "text": "Silent round closure trace"],
+          [
+            "itemId": "say-pure-end",
+            "type": "tool_call",
+            "toolName": "lody_pa_say",
+            "isPaSay": true,
+            "status": "completed",
+            "paSay": [
+              "spokeId": "say_end_only",
+              "parts": [String](),
+              "end": true,
+              "streaming": false,
+              "authoritative": true,
+              "interactive": true,
+              "timestampMs": 1_765_447_213_500.0,
+            ],
+          ],
+        ],
+      ],
+      [
+        "id": "a-monotonic",
+        "role": "assistant",
+        "userTurnId": "u-human",
+        "status": "streaming",
+        "finished": false,
+        "timestamp": "2025-12-11T10:00:18.000Z",
+        "startedAt": 1_765_447_218_000.0,
+        "items": [
+          [
+            "itemId": "say-m1",
+            "type": "tool_call",
+            "toolName": "lody_pa_say",
+            "isPaSay": true,
+            "status": "completed",
+            "paSay": [
+              "spokeId": "say_m1",
+              "parts": ["First part 0", "First part 1"],
+              "streaming": false,
+              "authoritative": true,
+              "interactive": true,
+              "timestampMs": 1_765_447_220_000.0,
+            ],
+          ],
+          [
+            "itemId": "say-m2-prov",
+            "type": "tool_call",
+            "toolName": "lody_pa_say",
+            "isPaSay": true,
+            "status": "in_progress",
+            "paSay": [
+              "spokeId": "say_m2prov",
+              "parts": ["Unfinished part 0", "Unfinished part 1"],
+              "streaming": true,
+              "authoritative": false,
+              "interactive": false,
+              // Out-of-order earlier timestampMs (2025-12-11T10:00:15Z) must clamp monotonically to >= say_m1 (10:00:20Z)
+              "timestampMs": 1_765_447_215_000.0,
+            ],
+          ],
+        ],
+      ],
+      [
+        "id": "u-same-ms",
+        "role": "user",
+        "status": "completed",
+        "finished": true,
+        "timestamp": "2025-12-11T10:00:20.000Z",
+        "items": [["itemId": "tus", "type": "text", "text": "Equal millisecond user message"]],
+      ],
+      [
+        "id": "a-fb-multi",
+        "role": "assistant",
+        "status": "completed",
+        "finished": true,
+        "timestamp": "2025-12-11T10:00:30.000Z",
+        "startedAt": 1_765_447_230_000.0,
+        "endedAt": 1_765_447_235_000.0,
+        "items": [
+          ["itemId": "fb-1", "type": "text", "text": "Fallback block A1"],
+          ["itemId": "fb-th", "type": "thought", "text": "Folded thought does not split fallback text"],
+          ["itemId": "fb-tool", "type": "tool_call", "toolName": "Bash", "title": "ls", "status": "completed"],
+          ["itemId": "fb-2", "type": "text", "text": "Fallback block A2"],
+          [
+            "itemId": "fb-deleg",
+            "type": "tool_call",
+            "toolName": "lody_session_chat",
+            "status": "completed",
+            "paDelegationCards": [
+              ["kind": "chat", "sessionId": "child-fb", "status": "succeeded", "title": "Helper"],
+            ],
+          ],
+          ["itemId": "fb-3", "type": "text", "text": "Fallback block B1"],
+        ],
+      ],
+    ])
+
+    let config = ChatPaConfig(enabled: true, style: "telegram", displayName: "Hebi8")
+    let projection = PaTranscript.project(entries: entries, config: config, now: 1_765_447_240_000.0)
+    XCTAssertTrue(projection.duplicateRowIds.isEmpty)
+
+    // B07: pure react skipped non-human `u-cont` and landed on `u-human`; draft texts in pure-react and pure-end rounds did not leak.
+    let humanBubble = try XCTUnwrap(projection.rows.first { $0.paBubble?.targetId == "u-human" }?.paBubble)
+    XCTAssertEqual(humanBubble.reactions.map(\.emoji), ["\u{1F44D}"])
+    XCTAssertFalse(projection.rows.contains { $0.entryID == "a-pure-react" && $0.kind == "pa_bubble" })
+    XCTAssertFalse(projection.rows.contains { $0.entryID == "a-pure-end" && $0.kind == "pa_bubble" })
+
+    // B06.3: say_m1 parts stay contiguous without u-same-ms splitting them, and say_m2prov clamps after say_m1.
+    let monotonicBubbles = projection.rows.filter {
+      $0.kind == "pa_bubble" && ($0.entryID == "a-monotonic" || $0.entryID == "u-same-ms")
+    }
+    XCTAssertEqual(
+      monotonicBubbles.compactMap { $0.paBubble?.targetId },
+      ["say_m1", "say_m1:1", "say_m2prov", "say_m2prov:1", "u-same-ms"]
+    )
+
+    // B08.1: ALL parts of unfinished provisional say have interactive == false, blocking PaBubbleCell reply payload.
+    let settledRow = try XCTUnwrap(projection.rows.first { $0.paBubble?.targetId == "say_m1" })
+    let provPart0Row = try XCTUnwrap(projection.rows.first { $0.paBubble?.targetId == "say_m2prov" })
+    let provPart1Row = try XCTUnwrap(projection.rows.first { $0.paBubble?.targetId == "say_m2prov:1" })
+    XCTAssertEqual(settledRow.paBubble?.interactive, true)
+    XCTAssertEqual(provPart0Row.paBubble?.interactive, false)
+    XCTAssertEqual(provPart1Row.paBubble?.interactive, false)
+
+    let store = ChatMarkdownStore(traits: .current)
+    let cell = PaBubbleCell(frame: CGRect(x: 0, y: 0, width: 320, height: 80))
+    cell.configure(
+      provPart0Row,
+      markdown: store.view(id: provPart0Row.id, text: provPart0Row.text, secondary: false, streaming: provPart0Row.streaming, width: 240)
+    )
+    XCTAssertNil(cell.makeReplyPayload())
+    cell.configure(
+      settledRow,
+      markdown: store.view(id: settledRow.id, text: settledRow.text, secondary: false, streaming: settledRow.streaming, width: 240)
+    )
+    XCTAssertEqual(cell.makeReplyPayload()?.targetId, "say_m1")
+
+    // B08.2: contiguous fallback texts separated by an inline delegation card merge into `a-fb-multi` and `a-fb-multi-fallback-1`.
+    let fbRows = projection.rows.filter { $0.entryID == "a-fb-multi" && $0.kind != "duration" }
+    XCTAssertEqual(fbRows.map(\.kind), ["pa_bubble", "operationHeader", "operationCard", "pa_bubble"])
+    XCTAssertEqual(fbRows[0].paBubble?.targetId, "a-fb-multi")
+    XCTAssertEqual(fbRows[0].text, "Fallback block A1\n\nFallback block A2")
+    XCTAssertEqual(fbRows[3].paBubble?.targetId, "a-fb-multi-fallback-1")
+    XCTAssertEqual(fbRows[3].text, "Fallback block B1")
+  }
 }

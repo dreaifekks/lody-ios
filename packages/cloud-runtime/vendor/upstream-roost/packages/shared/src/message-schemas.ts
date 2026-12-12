@@ -446,14 +446,42 @@ export const ACPSessionConfigSchema = ACPTurnConfigSchema.extend({
   magpieGatewayUrl: z.string().refine(isMagpieGatewayUrl).optional(),
 });
 
-/** Local history provenance, not an additional ACP request option. */
-export const SessionHistoryDeliveryKindSchema = z.literal('steer');
+/**
+ * Local history provenance, not an additional ACP request option. `continue`
+ * marks the short turn the composer's Continue action sends after an
+ * interrupted round; the conversation shows it as a marker, not a message.
+ */
+export const SessionHistoryDeliveryKindSchema = z.enum(['steer', 'continue']);
 export type SessionHistoryDeliveryKind = z.infer<typeof SessionHistoryDeliveryKindSchema>;
+
+export const PA_DELIVERY_STATES = ['holding', 'queued_mid_round', 'delivered'] as const;
+export type PaDeliveryState = (typeof PA_DELIVERY_STATES)[number];
+export const PaDeliveryStateSchema = z.enum(PA_DELIVERY_STATES);
+
+export const PaReplyToSchema = z
+  .object({
+    targetId: z.string().trim().min(1).max(256),
+    from: z.enum(['pa', 'user', 'session_card']),
+    linkedSessionId: z.string().trim().min(1).max(256).optional(),
+    quote: z.string().max(1_000),
+  })
+  .strict();
+export type PaReplyTo = z.infer<typeof PaReplyToSchema>;
+
+export const PaReactionsMapSchema = z.record(
+  z.string().trim().min(1).max(256),
+  z.array(z.string().trim().min(1).max(32)).max(24)
+);
+export type PaReactionsMap = z.infer<typeof PaReactionsMapSchema>;
 
 export const SessionHistoryInputConfigSchema = ACPTurnConfigSchema.partial()
   .extend({
     _lodyDeliveryKind: SessionHistoryDeliveryKindSchema.optional(),
+    _lodyScheduleId: z.string().min(1).optional(),
     _lodyAutomation: automationOriginSchema.optional(),
+    paReplyTo: PaReplyToSchema.optional(),
+    paDelivery: PaDeliveryStateSchema.optional(),
+    _paImmediate: z.boolean().optional(),
   })
   .strip();
 
@@ -595,6 +623,20 @@ export const normalizeSessionTurnInputConfig = (
   const deliveryKind = maybeParseField(SessionHistoryDeliveryKindSchema, record._lodyDeliveryKind);
   if (deliveryKind !== undefined) {
     normalized._lodyDeliveryKind = deliveryKind;
+  }
+
+  const paReplyTo = maybeParseField(PaReplyToSchema, record.paReplyTo);
+  if (paReplyTo !== undefined) {
+    normalized.paReplyTo = paReplyTo;
+  }
+
+  const paDelivery = maybeParseField(PaDeliveryStateSchema, record.paDelivery);
+  if (paDelivery !== undefined) {
+    normalized.paDelivery = paDelivery;
+  }
+
+  if (record._paImmediate === true) {
+    normalized._paImmediate = true;
   }
 
   const looseParsed = LooseSessionTurnInputConfigSchema.safeParse(record);

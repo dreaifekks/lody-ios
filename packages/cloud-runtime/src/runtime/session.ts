@@ -3945,6 +3945,7 @@ export async function sendTurn(
           paDelivery = 'delivered';
         }
       }
+      if (paDelivery) inputConfig.paDelivery = paDelivery;
     }
     if (!targetIsCurrent(state))
       return { id, state: 'not_sent', reason: 'workspace_changed' };
@@ -3970,6 +3971,10 @@ export async function sendTurn(
         const entry = parseHistoryWrite(HistoryEntryWriteSchema, {
           ...prepared,
           id,
+          ...(isPaSession && paDelivery ? { paDelivery } : {}),
+          ...(isPaSession && normalizedPaReplyTo
+            ? { paReplyTo: normalizedPaReplyTo }
+            : {}),
         });
         sendSignal.throwIfAborted();
         try {
@@ -4020,13 +4025,18 @@ export async function sendTurn(
             },
             isPaSession,
           )
-            .catch(() => ({ state: 'not_applied' as const, reason: undefined }))
+            .catch(() => ({
+              state: 'not_applied' as const,
+              reason: undefined,
+              recoveryOwned: false,
+            }))
             .then((result) => {
               if (args.backgroundTaskId) {
                 const paQueuedBusy =
                   isPaSession &&
                   result.state === 'not_applied' &&
-                  result.reason === 'busy';
+                  result.reason === 'busy' &&
+                  result.recoveryOwned === true;
                 const bgState =
                   result.state === 'applied' || paQueuedBusy
                     ? 'completed'
@@ -4251,13 +4261,18 @@ export async function sendTurn(
         },
         isPaSession,
       )
-        .catch(() => ({ state: 'not_applied' as const, reason: undefined }))
+        .catch(() => ({
+          state: 'not_applied' as const,
+          reason: undefined,
+          recoveryOwned: false,
+        }))
         .then((result) => {
           if (args.backgroundTaskId) {
             const paQueuedBusy =
               isPaSession &&
               result.state === 'not_applied' &&
-              result.reason === 'busy';
+              result.reason === 'busy' &&
+              result.recoveryOwned === true;
             const bgState =
               result.state === 'applied' || paQueuedBusy
                 ? 'completed'
@@ -4850,7 +4865,7 @@ async function steerTurn(
   machineId: string,
   params: Record<string, unknown>,
   isPaSession = false,
-): Promise<ControlTurnResult> {
+): Promise<ControlTurnResult & { recoveryOwned?: boolean }> {
   const releaseDoc = holdDoc(state);
   try {
     state.steerReceipts ??= new Map();
@@ -4900,7 +4915,11 @@ async function steerTurn(
         markRpcDelivered(state, String(params.userTurnId));
       }
       record(requeued ? 'waiting' : 'unknown');
-      return { state: 'not_applied', reason: result?.disposition ?? 'unknown' };
+      return {
+        state: 'not_applied',
+        reason: result?.disposition ?? 'unknown',
+        recoveryOwned: result?.recoveryOwned === true,
+      };
     }
     record('accepted');
     markRpcDelivered(state, String(params.userTurnId));

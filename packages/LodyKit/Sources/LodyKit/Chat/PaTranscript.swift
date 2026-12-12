@@ -24,12 +24,26 @@ enum PaTranscript {
     partIndex == 0 ? spokeId : "\(spokeId):\(partIndex)"
   }
 
+  private static func isPendingPermissionToolCall(_ item: ChatItem) -> Bool {
+    item.type == "tool_call" && item.permission?.pending == true
+  }
+
+  private static func isMeaningfulPaSay(_ say: ChatPaSay) -> Bool {
+    if !say.parts.isEmpty { return true }
+    if let emoji = say.react?.emoji.trimmingCharacters(in: .whitespacesAndNewlines), !emoji.isEmpty {
+      return true
+    }
+    return say.end == true
+  }
+
   /// Deduplicates streaming provisional and authoritative persisted `lody_pa_say` items inside one assistant turn.
+  /// Pending-permission `lody_pa_say` calls are excluded until approved so their approval card is never swallowed.
   static func resolveSayItems(from items: [ChatItem]) -> [ResolvedSay] {
     var authoritativeSpokeIds = Set<String>()
     var authoritativeItemIds = Set<String>()
     for item in items {
-      guard let say = item.paSay, !say.isProvisional else { continue }
+      if isPendingPermissionToolCall(item) { continue }
+      guard let say = item.paSay, isMeaningfulPaSay(say), !say.isProvisional else { continue }
       authoritativeSpokeIds.insert(say.spokeId)
       authoritativeItemIds.insert(item.itemId)
     }
@@ -37,7 +51,8 @@ enum PaTranscript {
     var seenItemIds = Set<String>()
     var resolved: [ResolvedSay] = []
     for item in items {
-      guard let say = item.paSay, !say.parts.isEmpty else { continue }
+      if isPendingPermissionToolCall(item) { continue }
+      guard let say = item.paSay, isMeaningfulPaSay(say) else { continue }
       if say.isProvisional {
         if authoritativeItemIds.contains(item.itemId) || authoritativeSpokeIds.contains(say.spokeId) {
           continue
@@ -55,6 +70,16 @@ enum PaTranscript {
     if entry.userTurnId?.hasPrefix("pa-fold:") == true { return true }
     if entry.id.hasPrefix("pa-react-") { return true }
     if entry.paWakeup?.kind == "hidden_reaction" { return true }
+    return false
+  }
+
+  static func isNonHumanUserEntry(_ entry: ChatEntry) -> Bool {
+    if isHiddenInternalEntry(entry) { return true }
+    if entry.isQueued { return true }
+    if entry.deliveryKind == "continue" { return true }
+    if let wakeupKind = entry.paWakeup?.kind, wakeupKind == "wakeup" || wakeupKind == "hidden_reaction" {
+      return true
+    }
     return false
   }
 
@@ -188,13 +213,68 @@ enum PaTranscript {
     let row: ChatRow
   }
 
+  private struct FallbackTextGroup {
+    let firstItemId: String
+    var text: String
+    let index: Int
+    var containsTail: Bool
+  }
+
+  private enum FallbackAssistantSegment {
+    case textGroup(FallbackTextGroup)
+    case cardItem(ChatItem)
+  }
+
+  private static func isInlineSurfaceBreakItem(_ item: ChatItem) -> Bool {
+    if isPendingPermissionToolCall(item) { return true }
+    if item.isPaSay == true { return false }
+    if item.operation != nil && !item.hidesFromTranscript { return true }
+    if !(item.paDelegationCards?.isEmpty ?? true) { return true }
+    if item.type == "tool_call" && item.kind == "switch_mode" { return true }
+    if isInlineCardItem(item) && !item.hidesFromTranscript { return true }
+    return false
+  }
+
+  private static func buildFallbackSegments(for entry: ChatEntry) -> [FallbackAssistantSegment] {
+    var segments: [FallbackAssistantSegment] = []
+    var fallbackIndex = 0
+    for item in entry.items {
+      if item.type == "thought" || item.type == "subagent_task" || item.type == "available_commands" {
+        continue
+      }
+      if item.type == "text" {
+        let trimmed = (item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { continue }
+        let isTail = item.itemId == entry.textTailID
+        if case .textGroup(var lastGroup) = segments.last {
+          lastGroup.text += "\n\n" + trimmed
+          lastGroup.containsTail = lastGroup.containsTail || isTail
+          segments[segments.count - 1] = .textGroup(lastGroup)
+        } else {
+          segments.append(.textGroup(FallbackTextGroup(
+            firstItemId: item.itemId,
+            text: trimmed,
+            index: fallbackIndex,
+            containsTail: isTail
+          )))
+          fallbackIndex += 1
+        }
+        continue
+      }
+      if isInlineSurfaceBreakItem(item) {
+        segments.append(.cardItem(item))
+      }
+    }
+    return segments
+  }
+
   private static func isInlineCardItem(_ item: ChatItem) -> Bool {
     item.isAttachment
       || item.type == "proposed_plan"
       || item.proposal != nil
       || item.isChatFailure
       || (item.type == "system_notice" && item.name == "agent_warning")
-      || (item.type == "tool_call" && item.permission?.pending == true)
+      || isPendingPermissionToolCall(item)
   }
 
   /// Projects PA entries into chronologically interleaved `ChatRow`s.
@@ -232,14 +312,11 @@ enum PaTranscript {
       return Projection(rows: [], rawRowIds: [], duplicateRowIds: [])
     }
 
-    // Pass 1: Gather replied user turn IDs, PA outbound reactions, server reaction maps, and quote index.
-    var repliedUserIds = Set<String>()
-    var paOutboundByTarget: [String: [String]] = [:]
+    // Pass 1: Gather non-human user IDs (including hidden turns), server reaction maps,
+    // replied user turn IDs, PA outbound reactions, and quote index.
+    var nonHumanUserIds = Set<String>()
     var serverReactionsByTarget: [String: [String]] = [:]
-    var quoteIndex: [String: (from: String, quote: String)] = [:]
-    var lastHumanUserId: String?
-
-    for entry in visibleEntries {
+    for entry in expandedEntries {
       if let reactions = entry.paReactions {
         for (targetId, emojis) in reactions {
           var existing = serverReactionsByTarget[targetId] ?? []
@@ -249,12 +326,29 @@ enum PaTranscript {
           serverReactionsByTarget[targetId] = existing
         }
       }
+      if entry.role == "user" && isNonHumanUserEntry(entry) {
+        nonHumanUserIds.insert(entry.id)
+      }
+    }
+
+    var repliedUserIds = Set<String>()
+    var paOutboundByTarget: [String: [String]] = [:]
+    var quoteIndex: [String: (from: String, quote: String)] = [:]
+    var lastHumanUserId: String?
+
+    for entry in visibleEntries {
       if entry.role == "user" {
-        if entry.paWakeup?.kind != "wakeup" && !entry.isQueued && entry.deliveryKind != "continue" {
+        if !isNonHumanUserEntry(entry) {
           lastHumanUserId = entry.id
           let (userText, _) = extractUserTextAndReferences(from: entry.items)
           if !userText.isEmpty {
             quoteIndex[entry.id] = (from: "user", quote: compactQuote(userText))
+          }
+        } else if entry.paWakeup?.kind == "wakeup" {
+          let (wakeText, _) = extractUserTextAndReferences(from: entry.items)
+          let sourceText = !wakeText.isEmpty ? wakeText : (entry.paWakeup?.detail ?? entry.paWakeup?.summary ?? "")
+          if !sourceText.isEmpty {
+            quoteIndex[entry.id] = (from: "user", quote: compactQuote(sourceText))
           }
         }
       } else if entry.role == "assistant" {
@@ -265,10 +359,16 @@ enum PaTranscript {
         }
         let resolvedSays = resolveSayItems(from: entry.items)
         if resolvedSays.isEmpty {
-          if let firstText = entry.items.first(where: {
-            $0.type == "text" && !($0.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-          })?.text?.trimmingCharacters(in: .whitespacesAndNewlines), !firstText.isEmpty {
-            quoteIndex[entry.id] = (from: "pa", quote: compactQuote(firstText))
+          let fallbackGroups = buildFallbackSegments(for: entry).compactMap { seg -> FallbackTextGroup? in
+            if case .textGroup(let group) = seg { return group }
+            return nil
+          }
+          let allFallbackText = fallbackGroups.map(\.text).joined(separator: " ")
+          if !allFallbackText.isEmpty {
+            quoteIndex[entry.id] = (from: "pa", quote: compactQuote(allFallbackText))
+          }
+          for group in fallbackGroups where group.index > 0 {
+            quoteIndex["\(entry.id)-fallback-\(group.index)"] = (from: "pa", quote: compactQuote(group.text))
           }
         }
         for resolved in resolvedSays {
@@ -282,10 +382,21 @@ enum PaTranscript {
             }
           }
           if let react = resolved.say.react, !react.emoji.isEmpty {
+            let owningHumanTurnId: String?
+            if let uid = entry.userTurnId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !uid.isEmpty,
+               !nonHumanUserIds.contains(uid),
+               !uid.hasPrefix("pa-react-"),
+               !uid.hasPrefix("pa-fold:")
+            {
+              owningHumanTurnId = uid
+            } else {
+              owningHumanTurnId = nil
+            }
             let target = [
               react.targetId,
               resolved.say.replyTo?.resolvedTargetId,
-              entry.userTurnId,
+              owningHumanTurnId,
               lastHumanUserId,
             ]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -438,6 +549,7 @@ enum PaTranscript {
         let resolvedSays = resolveSayItems(from: entry.items)
         let sayItemIds = Set(resolvedSays.map(\.itemId))
         let hasWorkItems = entry.items.contains { item in
+          if isPendingPermissionToolCall(item) { return false }
           if sayItemIds.contains(item.itemId) || item.isPaSay == true { return false }
           if isInlineCardItem(item) { return false }
           if item.type == "thought" { return true }
@@ -452,9 +564,9 @@ enum PaTranscript {
         }
 
         // Compute the timestamp anchor for the round's work strip.
-        let earliestSayTimeMs = resolvedSays.compactMap(\.say.timestampMs).min()
+        let earliestSayTimeMs = resolvedSays.compactMap(\.say.timestampMs).filter { $0.isFinite && $0 > 0 }.min()
         let workTimeMs: Double
-        if let earliestSayTimeMs, earliestSayTimeMs > 0 {
+        if let earliestSayTimeMs {
           workTimeMs = min(entryTimeMs, earliestSayTimeMs - 1)
         } else {
           workTimeMs = entryTimeMs
@@ -498,94 +610,35 @@ enum PaTranscript {
           }
         }
 
-        // Emit each `lody_pa_say` part as an independent bubble at its real timestamp.
-        var lastSayTimeMs = entryTimeMs
-        for (sayIdx, resolved) in resolvedSays.enumerated() {
-          let say = resolved.say
-          let sayTimeMs: Double
-          if let ts = say.timestampMs, ts.isFinite, ts > 0 {
-            sayTimeMs = ts
-            lastSayTimeMs = max(lastSayTimeMs, ts)
-          } else {
-            lastSayTimeMs += Double(sayIdx + 1)
-            sayTimeMs = lastSayTimeMs
-          }
-
-          for (partIndex, partText) in say.parts.enumerated() {
-            let trimmed = partText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty { continue }
-            let targetId = partTargetId(spokeId: say.spokeId, partIndex: partIndex)
-            let reactions = mergedReactions(
-              targetId: targetId,
-              serverReactions: serverReactionsByTarget,
-              paOutbound: paOutboundByTarget[targetId] ?? [],
-              optimistic: config.optimisticReactions
-            )
-            let isLastPart = partIndex == say.parts.count - 1
-            let resolvedReply: ChatPaReplyTo?
-            if partIndex == 0, let ref = say.replyTo {
-              switch ref {
-              case .full(let full):
-                resolvedReply = full
-              case .targetId(let id):
-                if let looked = quoteIndex[id] {
-                  resolvedReply = ChatPaReplyTo(targetId: id, from: looked.from, linkedSessionId: nil, quote: looked.quote)
-                } else {
-                  resolvedReply = ChatPaReplyTo(targetId: id, from: "user", linkedSessionId: nil, quote: id)
-                }
+        // Helper to emit a single inline card / pending-permission / delegation / operation item.
+        func emitInlineCardItem(_ item: ChatItem, at cardTimeMs: Double) {
+          if isPendingPermissionToolCall(item) {
+            var pendingItem = item
+            pendingItem.operation = nil
+            pendingItem.paDelegationCards = nil
+            pendingItem.isPaSay = nil
+            pendingItem.paSay = nil
+            var cardEntry = entry
+            cardEntry.items = [pendingItem]
+            let cardRows = ChatTranscript(entries: [cardEntry])
+              .rows(processEntryID: entry.id, processStartID: "__subagent__", now: now, turnStartedAt: turnStartedAt)
+              .filter {
+                $0.kind != "duration" && $0.kind != "meta"
+                  && $0.kind != "changesHeader" && $0.kind != "changes"
               }
-            } else {
-              resolvedReply = nil
+            for cardRow in cardRows {
+              units.append(TimelineUnit(sortTimeMs: cardTimeMs, entryOrder: entryIndex, itemOrder: itemOrder, row: cardRow))
+              itemOrder += 1
             }
-            let bubble = ChatPaBubbleData(
-              isFromUser: false,
-              targetId: targetId,
-              turnId: entry.id,
-              spokeId: say.spokeId,
-              partIndex: partIndex,
-              displayName: config.displayName,
-              avatar: config.avatar,
-              timeLabel: formatShortTime(sayTimeMs),
-              timestampMs: sayTimeMs,
-              delivery: nil,
-              replyTo: resolvedReply,
-              reactions: reactions,
-              quickReactions: config.quickReactions,
-              groupPosition: .single,
-              style: config.style,
-              streaming: say.streaming && isLastPart
-            )
-            // Key by entry + toolCall itemId + partIndex so streaming -> persisted
-            // updates the exact same row in place with zero double-display.
-            let row = ChatRow(
-              id: "\(entry.id):pa-say:\(resolved.itemId):\(partIndex)",
-              entryID: entry.id,
-              kind: "pa_bubble",
-              text: partText,
-              itemID: resolved.itemId,
-              streaming: say.streaming && isLastPart,
-              paBubble: bubble
-            )
-            units.append(TimelineUnit(
-              sortTimeMs: sayTimeMs + Double(partIndex) * 0.001,
-              entryOrder: entryIndex,
-              itemOrder: itemOrder,
-              row: row
-            ))
-            itemOrder += 1
+            return
           }
-        }
-
-        // Emit native inline cards (operations, delegation cards, images, files, plans, proposals, failures, pending permissions).
-        let cardTimeMs = max(lastSayTimeMs, entry.endedAt ?? entryTimeMs)
-        var inlineCardItems: [ChatItem] = []
-        for item in entry.items where !sayItemIds.contains(item.itemId) && item.isPaSay != true {
+          if item.isPaSay == true { return }
           if let operation = item.operation {
             for opRow in operation.rows(entryID: entry.id, itemID: item.itemId) {
               units.append(TimelineUnit(sortTimeMs: cardTimeMs, entryOrder: entryIndex, itemOrder: itemOrder, row: opRow))
               itemOrder += 1
             }
-            continue
+            return
           }
           if let delegationCards = item.paDelegationCards, !delegationCards.isEmpty {
             let createdCards = delegationCards.enumerated().compactMap { cardIdx, card -> ChatOperationCard? in
@@ -617,27 +670,178 @@ enum PaTranscript {
               units.append(TimelineUnit(sortTimeMs: cardTimeMs, entryOrder: entryIndex, itemOrder: itemOrder, row: opRow))
               itemOrder += 1
             }
-            continue
+            return
           }
-          if isInlineCardItem(item) {
-            inlineCardItems.append(item)
-          }
-        }
-        if !inlineCardItems.isEmpty {
-          var cardEntry = entry
-          cardEntry.items = inlineCardItems
-          let cardRows = ChatTranscript(entries: [cardEntry])
-            .rows(processEntryID: entry.id, processStartID: "__subagent__", now: now, turnStartedAt: turnStartedAt)
-            .filter {
-              $0.kind != "duration" && $0.kind != "meta"
-                && $0.kind != "changesHeader" && $0.kind != "changes"
+          if isInlineCardItem(item) || (item.type == "tool_call" && item.kind == "switch_mode") {
+            var cardEntry = entry
+            cardEntry.items = [item]
+            let cardRows = ChatTranscript(entries: [cardEntry])
+              .rows(processEntryID: entry.id, processStartID: "__subagent__", now: now, turnStartedAt: turnStartedAt)
+              .filter {
+                $0.kind != "duration" && $0.kind != "meta"
+                  && $0.kind != "changesHeader" && $0.kind != "changes"
+              }
+            for cardRow in cardRows {
+              units.append(TimelineUnit(sortTimeMs: cardTimeMs, entryOrder: entryIndex, itemOrder: itemOrder, row: cardRow))
+              itemOrder += 1
             }
-          for cardRow in cardRows {
-            units.append(TimelineUnit(sortTimeMs: cardTimeMs, entryOrder: entryIndex, itemOrder: itemOrder, row: cardRow))
-            itemOrder += 1
           }
         }
+
+        var monotonicSayTimeMs = entryTimeMs
+        if !resolvedSays.isEmpty {
+          // Emit each `lody_pa_say` part as an independent bubble with monotonic intra-turn time clamping.
+          for resolved in resolvedSays {
+            let say = resolved.say
+            let sayTimeMs: Double
+            if let ts = say.timestampMs, ts.isFinite, ts > 0 {
+              sayTimeMs = max(ts, monotonicSayTimeMs)
+            } else {
+              sayTimeMs = monotonicSayTimeMs
+            }
+            monotonicSayTimeMs = sayTimeMs
+            let sayInteractive = say.isInteractive
+
+            for (partIndex, partText) in say.parts.enumerated() {
+              let trimmed = partText.trimmingCharacters(in: .whitespacesAndNewlines)
+              if trimmed.isEmpty { continue }
+              let targetId = partTargetId(spokeId: say.spokeId, partIndex: partIndex)
+              let reactions = mergedReactions(
+                targetId: targetId,
+                serverReactions: serverReactionsByTarget,
+                paOutbound: paOutboundByTarget[targetId] ?? [],
+                optimistic: config.optimisticReactions
+              )
+              let isLastPart = partIndex == say.parts.count - 1
+              let resolvedReply: ChatPaReplyTo?
+              if partIndex == 0, let ref = say.replyTo {
+                switch ref {
+                case .full(let full):
+                  resolvedReply = full
+                case .targetId(let id):
+                  if let looked = quoteIndex[id] {
+                    resolvedReply = ChatPaReplyTo(targetId: id, from: looked.from, linkedSessionId: nil, quote: looked.quote)
+                  } else {
+                    resolvedReply = ChatPaReplyTo(targetId: id, from: "user", linkedSessionId: nil, quote: id)
+                  }
+                }
+              } else {
+                resolvedReply = nil
+              }
+              let bubble = ChatPaBubbleData(
+                isFromUser: false,
+                targetId: targetId,
+                turnId: entry.id,
+                spokeId: say.spokeId,
+                partIndex: partIndex,
+                displayName: config.displayName,
+                avatar: config.avatar,
+                timeLabel: formatShortTime(sayTimeMs),
+                timestampMs: sayTimeMs,
+                delivery: nil,
+                replyTo: resolvedReply,
+                reactions: reactions,
+                quickReactions: config.quickReactions,
+                groupPosition: .single,
+                style: config.style,
+                streaming: say.streaming && isLastPart,
+                interactive: sayInteractive
+              )
+              // Key by entry + toolCall itemId + partIndex so streaming -> persisted
+              // updates the exact same row in place with zero double-display.
+              let row = ChatRow(
+                id: "\(entry.id):pa-say:\(resolved.itemId):\(partIndex)",
+                entryID: entry.id,
+                kind: "pa_bubble",
+                text: partText,
+                itemID: resolved.itemId,
+                streaming: say.streaming && isLastPart,
+                paBubble: bubble
+              )
+              units.append(TimelineUnit(
+                sortTimeMs: sayTimeMs,
+                entryOrder: entryIndex,
+                itemOrder: itemOrder,
+                row: row
+              ))
+              itemOrder += 1
+            }
+          }
+
+          // Emit native inline cards (pending permissions take top priority, followed by operations, delegation cards, plans, images, files).
+          let cardTimeMs = max(monotonicSayTimeMs, entry.endedAt ?? entryTimeMs)
+          for item in entry.items where !sayItemIds.contains(item.itemId) {
+            emitInlineCardItem(item, at: cardTimeMs)
+          }
+        } else {
+          // Fallback: 0 `lody_pa_say` calls — group contiguous visible text blocks (broken only by inline cards)
+          // and assign desktop-compatible targetIds (`entry.id`, `\(entry.id)-fallback-\(idx)`).
+          let fallbackTime: Double
+          if let endedAt = entry.endedAt, endedAt.isFinite, endedAt > 0 {
+            fallbackTime = endedAt
+          } else if entry.finished {
+            fallbackTime = entryTimeMs
+          } else {
+            fallbackTime = max(entryTimeMs + 1, now)
+          }
+          monotonicSayTimeMs = max(monotonicSayTimeMs, fallbackTime)
+          for segment in buildFallbackSegments(for: entry) {
+            switch segment {
+            case .cardItem(let item):
+              emitInlineCardItem(item, at: fallbackTime)
+            case .textGroup(let group):
+              let isStreaming = entry.isRunning && group.containsTail
+              let targetId = group.index == 0 ? entry.id : "\(entry.id)-fallback-\(group.index)"
+              let reactions = mergedReactions(
+                targetId: targetId,
+                serverReactions: serverReactionsByTarget,
+                paOutbound: paOutboundByTarget[targetId] ?? [],
+                optimistic: config.optimisticReactions
+              )
+              let bubble = ChatPaBubbleData(
+                isFromUser: false,
+                targetId: targetId,
+                turnId: entry.id,
+                spokeId: nil,
+                partIndex: group.index,
+                displayName: config.displayName,
+                avatar: config.avatar,
+                timeLabel: formatShortTime(fallbackTime),
+                timestampMs: fallbackTime,
+                delivery: nil,
+                replyTo: nil,
+                reactions: reactions,
+                quickReactions: config.quickReactions,
+                groupPosition: .single,
+                style: config.style,
+                streaming: isStreaming,
+                interactive: true
+              )
+              let rowId = group.index == 0
+                ? "\(entry.id):\(group.firstItemId)"
+                : "\(entry.id):fallback:\(group.index):\(group.firstItemId)"
+              let row = ChatRow(
+                id: rowId,
+                entryID: entry.id,
+                kind: "pa_bubble",
+                text: group.text,
+                itemID: group.firstItemId,
+                streaming: isStreaming,
+                paBubble: bubble
+              )
+              units.append(TimelineUnit(
+                sortTimeMs: fallbackTime,
+                entryOrder: entryIndex,
+                itemOrder: itemOrder,
+                row: row
+              ))
+              itemOrder += 1
+            }
+          }
+        }
+
         if entry.finished {
+          let cardTimeMs = max(monotonicSayTimeMs, entry.endedAt ?? entryTimeMs)
           let files = (entry.fileDiffs ?? []).filter { !$0.path.isEmpty }
           if !files.isEmpty {
             let add = files.reduce(0) { $0 + ($1.add ?? 0) }
@@ -655,66 +859,6 @@ enum PaTranscript {
             )
             header.group = "only"
             units.append(TimelineUnit(sortTimeMs: cardTimeMs, entryOrder: entryIndex, itemOrder: itemOrder, row: header))
-            itemOrder += 1
-          }
-        }
-
-        // Fallback: if this assistant turn produced 0 `lody_pa_say` calls, display visible text items directly.
-        if resolvedSays.isEmpty {
-          let textItems = entry.items.filter {
-            $0.type == "text" && !($0.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-          }
-          for (idx, item) in textItems.enumerated() {
-            let textValue = item.text ?? ""
-            let fallbackTime: Double
-            if let endedAt = entry.endedAt, endedAt.isFinite, endedAt > 0 {
-              fallbackTime = endedAt
-            } else if entry.finished {
-              fallbackTime = entryTimeMs
-            } else {
-              fallbackTime = max(entryTimeMs + 1, now)
-            }
-            let isStreaming = entry.isRunning && item.itemId == entry.textTailID
-            let targetId = idx == 0 ? entry.id : "\(entry.id):\(item.itemId)"
-            let reactions = mergedReactions(
-              targetId: targetId,
-              serverReactions: serverReactionsByTarget,
-              paOutbound: paOutboundByTarget[targetId] ?? [],
-              optimistic: config.optimisticReactions
-            )
-            let bubble = ChatPaBubbleData(
-              isFromUser: false,
-              targetId: targetId,
-              turnId: entry.id,
-              spokeId: nil,
-              partIndex: idx,
-              displayName: config.displayName,
-              avatar: config.avatar,
-              timeLabel: formatShortTime(fallbackTime),
-              timestampMs: fallbackTime,
-              delivery: nil,
-              replyTo: nil,
-              reactions: reactions,
-              quickReactions: config.quickReactions,
-              groupPosition: .single,
-              style: config.style,
-              streaming: isStreaming
-            )
-            let row = ChatRow(
-              id: "\(entry.id):\(item.itemId)",
-              entryID: entry.id,
-              kind: "pa_bubble",
-              text: textValue,
-              itemID: item.itemId,
-              streaming: isStreaming,
-              paBubble: bubble
-            )
-            units.append(TimelineUnit(
-              sortTimeMs: fallbackTime + Double(idx) * 0.001,
-              entryOrder: entryIndex,
-              itemOrder: itemOrder,
-              row: row
-            ))
             itemOrder += 1
           }
         }
@@ -846,9 +990,11 @@ enum PaTranscript {
   ) -> [ChatRow] {
     var filtered = entry
     filtered.items = entry.items.filter { item in
+      if isPendingPermissionToolCall(item) { return false }
       if excludingSayItemIds.contains(item.itemId) || item.isPaSay == true { return false }
       if !includeDraftText && item.type == "text" { return false }
       if item.operation != nil || !(item.paDelegationCards?.isEmpty ?? true) { return false }
+      if item.type == "tool_call" && item.kind == "switch_mode" { return false }
       if isInlineCardItem(item) { return false }
       return true
     }

@@ -26,6 +26,7 @@ final class PaSettingsSheetController: UITableViewController {
   private let machines: [MachineChoice]
   private let service: PaService
   private let onSettingChanged: (WorkspaceHebi8PaSetting) -> Void
+  private let onLocalStyleChanged: (() -> Void)?
   private var busy = false
 
   init(
@@ -33,12 +34,14 @@ final class PaSettingsSheetController: UITableViewController {
     setting: WorkspaceHebi8PaSetting,
     machines: [MachineChoice],
     service: PaService = .live,
+    onLocalStyleChanged: (() -> Void)? = nil,
     onSettingChanged: @escaping (WorkspaceHebi8PaSetting) -> Void
   ) {
     self.workspaceId = workspaceId
     self.setting = setting
     self.machines = machines
     self.service = service
+    self.onLocalStyleChanged = onLocalStyleChanged
     self.onSettingChanged = onSettingChanged
     super.init(style: .insetGrouped)
   }
@@ -53,6 +56,7 @@ final class PaSettingsSheetController: UITableViewController {
     catalog: SessionCatalog,
     presence: SettingsMachinePresence,
     service: PaService = .live,
+    onLocalStyleChanged: (() -> Void)? = nil,
     onSettingChanged: @escaping (WorkspaceHebi8PaSetting) -> Void
   ) {
     let machineIds = Array(Set(catalog.machineNames.keys).union([setting.hostMachineId]).filter { !$0.isEmpty }).sorted {
@@ -71,6 +75,7 @@ final class PaSettingsSheetController: UITableViewController {
       setting: setting,
       machines: choices,
       service: service,
+      onLocalStyleChanged: onLocalStyleChanged,
       onSettingChanged: onSettingChanged
     )
     let nav = UINavigationController(rootViewController: sheet)
@@ -109,18 +114,8 @@ final class PaSettingsSheetController: UITableViewController {
     }
   }
 
-  private func applyPatch(
-    _ patch: RuntimeContract.PaSettingsPatch,
-    localStyle: PaMessageStyleOption? = nil
-  ) {
+  private func applyPatch(_ patch: RuntimeContract.PaSettingsPatch) {
     guard !busy else { return }
-    if let localStyle {
-      PaLocalStylePreference.save(localStyle, for: workspaceId)
-      setting.messageStyle = localStyle
-      setting.messageStyleExplicit = true
-      onSettingChanged(setting)
-      tableView.reloadData()
-    }
     busy = true
     updateRightIndicator()
     Task { @MainActor [weak self] in
@@ -135,7 +130,6 @@ final class PaSettingsSheetController: UITableViewController {
         self.onSettingChanged(self.setting)
         self.tableView.reloadData()
       } catch {
-        guard localStyle == nil else { return }
         LodyToastOverlay.shared.show(
           message: String(localized: "pa.settings.saveFailed", bundle: .lody),
           kind: .error
@@ -311,8 +305,9 @@ final class PaSettingsSheetController: UITableViewController {
     switch s {
     case .messageStyle:
       let nextOption: PaMessageStyleOption = indexPath.row == 0 ? .telegram : .lody
-      let next: RuntimeContract.PaMessageStyle = nextOption == .telegram ? .telegram : .lody
-      applyPatch(.init(messageStyle: next), localStyle: nextOption)
+      PaLocalStylePreference.save(nextOption, for: workspaceId)
+      onLocalStyleChanged?()
+      tableView.reloadData()
     case .hostMachine:
       guard indexPath.row < machines.count else { return }
       let choice = machines[indexPath.row]

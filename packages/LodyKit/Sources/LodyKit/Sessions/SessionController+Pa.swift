@@ -90,7 +90,12 @@ extension SessionController {
       setting: setting,
       catalog: state.catalog,
       presence: state.presence,
-      service: paService
+      service: paService,
+      onLocalStyleChanged: { [weak self] in
+        guard let self else { return }
+        self.renderPaState(self.source.state)
+        self.renderComposer()
+      }
     ) { [weak self] updated in
       guard let self else { return }
       self.paSettingOverride = updated

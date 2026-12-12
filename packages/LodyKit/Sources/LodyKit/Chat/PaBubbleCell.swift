@@ -225,17 +225,20 @@ final class PaBubbleCell: UICollectionViewCell, UIGestureRecognizerDelegate, UIC
   func setDisplayActive(_ active: Bool) {
     guard displayActive != active else { return }
     displayActive = active
-    markdown?.setDisplayActive(active)
+    if markdown?.superview === bubbleView {
+      markdown?.setDisplayActive(active)
+    }
   }
 
   func flashHighlight() {
-    let original = bubbleView.backgroundColor
+    let targetRowId = row?.id
     let flashColor = UIColor.lodyAccent.withAlphaComponent(0.26)
     UIView.animate(withDuration: 0.16, animations: {
       self.bubbleView.backgroundColor = flashColor
-    }, completion: { _ in
+    }, completion: { [weak self] _ in
+      guard let self, self.row?.id == targetRowId else { return }
       UIView.animate(withDuration: 0.45) {
-        self.bubbleView.backgroundColor = original
+        self.applyAppearance()
       }
     })
   }
@@ -330,10 +333,13 @@ final class PaBubbleCell: UICollectionViewCell, UIGestureRecognizerDelegate, UIC
         .resolvedColor(with: traitCollection).cgColor
       button.layer.cornerRadius = 12
       button.accessibilityIdentifier = "pa-reaction:\(bubble.targetId):\(pill.emoji)"
-      button.addAction(UIAction { [weak self] _ in
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        self?.onToggleReaction?(bubble.targetId, bubble.turnId, pill.emoji, !pill.fromUser, quoteText)
-      }, for: .touchUpInside)
+      button.isUserInteractionEnabled = bubble.interactive
+      if bubble.interactive {
+        button.addAction(UIAction { [weak self] _ in
+          UIImpactFeedbackGenerator(style: .light).impactOccurred()
+          self?.onToggleReaction?(bubble.targetId, bubble.turnId, pill.emoji, !pill.fromUser, quoteText)
+        }, for: .touchUpInside)
+      }
       reactionsStack.addArrangedSubview(button)
     }
   }
@@ -624,6 +630,7 @@ final class PaBubbleCell: UICollectionViewCell, UIGestureRecognizerDelegate, UIC
 
   override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
     guard gestureRecognizer === swipePan else { return super.gestureRecognizerShouldBegin(gestureRecognizer) }
+    guard row?.paBubble?.interactive == true else { return false }
     let velocity = swipePan.velocity(in: swipeContainer)
     return velocity.x < 0 && abs(velocity.x) > abs(velocity.y) * 1.4
   }
@@ -673,40 +680,47 @@ final class PaBubbleCell: UICollectionViewCell, UIGestureRecognizerDelegate, UIC
     return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
       var sections: [UIMenuElement] = []
 
-      let reactionActions = bubble.quickReactions.map { emoji in
-        let isActive = activeUserEmojis.contains(emoji)
-        return UIAction(
-          title: emoji,
-          state: isActive ? .on : .off
-        ) { [weak self] _ in
-          self?.onToggleReaction?(bubble.targetId, bubble.turnId, emoji, !isActive, quoteText)
+      if bubble.interactive {
+        let reactionActions = bubble.quickReactions.map { emoji in
+          let isActive = activeUserEmojis.contains(emoji)
+          return UIAction(
+            title: emoji,
+            state: isActive ? .on : .off
+          ) { [weak self] _ in
+            self?.onToggleReaction?(bubble.targetId, bubble.turnId, emoji, !isActive, quoteText)
+          }
+        }
+        if !reactionActions.isEmpty {
+          let reactionMenu = UIMenu(
+            title: String(localized: "pa.reaction.menuTitle", bundle: .lody),
+            options: .displayInline,
+            children: reactionActions
+          )
+          sections.append(reactionMenu)
         }
       }
-      if !reactionActions.isEmpty {
-        let reactionMenu = UIMenu(
-          title: String(localized: "pa.reaction.menuTitle", bundle: .lody),
-          options: .displayInline,
-          children: reactionActions
-        )
-        sections.append(reactionMenu)
-      }
 
-      var primaryActions: [UIAction] = [
-        UIAction(
-          title: String(localized: "pa.action.reply", bundle: .lody),
-          image: UIImage(systemName: "arrowshape.turn.up.left")
-        ) { [weak self] _ in
-          if let reply = self?.makeReplyPayload() {
-            self?.onReply?(reply)
+      var primaryActions: [UIAction] = []
+      if bubble.interactive {
+        primaryActions.append(
+          UIAction(
+            title: String(localized: "pa.action.reply", bundle: .lody),
+            image: UIImage(systemName: "arrowshape.turn.up.left")
+          ) { [weak self] _ in
+            if let reply = self?.makeReplyPayload() {
+              self?.onReply?(reply)
+            }
           }
-        },
+        )
+      }
+      primaryActions.append(
         UIAction(
           title: String(localized: "native.chat.copy", bundle: .lody),
           image: UIImage(systemName: "doc.on.doc")
         ) { _ in
           UIPasteboard.general.setMessageMarkdown(row.text)
-        },
-      ]
+        }
+      )
       if bubble.isFromUser && bubble.delivery == "holding" {
         primaryActions.insert(
           UIAction(
@@ -723,8 +737,8 @@ final class PaBubbleCell: UICollectionViewCell, UIGestureRecognizerDelegate, UIC
     }
   }
 
-  private func makeReplyPayload() -> ChatPaReplyTo? {
-    guard let row, let bubble = row.paBubble else { return nil }
+  func makeReplyPayload() -> ChatPaReplyTo? {
+    guard let row, let bubble = row.paBubble, bubble.interactive else { return nil }
     return ChatPaReplyTo(
       targetId: bubble.targetId,
       from: bubble.isFromUser ? "user" : "pa",

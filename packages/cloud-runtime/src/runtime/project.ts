@@ -456,8 +456,20 @@ const isMap = (value: unknown): value is LoroMap => kindOf(value) === 'Map';
 const isList = (value: unknown): value is LoroList | LoroMovableList =>
   kindOf(value) === 'List' || kindOf(value) === 'MovableList';
 const PAYLOAD_KEYS = new Set(['_meta', 'rawInput', 'rawOutput']);
-const PA_SAY_PAYLOAD_BUDGET = 64 * 1024;
+const PA_SAY_PAYLOAD_BUDGET = 4 * 1024 * 1024;
 const PA_DELEGATION_PAYLOAD_BUDGET = 16 * 1024;
+
+type InternalItemMeta = {
+  readonly detailFingerprint?: string;
+  readonly rawToolCallId?: string;
+};
+const internalItemMeta = new WeakMap<object, InternalItemMeta>();
+
+function copyInternalItemMeta<T extends object>(source: object, target: T): T {
+  const meta = internalItemMeta.get(source);
+  if (meta) internalItemMeta.set(target, meta);
+  return target;
+}
 
 function boundJsonValue(value: unknown, maxChars: number): unknown {
   if (typeof value === 'string') {
@@ -473,30 +485,109 @@ function boundJsonValue(value: unknown, maxChars: number): unknown {
   return undefined;
 }
 
+function boundPaSayFieldString(value: unknown, maxLen: number): unknown {
+  const raw = plain(value);
+  if (typeof raw === 'string' && raw.length > maxLen + 1) {
+    return raw.slice(0, maxLen + 1);
+  }
+  return raw;
+}
+
+function readBoundedPaSayCandidate(paSayField: unknown): unknown {
+  if (paSayField === undefined) return undefined;
+  if (isMap(paSayField)) {
+    const rawParts = paSayField.get('parts');
+    let partsList: unknown[] | undefined;
+    if (isList(rawParts)) {
+      if (rawParts.length > 32) return { invalid: true };
+      partsList = [];
+      for (let i = 0; i < rawParts.length; i += 1) {
+        partsList.push(boundPaSayFieldString(rawParts.get(i), 64 * 1024));
+      }
+    } else {
+      const plainParts = plain(rawParts);
+      if (!Array.isArray(plainParts) || plainParts.length > 32) {
+        return { invalid: true };
+      }
+      partsList = plainParts.map((part) =>
+        boundPaSayFieldString(part, 64 * 1024),
+      );
+    }
+    const out: Record<string, unknown> = { parts: partsList };
+    const spokeId = paSayField.get('spokeId');
+    if (spokeId !== undefined)
+      out.spokeId = boundPaSayFieldString(spokeId, 128);
+    const replyTo = paSayField.get('replyTo');
+    if (replyTo !== undefined)
+      out.replyTo = boundPaSayFieldString(replyTo, 256);
+    const react = paSayField.get('react');
+    if (react !== undefined) out.react = boundPaSayFieldString(react, 32);
+    const end = paSayField.get('end');
+    if (end !== undefined) out.end = plain(end);
+    const timestamp = paSayField.get('timestamp');
+    if (timestamp !== undefined) {
+      out.timestamp = boundPaSayFieldString(timestamp, 64);
+    }
+    return out;
+  }
+  if (
+    !paSayField ||
+    typeof paSayField !== 'object' ||
+    Array.isArray(paSayField)
+  ) {
+    return { invalid: true };
+  }
+  const rec = paSayField as Record<string, unknown>;
+  if (!Array.isArray(rec.parts) || rec.parts.length > 32) {
+    return { invalid: true };
+  }
+  return {
+    ...(rec.spokeId !== undefined
+      ? { spokeId: boundPaSayFieldString(rec.spokeId, 128) }
+      : {}),
+    parts: rec.parts.map((part) => boundPaSayFieldString(part, 64 * 1024)),
+    ...(rec.replyTo !== undefined
+      ? { replyTo: boundPaSayFieldString(rec.replyTo, 256) }
+      : {}),
+    ...(rec.react !== undefined
+      ? { react: boundPaSayFieldString(rec.react, 32) }
+      : {}),
+    ...(rec.end !== undefined ? { end: rec.end } : {}),
+    ...(rec.timestamp !== undefined
+      ? { timestamp: boundPaSayFieldString(rec.timestamp, 64) }
+      : {}),
+  };
+}
+
 function readBoundedPaSayMeta(metaField: unknown): unknown {
   if (metaField == null) return undefined;
   const lody = isMap(metaField)
     ? metaField.get('lody')
     : (metaField as Record<string, unknown> | undefined)?.lody;
   if (lody == null) return undefined;
-  const paSay = isMap(lody)
-    ? plain(lody.get('paSay'))
+  const paSayRaw = isMap(lody)
+    ? lody.get('paSay')
     : (lody as Record<string, unknown> | undefined)?.paSay;
-  const paSayTimestamp = isMap(lody)
+  const paSayTimestampRaw = isMap(lody)
     ? plain(lody.get('paSayTimestamp'))
     : (lody as Record<string, unknown> | undefined)?.paSayTimestamp;
-  if (paSay === undefined && paSayTimestamp === undefined) return undefined;
-  const boundedSay = boundJsonValue(paSay, PA_SAY_PAYLOAD_BUDGET);
-  if (boundedSay === undefined && paSayTimestamp === undefined) {
+  if (paSayRaw === undefined && paSayTimestampRaw === undefined) {
     return undefined;
   }
-  const hasTimestamp =
-    typeof paSayTimestamp === 'string' ||
-    (typeof paSayTimestamp === 'number' && Number.isFinite(paSayTimestamp));
+  const boundedSay = readBoundedPaSayCandidate(paSayRaw);
+  const boundedTimestamp =
+    typeof paSayTimestampRaw === 'string'
+      ? boundPaSayFieldString(paSayTimestampRaw, 64)
+      : undefined;
+  if (boundedSay === undefined && boundedTimestamp === undefined) {
+    return undefined;
+  }
   return {
     lody: {
       ...(boundedSay !== undefined ? { paSay: boundedSay } : {}),
-      ...(hasTimestamp ? { paSayTimestamp } : {}),
+      ...(boundedTimestamp !== undefined
+        ? { paSayTimestamp: boundedTimestamp }
+        : {}),
     },
   };
 }
@@ -681,6 +772,10 @@ function lightItem(item: unknown): any {
     if (PAYLOAD_KEYS.has(key)) {
       if (key === '_meta') {
         if (paSayMeta !== undefined) value._meta = paSayMeta;
+      } else if (key === 'rawInput' && isPlanSwitch) {
+        const plan = (field as any)?.plan;
+        if (typeof plan === 'string') value.rawInput = { plan };
+        else if (field != null) value.rawInput = true;
       } else if (isPaSay || isPaDelegation) {
         if (field != null) {
           const bounded = boundJsonValue(field, paBudget);
@@ -762,7 +857,30 @@ function deduplicateItemIds(
     );
     if (nextId === item.itemId) return item;
     changed = true;
-    return { ...item, itemId: nextId };
+    return copyInternalItemMeta(item, { ...item, itemId: nextId });
+  });
+  return changed ? result : items;
+}
+
+function finalizeEntryItemRevs(
+  projection: Projection,
+  entryId: string,
+  items: ItemSummary[],
+): ItemSummary[] {
+  let changed = false;
+  const result = items.map((item) => {
+    const meta = internalItemMeta.get(item);
+    const fingerprint = JSON.stringify({
+      ...item,
+      rev: 0,
+      ...(meta?.detailFingerprint !== undefined
+        ? { _detail: meta.detailFingerprint }
+        : {}),
+    });
+    const rev = bump(projection, `${entryId}/${item.itemId}`, fingerprint);
+    if (item.rev === rev) return item;
+    changed = true;
+    return copyInternalItemMeta(item, { ...item, rev });
   });
   return changed ? result : items;
 }
@@ -845,19 +963,19 @@ function summarizeItem(
   entryId: string,
   identity: string,
   parentItemId?: string,
-  entryTiming?: EntryTiming,
+  _entryTiming?: EntryTiming,
 ) {
   const type = String(raw?.type ?? 'unknown');
-  const localId =
+  const rawToolCallId =
     type === 'tool_call' &&
     typeof raw.toolCallId === 'string' &&
     raw.toolCallId.length > 0
       ? raw.toolCallId
-      : identity;
+      : undefined;
+  const localId = rawToolCallId ?? identity;
   const itemId = parentItemId
     ? JSON.stringify([parentItemId, localId])
     : localId;
-  const key = `${entryId}/${itemId}`;
 
   if (
     [
@@ -905,7 +1023,7 @@ function summarizeItem(
           }));
         })
         .slice(0, 50);
-      const summary = {
+      return {
         itemId,
         rev: 0,
         type,
@@ -913,13 +1031,11 @@ function summarizeItem(
         memberCount: raw.memberCount ?? members.length,
         deliveryStatus: raw.deliveryStatus,
         members,
-      };
-      summary.rev = bump(projection, key, JSON.stringify(summary));
-      return summary as ItemSummary;
+      } as ItemSummary;
     }
     return {
       itemId,
-      rev: bump(projection, key, JSON.stringify(operation)),
+      rev: 0,
       type,
       operation,
     } as ItemSummary;
@@ -1012,11 +1128,7 @@ function summarizeItem(
     const proposal = proposalOf(name, raw.meta);
     return {
       itemId,
-      rev: bump(
-        projection,
-        key,
-        JSON.stringify({ name, meta: noticeMeta, proposal }),
-      ),
+      rev: 0,
       type,
       name,
       meta: noticeMeta,
@@ -1054,7 +1166,7 @@ function summarizeItem(
     };
     return {
       itemId,
-      rev: bump(projection, key, JSON.stringify(script)),
+      rev: 0,
       type,
       ...script,
     } as ItemSummary;
@@ -1064,7 +1176,7 @@ function summarizeItem(
     const text = typeof raw.text === 'string' ? raw.text : '';
     return {
       itemId,
-      rev: bump(projection, key, text),
+      rev: 0,
       type,
       text,
       ...(raw.references?.length ? { references: raw.references } : {}),
@@ -1083,7 +1195,7 @@ function summarizeItem(
     };
     return {
       itemId,
-      rev: bump(projection, key, JSON.stringify(plan)),
+      rev: 0,
       type,
       ...plan,
     } as ItemSummary;
@@ -1140,7 +1252,7 @@ function summarizeItem(
     const media = type === 'image' ? { image: images[0] } : { images };
     return {
       itemId,
-      rev: bump(projection, key, JSON.stringify(media)),
+      rev: 0,
       type,
       ...media,
     } as ItemSummary;
@@ -1149,7 +1261,7 @@ function summarizeItem(
     const path = typeof raw.path === 'string' ? raw.path.trim() : '';
     const machineId =
       typeof raw.machineId === 'string' ? raw.machineId.trim() : '';
-    if (!path || !machineId) return { itemId, rev: 1, type };
+    if (!path || !machineId) return { itemId, rev: 0, type };
     const fileName =
       typeof raw.fileName === 'string' && raw.fileName.trim()
         ? raw.fileName.trim()
@@ -1177,7 +1289,7 @@ function summarizeItem(
     };
     return {
       itemId,
-      rev: bump(projection, key, JSON.stringify(file)),
+      rev: 0,
       type,
       file,
     } as ItemSummary;
@@ -1212,7 +1324,7 @@ function summarizeItem(
     };
     return {
       itemId,
-      rev: bump(projection, key, JSON.stringify(file)),
+      rev: 0,
       type,
       file,
     } as ItemSummary;
@@ -1275,55 +1387,25 @@ function summarizeItem(
       }
       const extracted = extractPaSayFromToolItem(raw, 0);
       if (extracted) {
-        let resolvedMs = extracted.timestampMs;
-        if (resolvedMs > 0) {
+        let realMs =
+          extracted.timestampMs > 0 ? extracted.timestampMs : undefined;
+        if (realMs !== undefined) {
           const prevCached = projection.paSayFirstSeenMs.get(sayCacheKey);
           const earlier =
-            pickEarlierPaSayTimestampMs(prevCached, resolvedMs) ?? resolvedMs;
+            pickEarlierPaSayTimestampMs(prevCached, realMs) ?? realMs;
           projection.paSayFirstSeenMs.set(sayCacheKey, earlier);
-          resolvedMs = earlier;
+          realMs = earlier;
         } else {
-          const cachedMs = projection.paSayFirstSeenMs.get(sayCacheKey);
-          if (cachedMs !== undefined) {
-            resolvedMs = cachedMs;
-          } else {
-            const baseMs = entryTiming?.timestampMs ?? 0;
-            if (entryTiming?.unfinished) {
-              resolvedMs = Math.max(baseMs, Date.now());
-            } else if (baseMs > 0) {
-              resolvedMs = baseMs;
-            } else {
-              resolvedMs = Date.now();
-            }
-            if (
-              extracted.parts.length > 0 ||
-              extracted.react !== undefined ||
-              extracted.end === true
-            ) {
-              projection.paSayFirstSeenMs.set(sayCacheKey, resolvedMs);
-            }
-          }
+          realMs = projection.paSayFirstSeenMs.get(sayCacheKey);
         }
-        paSay = { ...extracted, timestampMs: resolvedMs };
-      } else if (
-        raw.status !== 'completed' &&
-        !localId.startsWith('pa_say_') &&
-        !projection.paSayFirstSeenMs.has(sayCacheKey)
-      ) {
-        const baseMs = entryTiming?.timestampMs ?? 0;
-        const fallbackMs = entryTiming?.unfinished
-          ? Math.max(baseMs, Date.now())
-          : baseMs > 0
-            ? baseMs
-            : Date.now();
-        projection.paSayFirstSeenMs.set(sayCacheKey, fallbackMs);
+        paSay = { ...extracted, timestampMs: realMs ?? 0 };
       }
     }
     const paDelegationCards =
       !parentItemId && !isPaSay
         ? extractPaDelegationCardsFromToolItem(raw)
         : [];
-    const summary = {
+    const summary: ItemSummary = {
       itemId,
       rev: 0,
       type,
@@ -1344,17 +1426,15 @@ function summarizeItem(
       ...(plan ? { plan } : {}),
       ...(activityKind ? { activityKind } : {}),
       permission,
-    };
-    summary.rev = bump(
-      projection,
-      key,
-      JSON.stringify({
-        ...summary,
+    } as ItemSummary;
+    internalItemMeta.set(summary, {
+      rawToolCallId,
+      detailFingerprint: JSON.stringify({
         content: lightContent(raw.content),
         detailVersion: projection.detailVersions.get(entryId) ?? 0,
       }),
-    );
-    return summary as ItemSummary;
+    });
+    return summary;
   }
 
   if (type === 'plan') {
@@ -1367,14 +1447,21 @@ function summarizeItem(
     );
     return {
       itemId,
-      rev: bump(projection, key, JSON.stringify(entries)),
+      rev: 0,
       type,
       entries,
     } as ItemSummary;
   }
 
   if (type === 'subagent_task') {
-    const summary = {
+    const fullRun = summarizeRun(
+      projection,
+      raw.run,
+      entryId,
+      itemId,
+      raw.taskId,
+    );
+    const summary: ItemSummary = {
       itemId,
       rev: 0,
       type,
@@ -1392,19 +1479,24 @@ function summarizeItem(
       skipTranscript:
         raw.skipTranscript == null ? undefined : Boolean(raw.skipTranscript),
       group: taskGroup(raw),
-      run: summarizeRun(projection, raw.run, entryId, itemId, raw.taskId),
-    };
-    // Every step counts toward the rev, so an open run sheet reads it again.
-    summary.rev = bump(projection, key, JSON.stringify(summary));
-    const run = summary.run;
-    if (!run) return summary as ItemSummary;
-    return {
-      ...summary,
-      run: { ...run, items: run.items.slice(-1), itemCount: run.items.length },
+      run: fullRun
+        ? {
+            ...fullRun,
+            items: fullRun.items.slice(-1),
+            itemCount: fullRun.items.length,
+          }
+        : undefined,
     } as ItemSummary;
+    // Every step counts toward the rev, so an open run sheet reads it again.
+    if (fullRun) {
+      internalItemMeta.set(summary, {
+        detailFingerprint: JSON.stringify(fullRun),
+      });
+    }
+    return summary;
   }
 
-  return { itemId, rev: bump(projection, key, type), type } as ItemSummary;
+  return { itemId, rev: 0, type } as ItemSummary;
 }
 
 const finite = (value: unknown) =>
@@ -1443,7 +1535,11 @@ function summarizeRun(
     totalTokens: finite(progress.totalTokens),
     toolCallCount: finite(progress.toolCallCount),
     contextUsagePercent: finite(progress.contextUsagePercent),
-    items: deduplicateItemIds(runItems, runIdentities),
+    items: finalizeEntryItemRevs(
+      projection,
+      entryId,
+      deduplicateItemIds(runItems, runIdentities),
+    ),
   };
 }
 
@@ -1478,43 +1574,77 @@ function reconcileAssistantPaSayItems(
   projection: Projection,
   entryId: string,
   items: ItemSummary[],
+  entryTiming?: EntryTiming,
 ): ItemSummary[] {
   if (
     !items.some((item) => isToolCallItemSummary(item) && item.isPaSay === true)
   ) {
     return items;
   }
-  const overrides = reconcilePaSayToolItems(
-    items.map((item) =>
-      isToolCallItemSummary(item)
-        ? {
-            itemId: item.itemId,
-            status: item.status,
-            isPaSay: item.isPaSay,
-            paSay: item.paSay,
-            firstSeenMs: projection.paSayFirstSeenMs.get(
-              `${entryId}:${item.itemId}`,
-            ),
-          }
-        : { itemId: item.itemId, status: 'completed' },
-    ),
+  const reconciled = reconcilePaSayToolItems(
+    items.map((item) => {
+      if (!isToolCallItemSummary(item)) {
+        return { itemId: item.itemId, status: 'completed' };
+      }
+      const rawToolCallId =
+        internalItemMeta.get(item)?.rawToolCallId ?? item.itemId;
+      return {
+        itemId: item.itemId,
+        rawToolCallId,
+        status: item.status,
+        isPaSay: item.isPaSay,
+        paSay: item.paSay,
+        firstSeenMs: projection.paSayFirstSeenMs.get(
+          `${entryId}:${rawToolCallId}`,
+        ),
+      };
+    }),
   );
-  if (!overrides) return items;
-  return items.map((item, idx) => {
-    if (!overrides.has(idx) || !isToolCallItemSummary(item)) return item;
-    const nextSay = overrides.get(idx);
-    const reconcileRev = bump(
-      projection,
-      `${entryId}/pa-reconcile/${item.itemId}`,
-      JSON.stringify(nextSay ?? null),
-    );
-    const { paSay: _prevPaSay, ...rest } = item;
-    return {
-      ...rest,
-      ...(nextSay ? { paSay: nextSay } : {}),
-      rev: item.rev + reconcileRev,
-    };
+
+  let workingItems = items;
+  if (reconciled) {
+    const { overrides, orderRanks } = reconciled;
+    if (overrides.size > 0) {
+      workingItems = workingItems.map((item, idx) => {
+        if (!overrides.has(idx) || !isToolCallItemSummary(item)) return item;
+        const nextSay = overrides.get(idx);
+        const { paSay: _prevPaSay, ...rest } = item;
+        return copyInternalItemMeta(item, {
+          ...rest,
+          ...(nextSay ? { paSay: nextSay } : {}),
+        });
+      });
+    }
+    if (orderRanks.size > 0) {
+      const indexed = workingItems.map((item, idx) => ({
+        item,
+        idx,
+        rank: orderRanks.get(idx) ?? idx,
+      }));
+      indexed.sort((a, b) =>
+        a.rank !== b.rank ? a.rank - b.rank : a.idx - b.idx,
+      );
+      workingItems = indexed.map((entry) => entry.item);
+    }
+  }
+
+  let monotonicMs = entryTiming?.timestampMs ?? 0;
+  let timestampsAdjusted = false;
+  const monotonicItems = workingItems.map((item) => {
+    if (!isToolCallItemSummary(item) || !item.paSay) return item;
+    const candidateMs = item.paSay.timestampMs;
+    const atMs =
+      candidateMs > 0 ? Math.max(candidateMs, monotonicMs) : monotonicMs;
+    monotonicMs = atMs;
+    if (atMs === item.paSay.timestampMs) return item;
+    timestampsAdjusted = true;
+    return copyInternalItemMeta(item, {
+      ...item,
+      paSay: { ...item.paSay, timestampMs: atMs },
+    });
   });
+
+  return timestampsAdjusted ? monotonicItems : workingItems;
 }
 
 function summarizeEntry(
@@ -1629,10 +1759,20 @@ function summarizeEntry(
       ? ('continue' as const)
       : undefined;
   const entryRole = String(entry?.role ?? 'assistant');
-  const finalSummarizedItems =
+  const reconciledItems =
     entryRole === 'assistant'
-      ? reconcileAssistantPaSayItems(projection, id, summarizedItems)
+      ? reconcileAssistantPaSayItems(
+          projection,
+          id,
+          summarizedItems,
+          entryTiming,
+        )
       : summarizedItems;
+  const finalSummarizedItems = finalizeEntryItemRevs(
+    projection,
+    id,
+    reconciledItems,
+  );
   const paDelivery =
     entryRole === 'user'
       ? normalizePaDeliveryState(entry?.paDelivery)
@@ -1776,7 +1916,6 @@ function summarizeLoroSubagentTask(
   const itemId = parentItemId
     ? JSON.stringify([parentItemId, identity])
     : identity;
-  const key = `${entryId}/${itemId}`;
   const rawTaskId = readScalar(item.get('taskId'));
   const rawStatus = readScalar(item.get('status'));
   const rawActor = readScalar(item.get('actor'));
@@ -1848,7 +1987,11 @@ function summarizeLoroSubagentTask(
     }
     projectedRun = {
       ...readRunMeta(),
-      items: deduplicateItemIds(childSummaries, childIdentities),
+      items: finalizeEntryItemRevs(
+        projection,
+        entryId,
+        deduplicateItemIds(childSummaries, childIdentities),
+      ),
     };
   } else if (Array.isArray(runItems)) {
     const childSummaries: ItemSummary[] = [];
@@ -1866,11 +2009,15 @@ function summarizeLoroSubagentTask(
     }
     projectedRun = {
       ...readRunMeta(),
-      items: deduplicateItemIds(childSummaries, childIdentities),
+      items: finalizeEntryItemRevs(
+        projection,
+        entryId,
+        deduplicateItemIds(childSummaries, childIdentities),
+      ),
     };
   }
 
-  const summary = {
+  const summary: ItemSummary = {
     itemId,
     rev: 0,
     type: 'subagent_task' as const,
@@ -1892,18 +2039,20 @@ function summarizeLoroSubagentTask(
       taskType: rawTaskType,
       actor: rawActor,
     }),
-    run: projectedRun,
-  };
-  summary.rev = bump(projection, key, JSON.stringify(summary));
-  if (!projectedRun) return summary as ItemSummary;
-  return {
-    ...summary,
-    run: {
-      ...projectedRun,
-      items: projectedRun.items.slice(-1),
-      itemCount: projectedRun.items.length,
-    },
+    run: projectedRun
+      ? {
+          ...projectedRun,
+          items: projectedRun.items.slice(-1),
+          itemCount: projectedRun.items.length,
+        }
+      : undefined,
   } as ItemSummary;
+  if (projectedRun) {
+    internalItemMeta.set(summary, {
+      detailFingerprint: JSON.stringify(projectedRun),
+    });
+  }
+  return summary;
 }
 
 function summarizeLoroItem(
@@ -2221,7 +2370,12 @@ function summarizeLoroEntry(
   });
   let finalItems =
     role === 'assistant'
-      ? reconcileAssistantPaSayItems(projection, id, summarizedItems)
+      ? reconcileAssistantPaSayItems(
+          projection,
+          id,
+          summarizedItems,
+          entryTiming,
+        )
       : summarizedItems;
   if (role === 'user') {
     const rawBlocks = readField(container.get('inputConfig'), 'inputBlocks');
@@ -2262,6 +2416,7 @@ function summarizeLoroEntry(
       }
     }
   }
+  finalItems = finalizeEntryItemRevs(projection, id, finalItems);
   const rawAuthor = container.get('author');
   const authorValue =
     rawAuthor === undefined ? undefined : readContainerValue(rawAuthor);

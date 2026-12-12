@@ -165,37 +165,43 @@ final class PaContextTreeSheetController: UITableViewController {
     }
   }
 
-  private func togglePin(_ node: RuntimeContract.PaLineTreeNode) {
-    guard !pinningNodeIds.contains(node.id) else { return }
+  @discardableResult
+  private func performTogglePin(_ node: RuntimeContract.PaLineTreeNode) async -> Bool? {
+    guard !pinningNodeIds.contains(node.id) else { return nil }
     let nextPinned = !node.pinned
     pinningNodeIds.insert(node.id)
     tableView.reloadData()
-    Task { @MainActor [weak self] in
-      guard let self else { return }
-      defer {
-        self.pinningNodeIds.remove(node.id)
-        self.tableView.reloadData()
-      }
-      do {
-        let res = try await self.service.linePin(.init(nodeId: node.id, pinned: nextPinned))
-        if var current = self.tree {
-          current.pins = res.pins
-          current.maxPins = res.maxPins
-          let pinSet = Set(res.pins)
-          current.nodes = current.nodes.map { item in
-            var copy = item
-            copy.pinned = pinSet.contains(item.id)
-            return copy
-          }
-          self.tree = current
-          self.rebuildRows()
+    defer {
+      pinningNodeIds.remove(node.id)
+      tableView.reloadData()
+    }
+    do {
+      let res = try await service.linePin(.init(nodeId: node.id, pinned: nextPinned))
+      if var current = tree {
+        current.pins = res.pins
+        current.maxPins = res.maxPins
+        let pinSet = Set(res.pins)
+        current.nodes = current.nodes.map { item in
+          var copy = item
+          copy.pinned = pinSet.contains(item.id)
+          return copy
         }
-      } catch {
-        LodyToastOverlay.shared.show(
-          message: String(localized: "pa.tree.pinFailed", bundle: .lody),
-          kind: .error
-        )
+        tree = current
+        rebuildRows()
       }
+      return res.pinned
+    } catch {
+      LodyToastOverlay.shared.show(
+        message: String(localized: "pa.tree.pinFailed", bundle: .lody),
+        kind: .error
+      )
+      return nil
+    }
+  }
+
+  private func togglePin(_ node: RuntimeContract.PaLineTreeNode) {
+    Task { @MainActor [weak self] in
+      _ = await self?.performTogglePin(node)
     }
   }
 
@@ -265,7 +271,7 @@ final class PaContextTreeSheetController: UITableViewController {
       node: node,
       service: service,
       onTogglePin: { [weak self] target in
-        self?.togglePin(target)
+        await self?.performTogglePin(target)
       }
     )
     navigationController?.pushViewController(detail, animated: true)
@@ -415,7 +421,7 @@ final class PaContextTreeSheetController: UITableViewController {
 private final class PaContextNodeDetailController: UITableViewController {
   private var node: RuntimeContract.PaLineTreeNode
   private let service: PaService
-  private let onTogglePin: (RuntimeContract.PaLineTreeNode) -> Void
+  private let onTogglePin: @MainActor (RuntimeContract.PaLineTreeNode) async -> Bool?
 
   private var turns: [RuntimeContract.PaExpandedSegmentTurn] = []
   private var foldChildren: [RuntimeContract.PaExpandedFoldChild] = []
@@ -423,12 +429,13 @@ private final class PaContextNodeDetailController: UITableViewController {
   private var nextOffset: Int?
   private var nextCharOffset: Int?
   private var loading = false
+  private var pinning = false
   private var errorMessage: String?
 
   init(
     node: RuntimeContract.PaLineTreeNode,
     service: PaService,
-    onTogglePin: @escaping (RuntimeContract.PaLineTreeNode) -> Void
+    onTogglePin: @escaping @MainActor (RuntimeContract.PaLineTreeNode) async -> Bool?
   ) {
     self.node = node
     self.service = service
@@ -452,20 +459,32 @@ private final class PaContextNodeDetailController: UITableViewController {
 
   private func updatePinButton() {
     let icon = UIImage(systemName: node.pinned ? "pin.fill" : "pin")
-    navigationItem.rightBarButtonItem = UIBarButtonItem(
+    let button = UIBarButtonItem(
       image: icon,
       style: .plain,
       target: self,
       action: #selector(handlePinTap)
     )
-    navigationItem.rightBarButtonItem?.tintColor = node.pinned ? .lodyAccent : .secondaryLabel
+    button.isEnabled = !pinning
+    button.tintColor = node.pinned ? .lodyAccent : .secondaryLabel
+    navigationItem.rightBarButtonItem = button
   }
 
   @objc private func handlePinTap() {
-    let previous = node
-    node.pinned.toggle()
+    guard !pinning else { return }
+    let snapshot = node
+    pinning = true
     updatePinButton()
-    onTogglePin(previous)
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      defer {
+        self.pinning = false
+        self.updatePinButton()
+      }
+      if let confirmedPinned = await self.onTogglePin(snapshot) {
+        self.node.pinned = confirmedPinned
+      }
+    }
   }
 
   private func loadPage(reset: Bool) {
@@ -485,6 +504,11 @@ private final class PaContextNodeDetailController: UITableViewController {
         let res = try await self.service.lineExpand(
           .init(nodeId: self.node.id, offset: offset, limit: 20, charOffset: charOffset)
         )
+        self.node.pinned = res.pinned
+        if let expandedSummary = res.summary, !expandedSummary.isEmpty {
+          self.node.summary = expandedSummary
+        }
+        self.updatePinButton()
         if reset {
           self.turns = res.turns ?? []
           self.foldChildren = res.children ?? []

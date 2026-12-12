@@ -26,11 +26,28 @@ const bundle = await build({
       export {
         projectSession,
         projectSessionFull,
+        itemRev,
       } from './packages/cloud-runtime/src/runtime/project.ts';
       export {
         resolvePaRpcTargetMachineId,
         registerPa,
       } from './packages/cloud-runtime/src/runtime/handlers/pa.ts';
+      export {
+        PaReplyTo,
+        PaEnsureParams,
+        PaLineExpandParams,
+        PaLinePinParams,
+        PaLineFoldParams,
+        PaSwitchHostParams,
+        PaSettingsPatch,
+        PaUpdateSettingsParams,
+        PaReactParams,
+      } from './packages/cloud-runtime/src/contract/pa.ts';
+      export {
+        buildPendingUserHistoryEntry,
+        HistoryEntryWriteSchema,
+        parseHistoryWrite,
+      } from './packages/cloud-runtime/src/runtime/upstream-roost.js';
     `,
     resolveDir: process.cwd(),
   },
@@ -56,8 +73,21 @@ const {
   projectRows,
   projectSession,
   projectSessionFull,
+  itemRev,
   resolvePaRpcTargetMachineId,
   registerPa,
+  PaReplyTo,
+  PaEnsureParams,
+  PaLineExpandParams,
+  PaLinePinParams,
+  PaLineFoldParams,
+  PaSwitchHostParams,
+  PaSettingsPatch,
+  PaUpdateSettingsParams,
+  PaReactParams,
+  buildPendingUserHistoryEntry,
+  HistoryEntryWriteSchema,
+  parseHistoryWrite,
 } = await import(
   `data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`
 );
@@ -150,13 +180,23 @@ test('isEligiblePaHostMachine excludes --no-agent hub_only machines (both boolea
     }),
     true,
   );
+  // Hub-only machine with cached configs but 0 active lanAgents remains ineligible (v3 parity)
+  assert.equal(classifyLanHubHosting({ hosting: true }, 0, 1), 'hub_only');
   assert.equal(
     isEligiblePaHostMachine({
       lanHubHosting: 'hub_only',
       lanAgentCount: 0,
       syncedConfigCount: 1,
     }),
-    true,
+    false,
+  );
+  assert.equal(
+    isEligiblePaHostMachine({
+      lanHubHosting: true,
+      lanAgentCount: 0,
+      syncedConfigCount: 1,
+    }),
+    false,
   );
 
   // Ordinary agent machine (not hosting hub) before agent catalog sync
@@ -216,16 +256,20 @@ test('parseStreamingPaSayParts handles partial JSON, escapes, unicode truncation
   );
   assert.deepEqual(escaped, ['Path C:\\tmp\\"a"', 'Second']);
 
-  const textOnly = parseStreamingPaSayParts('{"text":"Quick update...');
-  assert.deepEqual(textOnly, ['Quick update...']);
-
+  assert.deepEqual(parseStreamingPaSayParts('{"text":"Quick update...'), []);
   assert.deepEqual(
     parseStreamingPaSayParts({ arguments: { parts: ['Part A', 'Part B'] } }),
     ['Part A', 'Part B'],
   );
   assert.deepEqual(
-    parseStreamingPaSayParts({ input: '{"parts":["Wrapped stream' }),
+    parseStreamingPaSayParts({ argumentsJson: '{"parts":["Wrapped stream' }),
     ['Wrapped stream'],
+  );
+  assert.deepEqual(
+    parseStreamingPaSayParts({
+      input: '{"parts":["Ignored non-shared wrapper',
+    }),
+    [],
   );
 });
 
@@ -247,6 +291,7 @@ test('extractPaSayFromToolItem transitions cleanly from provisional streaming to
     provisionalPaSaySpokeId('tc_1234567890ab'),
   );
   assert.equal(streamingSay.authoritative, false);
+  assert.equal(streamingSay.interactive, false);
   assert.equal(streamingSay.streaming, true);
   assert.deepEqual(streamingSay.parts, [
     'First bubble',
@@ -259,7 +304,7 @@ test('extractPaSayFromToolItem transitions cleanly from provisional streaming to
     status: 'completed',
     _meta: {
       lody: {
-        paSayTimestamp: 1_700_000_001_500,
+        paSayTimestamp: '2023-11-14T22:13:21.500Z',
         paSay: {
           spokeId: 'say_auth_42',
           parts: ['First bubble', 'Second bubble done!'],
@@ -273,6 +318,7 @@ test('extractPaSayFromToolItem transitions cleanly from provisional streaming to
   assert.ok(settledSay);
   assert.equal(settledSay.spokeId, 'say_auth_42');
   assert.equal(settledSay.authoritative, true);
+  assert.equal(settledSay.interactive, true);
   assert.equal(settledSay.streaming, false);
   assert.deepEqual(settledSay.parts, ['First bubble', 'Second bubble done!']);
   assert.equal(settledSay.timestampMs, 1_700_000_001_500);
@@ -296,7 +342,7 @@ test('classifyPaUserWakeup implements Option A (hidden reaction, system wakeup, 
   const sched = classifyPaUserWakeup({
     id: 'u-sched-1',
     role: 'user',
-    inputConfig: { scheduleRun: { scheduleId: 's1', title: 'Morning digest' } },
+    scheduleRun: { scheduleId: 's1', title: 'Morning digest' },
     items: [{ type: 'text', text: 'Run daily check' }],
   });
   assert.equal(sched?.kind, 'wakeup');
@@ -306,11 +352,18 @@ test('classifyPaUserWakeup implements Option A (hidden reaction, system wakeup, 
   const agentWake = classifyPaUserWakeup({
     id: 'u-agent-1',
     role: 'user',
-    author: { kind: 'agent', name: 'Worker' },
+    author: {
+      v: 1,
+      kind: 'agent',
+      sessionId: 's-worker',
+      turnId: 't-worker',
+      name: 'Worker',
+    },
     items: [{ type: 'text', text: 'Build finished on devNuc' }],
   });
   assert.equal(agentWake?.kind, 'wakeup');
   assert.equal(agentWake?.source, 'Worker');
+  assert.equal(agentWake?.summary, 'Worker');
 
   const receiptWake = classifyPaUserWakeup({
     id: 'u-receipt-1',
@@ -423,7 +476,7 @@ test('projectSession (Loro incremental) and projectSessionFull (JSON full) produ
     status: 'completed',
     finished: true,
     timestamp: '2026-12-11T10:00:10.000Z',
-    inputConfig: { scheduleRun: { title: 'Daily CI check' } },
+    scheduleRun: { title: 'Daily CI check' },
     items: [{ itemId: 't-w1', type: 'text', text: 'Verify overnight CI' }],
   });
 
@@ -555,9 +608,10 @@ test('projectSession (Loro incremental) and projectSessionFull (JSON full) produ
     );
     assert.equal(streamItem?.isPaSay, true);
     assert.equal(streamItem?.paSay?.authoritative, false);
+    assert.equal(streamItem?.paSay?.interactive, false);
     assert.equal(streamItem?.paSay?.streaming, true);
     assert.deepEqual(streamItem?.paSay?.parts, ['Streaming partial reply']);
-    assert.equal(streamItem?.paSay?.timestampMs, fixedNow);
+    assert.equal(streamItem?.paSay?.timestampMs, 1796983266000);
 
     const delegItem = asstEntry?.items.find((i) => i.itemId === 'deleg-call');
     assert.equal(delegItem?.paDelegationCards?.[0]?.sessionId, 'child-sess-1');
@@ -756,12 +810,18 @@ test('sendTurn PA routing never uses mq during holdMs bursts and accepts mid-rou
       ),
       'Mid-round PA send must dispatch session/steer',
     );
-    // Give steerTurn's reply promise a tick to settle and confirm PA busy is NOT marked rejected
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    const latestProjected = fixture.events
-      .at(-1)
-      ?.entries?.find((e) => e.id === id4);
-    assert.notEqual(latestProjected?.delivery, 'rejected');
+    // Wait for steerTurn's reply promise and emitted projection to settle, confirming PA busy is NOT marked rejected
+    let latestProjected;
+    for (let i = 0; i < 40; i += 1) {
+      latestProjected = fixture.events
+        .at(-1)
+        ?.entries?.find((e) => e.id === id4);
+      if (latestProjected && latestProjected.delivered === true) break;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assert.ok(latestProjected);
+    assert.equal(latestProjected.paDelivery, 'queued_mid_round');
+    assert.notEqual(latestProjected.delivery, 'rejected');
   } finally {
     await fixture.close();
   }
@@ -1244,5 +1304,569 @@ test('v3 contract parity: classifyPaUserTurn trusts explicit human author over t
       items: [{ type: 'text', text: 'Continue' }],
     }),
     null,
+  );
+});
+
+test('R3 B03 + B04: duplicate raw toolCallId merges to single authoritative say and itemRev matches projected item.rev across transitions', () => {
+  // 1. B03: two tool_call items sharing raw toolCallId "call_12345678"
+  const dupDoc = new LoroDoc();
+  const dupHist = dupDoc.getList('history');
+  const dupAsst = dupHist.pushContainer(new LoroMap());
+  dupAsst.set('id', 'a-dup-call');
+  dupAsst.set('role', 'assistant');
+  dupAsst.set('status', 'completed');
+  dupAsst.set('finished', true);
+  dupAsst.set('timestamp', '2025-12-11T10:00:00.000Z');
+  const dupItems = dupAsst.setContainer('items', new LoroList());
+
+  const item0 = dupItems.pushContainer(new LoroMap());
+  item0.set('type', 'tool_call');
+  item0.set('toolCallId', 'call_12345678');
+  item0.set('toolName', 'lody_pa_say');
+  item0.set('status', 'in_progress');
+  item0.set('rawInput', { parts: ['hello'] });
+  item0.set('recordedAtMs', 1765447202000);
+
+  const item1 = dupItems.pushContainer(new LoroMap());
+  item1.set('type', 'tool_call');
+  item1.set('toolCallId', 'call_12345678');
+  item1.set('toolName', 'lody_pa_say');
+  item1.set('status', 'completed');
+  item1.set('_meta', {
+    lody: {
+      paSay: { spokeId: 'say_a', parts: ['hello world'] },
+      paSayTimestamp: '2025-12-11T10:00:03.000Z',
+    },
+  });
+  dupDoc.commit();
+
+  const dupInc = projectSession(dupDoc, 'live');
+  const dupFull = projectSessionFull(dupDoc, 'live');
+  assert.deepEqual(dupInc.entries, dupFull.entries);
+  const visibleSays = dupInc.entries[0].items.filter((i) => i.paSay);
+  assert.equal(visibleSays.length, 1);
+  assert.equal(visibleSays[0].itemId, 'call_12345678');
+  assert.equal(visibleSays[0].paSay.spokeId, 'say_a');
+  assert.deepEqual(visibleSays[0].paSay.parts, ['hello world']);
+  assert.equal(visibleSays[0].paSay.timestampMs, 1765447202000);
+  assert.equal(visibleSays[0].paSay.interactive, true);
+  for (const projectedItem of dupInc.entries[0].items) {
+    assert.equal(
+      projectedItem.rev,
+      itemRev(dupDoc, 'a-dup-call', projectedItem.itemId),
+    );
+  }
+
+  // 2. B04: multi-stage provisional -> synthetic claim -> authoritative takeover -> synthetic removed
+  const revDoc = new LoroDoc();
+  const revHist = revDoc.getList('history');
+  const revAsst = revHist.pushContainer(new LoroMap());
+  revAsst.set('id', 'a-rev');
+  revAsst.set('role', 'assistant');
+  revAsst.set('status', 'streaming');
+  revAsst.set('finished', false);
+  revAsst.set('timestamp', '2025-12-11T10:00:00.000Z');
+  const revItems = revAsst.setContainer('items', new LoroList());
+
+  const realCall = revItems.pushContainer(new LoroMap());
+  realCall.set('type', 'tool_call');
+  realCall.set('toolCallId', 'call_12345678');
+  realCall.set('toolName', 'lody_pa_say');
+  realCall.set('status', 'in_progress');
+  realCall.set('rawInput', { parts: ['Hi'] });
+  realCall.set('recordedAtMs', 1765447201000);
+
+  const synthCall = revItems.pushContainer(new LoroMap());
+  synthCall.set('type', 'tool_call');
+  synthCall.set('toolCallId', 'pa_say_say_a');
+  synthCall.set('toolName', 'lody_pa_say');
+  synthCall.set('status', 'completed');
+  synthCall.set('_meta', {
+    lody: {
+      paSay: { spokeId: 'say_a', parts: ['Hi'] },
+      paSayTimestamp: '2025-12-11T10:00:02.000Z',
+    },
+  });
+  revDoc.commit();
+
+  // Stage A: synthetic claims provisional
+  const stageA = projectSession(revDoc, 'live');
+  assert.deepEqual(stageA.entries, projectSessionFull(revDoc, 'live').entries);
+  const stageACall = stageA.entries[0].items.find(
+    (i) => i.itemId === 'call_12345678',
+  );
+  const stageASynth = stageA.entries[0].items.find(
+    (i) => i.itemId === 'pa_say_say_a',
+  );
+  assert.deepEqual(stageACall.paSay.parts, ['Hi']);
+  assert.equal(stageASynth.paSay, undefined);
+  assert.equal(stageACall.rev, itemRev(revDoc, 'a-rev', 'call_12345678'));
+  assert.equal(stageASynth.rev, itemRev(revDoc, 'a-rev', 'pa_say_say_a'));
+
+  // Stage B: real authoritative arrives with updated text "Hi there"
+  realCall.set('status', 'completed');
+  realCall.set('_meta', {
+    lody: {
+      paSay: { spokeId: 'say_a', parts: ['Hi there'] },
+      paSayTimestamp: '2025-12-11T10:00:02.000Z',
+    },
+  });
+  revDoc.commit();
+
+  const stageB = projectSession(revDoc, 'live');
+  assert.deepEqual(stageB.entries, projectSessionFull(revDoc, 'live').entries);
+  const stageBCall = stageB.entries[0].items.find(
+    (i) => i.itemId === 'call_12345678',
+  );
+  assert.deepEqual(stageBCall.paSay.parts, ['Hi there']);
+  assert.ok(
+    stageBCall.rev > stageACall.rev,
+    'Visible text transition must increment item.rev',
+  );
+  assert.equal(stageBCall.rev, itemRev(revDoc, 'a-rev', 'call_12345678'));
+
+  // Stage C: synthetic record deleted from list
+  revItems.delete(1, 1);
+  revDoc.commit();
+  const stageC = projectSession(revDoc, 'live');
+  assert.deepEqual(stageC.entries, projectSessionFull(revDoc, 'live').entries);
+  const stageCCall = stageC.entries[0].items.find(
+    (i) => i.itemId === 'call_12345678',
+  );
+  assert.deepEqual(stageCCall.paSay.parts, ['Hi there']);
+  assert.equal(stageCCall.rev, itemRev(revDoc, 'a-rev', 'call_12345678'));
+});
+
+test('R3 B05 + B06: large multi-part PA payload (70 KB+) and real-timestamp / earliest-itemIndex synthetic merge match shared', () => {
+  // 1. B05: 5 parts x 14,000 ASCII chars (> 64 KiB serialized) preserved identically in incremental and full projection
+  const largeParts = Array.from({ length: 5 }, (_, n) =>
+    String(n).repeat(14_000),
+  );
+  const largeDoc = new LoroDoc();
+  const largeAsst = largeDoc.getList('history').pushContainer(new LoroMap());
+  largeAsst.set('id', 'a-large');
+  largeAsst.set('role', 'assistant');
+  largeAsst.set('status', 'completed');
+  largeAsst.set('finished', true);
+  largeAsst.set('timestamp', '2025-12-11T10:00:00.000Z');
+  const largeItems = largeAsst.setContainer('items', new LoroList());
+  const largeCall = largeItems.pushContainer(new LoroMap());
+  largeCall.set('type', 'tool_call');
+  largeCall.set('toolCallId', 'call_large');
+  largeCall.set('toolName', 'lody_pa_say');
+  largeCall.set('status', 'completed');
+  const metaMap = largeCall.setContainer('_meta', new LoroMap());
+  const lodyMap = metaMap.setContainer('lody', new LoroMap());
+  lodyMap.set('paSayTimestamp', '2025-12-11T10:00:02.000Z');
+  const paSayMap = lodyMap.setContainer('paSay', new LoroMap());
+  paSayMap.set('spokeId', 'say_large');
+  const partsList = paSayMap.setContainer('parts', new LoroList());
+  for (const part of largeParts) partsList.push(part);
+  largeDoc.commit();
+
+  const largeInc = projectSession(largeDoc, 'live');
+  const largeFull = projectSessionFull(largeDoc, 'live');
+  assert.deepEqual(largeInc.entries, largeFull.entries);
+  assert.deepEqual(largeInc.entries[0].items[0].paSay.parts, largeParts);
+
+  // 2. B06.1: timeless completed rawInput + synthetic with paSayTimestamp=10:00:03 must keep 10:00:03 (not entry start 10:00:00)
+  const tsDoc = new LoroDoc();
+  const tsAsst = tsDoc.getList('history').pushContainer(new LoroMap());
+  tsAsst.set('id', 'a-ts');
+  tsAsst.set('role', 'assistant');
+  tsAsst.set('status', 'completed');
+  tsAsst.set('finished', true);
+  tsAsst.set('timestamp', '2025-12-11T10:00:00.000Z');
+  const tsItems = tsAsst.setContainer('items', new LoroList());
+  const rawItem = tsItems.pushContainer(new LoroMap());
+  rawItem.set('type', 'tool_call');
+  rawItem.set('toolCallId', 'call_vis');
+  rawItem.set('toolName', 'lody_pa_say');
+  rawItem.set('status', 'completed');
+  rawItem.set('rawInput', { parts: ['visible'] });
+  const synthItem = tsItems.pushContainer(new LoroMap());
+  synthItem.set('type', 'tool_call');
+  synthItem.set('toolCallId', 'pa_say_say_vis');
+  synthItem.set('toolName', 'lody_pa_say');
+  synthItem.set('status', 'completed');
+  synthItem.set('_meta', {
+    lody: {
+      paSay: { spokeId: 'say_vis', parts: ['visible'] },
+      paSayTimestamp: '2025-12-11T10:00:03.000Z',
+    },
+  });
+  tsDoc.commit();
+
+  const tsInc = projectSession(tsDoc, 'live');
+  const tsFull = projectSessionFull(tsDoc, 'live');
+  assert.deepEqual(tsInc.entries, tsFull.entries);
+  const tsSays = tsInc.entries[0].items.filter((i) => i.paSay);
+  assert.equal(tsSays.length, 1);
+  assert.equal(
+    tsSays[0].paSay.timestampMs,
+    Date.parse('2025-12-11T10:00:03.000Z'),
+  );
+
+  // 3. B06.2: [index 0: synthetic say_a, index 1: auth say_b, index 2: completed rawInput call_a] -> say_a then say_b
+  const ordDoc = new LoroDoc();
+  const ordAsst = ordDoc.getList('history').pushContainer(new LoroMap());
+  ordAsst.set('id', 'a-ord');
+  ordAsst.set('role', 'assistant');
+  ordAsst.set('status', 'completed');
+  ordAsst.set('finished', true);
+  ordAsst.set('timestamp', '2025-12-11T10:00:05.000Z');
+  const ordItems = ordAsst.setContainer('items', new LoroList());
+
+  const idx0 = ordItems.pushContainer(new LoroMap());
+  idx0.set('type', 'tool_call');
+  idx0.set('toolCallId', 'pa_say_say_a');
+  idx0.set('toolName', 'lody_pa_say');
+  idx0.set('status', 'completed');
+  idx0.set('_meta', {
+    lody: {
+      paSay: { spokeId: 'say_a', parts: ['first'] },
+      paSayTimestamp: '2025-12-11T10:00:05.000Z',
+    },
+  });
+
+  const idx1 = ordItems.pushContainer(new LoroMap());
+  idx1.set('type', 'tool_call');
+  idx1.set('toolCallId', 'call_b');
+  idx1.set('toolName', 'lody_pa_say');
+  idx1.set('status', 'completed');
+  idx1.set('_meta', {
+    lody: {
+      paSay: { spokeId: 'say_b', parts: ['second'] },
+      paSayTimestamp: '2025-12-11T10:00:05.000Z',
+    },
+  });
+
+  const idx2 = ordItems.pushContainer(new LoroMap());
+  idx2.set('type', 'tool_call');
+  idx2.set('toolCallId', 'call_a');
+  idx2.set('toolName', 'lody_pa_say');
+  idx2.set('status', 'completed');
+  idx2.set('rawInput', { parts: ['first'] });
+  ordDoc.commit();
+
+  const ordInc = projectSession(ordDoc, 'live');
+  const ordFull = projectSessionFull(ordDoc, 'live');
+  assert.deepEqual(ordInc.entries, ordFull.entries);
+  const orderedSays = ordInc.entries[0].items.filter((i) => i.paSay);
+  assert.deepEqual(
+    orderedSays.map((i) => [i.itemId, i.paSay.spokeId]),
+    [
+      ['call_a', 'say_a'],
+      ['call_b', 'say_b'],
+    ],
+  );
+});
+
+test('R3 B09 + B10: strict streaming/authoritative boundaries and single-source classifyPaUserWakeup parity', () => {
+  // B09 streaming rejections
+  assert.equal(parseStreamingPaSayInput({ text: 'summary' }), null);
+  assert.equal(parseStreamingPaSayInput('{"text":"summary"}'), null);
+  assert.deepEqual(
+    parseStreamingPaSayInput({
+      input: { parts: ['inner'] },
+      parts: ['real'],
+    }),
+    { parts: ['real'] },
+  );
+  assert.equal(
+    parseStreamingPaSayInput({
+      server: 'lody',
+      tool: 'lody_pa_say',
+      input: { parts: ['inner'] },
+    }),
+    null,
+  );
+
+  // B09 invalid authoritative payload falls back to rawInput identically in incremental and full projection
+  const badMetaDoc = new LoroDoc();
+  const badAsst = badMetaDoc.getList('history').pushContainer(new LoroMap());
+  badAsst.set('id', 'a-bad-meta');
+  badAsst.set('role', 'assistant');
+  badAsst.set('status', 'completed');
+  badAsst.set('finished', true);
+  badAsst.set('timestamp', '2025-12-11T10:00:00.000Z');
+  const badItems = badAsst.setContainer('items', new LoroList());
+
+  const badPartsCall = badItems.pushContainer(new LoroMap());
+  badPartsCall.set('type', 'tool_call');
+  badPartsCall.set('toolCallId', 'call_bad_parts');
+  badPartsCall.set('toolName', 'lody_pa_say');
+  badPartsCall.set('status', 'completed');
+  badPartsCall.set('rawInput', { parts: ['ok'] });
+  badPartsCall.set('_meta', {
+    lody: {
+      paSay: { spokeId: 'say_bad_1', parts: ['a', null, 'b'] },
+    },
+  });
+
+  const badReplyCall = badItems.pushContainer(new LoroMap());
+  badReplyCall.set('type', 'tool_call');
+  badReplyCall.set('toolCallId', 'call_bad_reply');
+  badReplyCall.set('toolName', 'lody_pa_say');
+  badReplyCall.set('status', 'completed');
+  badReplyCall.set('rawInput', { parts: ['ok-reply'] });
+  badReplyCall.set('_meta', {
+    lody: {
+      paSay: {
+        spokeId: 'say_bad_2',
+        parts: ['ignored'],
+        replyTo: 'x'.repeat(257),
+      },
+    },
+  });
+  badMetaDoc.commit();
+
+  const badInc = projectSession(badMetaDoc, 'live');
+  const badFull = projectSessionFull(badMetaDoc, 'live');
+  assert.deepEqual(badInc.entries, badFull.entries);
+  assert.deepEqual(badInc.entries[0].items[0].paSay.parts, ['ok']);
+  assert.equal(badInc.entries[0].items[0].paSay.authoritative, false);
+  assert.equal(badInc.entries[0].items[0].paSay.interactive, true);
+  assert.deepEqual(badInc.entries[0].items[1].paSay.parts, ['ok-reply']);
+  assert.equal(badInc.entries[0].items[1].paSay.authoritative, false);
+
+  // B10 wakeup single-source parity
+  assert.equal(
+    classifyPaUserWakeup({
+      id: 'u-origin-1',
+      role: 'user',
+      inputOrigin: 'agent',
+      items: [{ type: 'text', text: 'hello' }],
+    }),
+    null,
+  );
+  assert.equal(
+    classifyPaUserWakeup({
+      id: 'u-origin-2',
+      role: 'user',
+      inputConfig: { _lodyInputOrigin: 'system' },
+      items: [{ type: 'text', text: 'hello' }],
+    }),
+    null,
+  );
+  assert.equal(
+    classifyPaUserWakeup({
+      id: 'u-input-sched',
+      role: 'user',
+      inputConfig: { scheduleRun: { title: 'foo' } },
+      items: [{ type: 'text', text: 'hello' }],
+    }),
+    null,
+  );
+  assert.deepEqual(
+    classifyPaUserTurn({
+      id: 'u-sched-no-title',
+      role: 'user',
+      scheduleRun: { name: 'abc' },
+      items: [{ type: 'text', text: 'run' }],
+    }),
+    { kind: 'system_wake', label: '定时任务' },
+  );
+  assert.deepEqual(
+    classifyPaUserTurn({
+      id: 'u-unversioned-agent',
+      role: 'user',
+      author: { kind: 'agent', name: 'Worker' },
+      items: [{ type: 'text', text: 'msg' }],
+    }),
+    { kind: 'system_wake', label: 'Agent 消息' },
+  );
+});
+
+test('R3 B11 + B12 + B13: ineligible host veto, Roost PA history round-trip, and strict trimmed RPC contract schemas', async () => {
+  // B11: sole known ineligible machine returns undefined and invokePaRpc throws PA_NO_ELIGIBLE_HOST
+  assert.equal(
+    resolvePaRpcTargetMachineId({
+      meta: {
+        machineIds: ['h'],
+        machinePaHostEligible: { h: false },
+      },
+      presence: { state: 'live', onlineMachineIds: ['h'] },
+      hebi8Pa: { hostMachineId: 'h' },
+      preferredMachineId: 'h',
+    }),
+    undefined,
+  );
+
+  const handlers = new Map();
+  registerPa(
+    {
+      state: {
+        workspace: 'lw_ineligible',
+        userId: 'local:u1',
+        hebi8Pa: {
+          v: 1,
+          paSessionId: 'pa-1',
+          hostMachineId: 'h',
+          legacyBoardsMode: 'readonly',
+          holdMs: 1800,
+          messageStyle: 'telegram',
+          messageStyleExplicit: false,
+          displayName: 'Hebi8',
+          avatar: '',
+          quickReactions: ['👍'],
+          reactionWakeMode: 'silent',
+          attentionPromptScope: 'low_stimulus',
+        },
+        presence: { state: 'live', onlineMachineIds: ['h'] },
+        catalogs: new Map([
+          [
+            'meta',
+            {
+              machineIds: ['h'],
+              machinePaHostEligible: { h: false },
+              machineLanHubHosting: { h: 'hub_only' },
+              machineLanAgentCounts: { h: 0 },
+            },
+          ],
+          [
+            'h',
+            {
+              agentUsage: { h: { configs: [{ id: 'stale-cfg' }], quotas: [] } },
+            },
+          ],
+        ]),
+      },
+      channel: {
+        handle(name, fn) {
+          handlers.set(name, fn);
+        },
+      },
+      publish() {},
+    },
+    async () => ({ result: { ok: true } }),
+  );
+
+  await assert.rejects(
+    () => handlers.get('paFlushHold')({}),
+    /PA_NO_ELIGIBLE_HOST/,
+  );
+
+  // B12: Roost pending entry -> parseHistoryWrite -> projectSession (historyOverride) preserves PA fields
+  const pendingRoost = buildPendingUserHistoryEntry({
+    userId: 'local:u1',
+    inputBlocks: [{ type: 'text', text: 'hello via roost' }],
+    timestamp: '2025-12-11T10:05:00.000Z',
+    status: 'pending',
+    inputConfig: {
+      prompt: 'hello via roost',
+      paDelivery: 'holding',
+      paReplyTo: { targetId: 'say_1', from: 'pa', quote: '  quoted  ' },
+      _paImmediate: true,
+    },
+  });
+  assert.ok(pendingRoost);
+  const parsedRoostEntry = parseHistoryWrite(HistoryEntryWriteSchema, {
+    ...pendingRoost,
+    id: 'u-roost-1',
+  });
+  assert.equal(parsedRoostEntry.paDelivery, 'holding');
+  assert.deepEqual(parsedRoostEntry.paReplyTo, {
+    targetId: 'say_1',
+    from: 'pa',
+    quote: '  quoted  ',
+  });
+  assert.equal(parsedRoostEntry.inputConfig?._paImmediate, true);
+
+  const roostProjected = projectSession(
+    new LoroDoc(),
+    'live',
+    undefined,
+    undefined,
+    undefined,
+    [parsedRoostEntry],
+  );
+  assert.equal(roostProjected.entries.length, 1);
+  assert.equal(roostProjected.entries[0].paDelivery, 'holding');
+  assert.deepEqual(roostProjected.entries[0].paReplyTo, {
+    targetId: 'say_1',
+    from: 'pa',
+    quote: '  quoted  ',
+  });
+
+  // B13: strict trimmed RPC schemas reject whitespace-only strings, trim padded strings, and leave quote untrimmed
+  assert.equal(
+    PaReactParams.safeParse({
+      turnId: 't',
+      targetId: 'a',
+      emoji: '   ',
+      active: true,
+    }).success,
+    false,
+  );
+  assert.equal(
+    PaReactParams.safeParse({
+      turnId: '   ',
+      targetId: 'a',
+      emoji: '👍',
+      active: true,
+    }).success,
+    false,
+  );
+  const trimmedReact = PaReactParams.parse({
+    turnId: '  t1  ',
+    targetId: '  say_1  ',
+    quote: '  preserve outer quote spaces  ',
+    emoji: ' 👍 ',
+    active: true,
+  });
+  assert.deepEqual(trimmedReact, {
+    turnId: 't1',
+    targetId: 'say_1',
+    quote: '  preserve outer quote spaces  ',
+    emoji: '👍',
+    active: true,
+  });
+
+  assert.equal(
+    PaSwitchHostParams.safeParse({ targetMachineId: '   ' }).success,
+    false,
+  );
+  assert.equal(
+    PaSwitchHostParams.safeParse({ targetMachineId: 'm'.repeat(257) }).success,
+    false,
+  );
+  assert.equal(
+    PaEnsureParams.safeParse({ hostMachineId: '  ' }).success,
+    false,
+  );
+  assert.equal(
+    PaSettingsPatch.safeParse({ displayName: '   ' }).success,
+    false,
+  );
+  assert.equal(
+    PaSettingsPatch.safeParse({ displayName: 'd'.repeat(49) }).success,
+    false,
+  );
+  assert.equal(
+    PaSettingsPatch.safeParse({ quickReactions: ['  '] }).success,
+    false,
+  );
+  assert.equal(
+    PaReplyTo.safeParse({ targetId: '  ', from: 'pa', quote: 'hi' }).success,
+    false,
+  );
+  assert.equal(
+    PaUpdateSettingsParams.parse({
+      patch: { displayName: '  Alpha  ', quickReactions: [' 👍 '] },
+    }).patch.displayName,
+    'Alpha',
+  );
+  assert.equal(
+    PaLineExpandParams.safeParse({ nodeId: 'n'.repeat(65) }).success,
+    false,
+  );
+  assert.equal(
+    PaLinePinParams.safeParse({ nodeId: '', pinned: true }).success,
+    false,
+  );
+  assert.equal(
+    PaLineFoldParams.safeParse({ trigger: 'invalid' }).success,
+    false,
   );
 });
