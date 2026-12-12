@@ -100,16 +100,24 @@ extension LodyChatView {
     }
   }
 
+  static func filteringHiddenThoughts(_ received: [ChatEntry], showsThoughts: Bool) -> [ChatEntry] {
+    guard !showsThoughts else { return received }
+    return received.map { entry in
+      var entry = entry
+      entry.items.removeAll {
+        if $0.type == "tool_call", $0.permission?.pending == true { return false }
+        return $0.type == "thought" || ($0.type == "tool_call" && $0.kind == "think")
+      }
+      return entry
+    }
+  }
+
   private func receiveEntries(_ received: [ChatEntry], animate: Bool, epoch: Int) {
     decodedSnapshotEpoch = max(decodedSnapshotEpoch, epoch)
     if !animate { pendingSnapshotEntries.formUnion(received.map(\.id)) }
-    // Web shows reasoning only for builtin DSH; other providers' thoughts and `think` steps
-    // never reach the transcript.
-    let entries = showsThoughts ? received : received.map { entry in
-      var entry = entry
-      entry.items.removeAll { $0.type == "thought" || ($0.type == "tool_call" && $0.kind == "think") }
-      return entry
-    }
+    // Web shows reasoning only for builtin DSH; other providers' thoughts and non-pending `think`
+    // steps never reach the transcript, while any pending-permission `tool_call` stays actionable.
+    let entries = Self.filteringHiddenThoughts(received, showsThoughts: showsThoughts)
     if let page = messageDetailsPage { page.update(entries.first { $0.id == page.entryId }) }
     streamPerformanceProbe?.receive(entries)
     displayError = nil
@@ -416,6 +424,18 @@ extension LodyChatView {
         projected[index].errorRetry = state
       }
     }
+    var usedOverlayIDs = Set(projected.map(\.id))
+    func uniqueOverlayRow(_ row: ChatRow) -> ChatRow {
+      if usedOverlayIDs.insert(row.id).inserted { return row }
+      var seq = 1
+      var candidate = "\(row.id)#overlay:\(seq)"
+      while !usedOverlayIDs.insert(candidate).inserted {
+        seq += 1
+        candidate = "\(row.id)#overlay:\(seq)"
+      }
+      return row.withID(candidate)
+    }
+    var pendingDeliveryRowID: String?
     if processEntryID.isEmpty, let pendingSend {
       if paConfig.enabled {
         let alreadyInEntries = transcript.entries.contains { $0.id == pendingSend.id }
@@ -428,7 +448,7 @@ extension LodyChatView {
             return ChatMessageAttachment(id: attachment.id, fileName: attachment.name, image: image, localURI: attachment.uri)
           }
           if !media.isEmpty {
-            projected.append(ChatRow(
+            projected.append(uniqueOverlayRow(ChatRow(
               id: pendingSend.id + ":attachments",
               entryID: pendingSend.id,
               kind: "attachments",
@@ -436,7 +456,7 @@ extension LodyChatView {
               running: pendingSend.failed != true && pendingSend.reconnect != true && !["accepted", "uploaded", "unknown"].contains(pendingSend.phase ?? ""),
               attachments: media,
               uploadProgress: pendingSend.uploadProgress ?? [:]
-            ))
+            )))
           }
           let trimmedText = pendingSend.text.trimmingCharacters(in: .whitespacesAndNewlines)
           let bodyText = (pendingSend.displayText ?? pendingSend.text).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -471,27 +491,27 @@ extension LodyChatView {
               streaming: false,
               interactive: false
             )
-            projected.append(ChatRow(
+            projected.append(uniqueOverlayRow(ChatRow(
               id: pendingSend.id + ":user",
               entryID: pendingSend.id,
               kind: "pa_bubble",
               text: pendingSend.displayText ?? pendingSend.text,
               references: pendingSend.references ?? [],
               paBubble: bubble
-            ))
+            )))
             PaTranscript.assignBubbleGroupPositions(&projected)
           }
         }
         if pendingSend.failed == true {
           let reason = pendingSend.status.isEmpty ? String(localized: "native.chat.message.retry", bundle: .lody) : pendingSend.status
-          projected.append(ChatRow(
+          projected.append(uniqueOverlayRow(ChatRow(
             id: pendingSend.id + ":pending",
             entryID: pendingSend.id,
             kind: "pending",
             text: reason,
             actionable: true,
             attention: true
-          ))
+          )))
         } else if pendingSend.reconnect == true || ["unknown", "uploaded"].contains(pendingSend.phase ?? "") {
           let recoverable = ["unknown", "uploaded"].contains(pendingSend.phase ?? "") && pendingSend.guide != true
           let baseStatus = pendingSend.status.isEmpty
@@ -507,7 +527,7 @@ extension LodyChatView {
           } else {
             label = baseStatus
           }
-          projected.append(ChatRow(
+          let deliveryRow = uniqueOverlayRow(ChatRow(
             id: pendingSend.id + ":delivery",
             entryID: pendingSend.id,
             kind: "delivery",
@@ -515,9 +535,15 @@ extension LodyChatView {
             actionable: pendingSend.phase == "unknown" || recoverable,
             attention: pendingSend.phase == "unknown"
           ))
+          pendingDeliveryRowID = deliveryRow.id
+          projected.append(deliveryRow)
         }
       } else {
-        for row in pendingSend.rows(entries: transcript.entries) {
+        for rawRow in pendingSend.rows(entries: transcript.entries) {
+          let row = uniqueOverlayRow(rawRow)
+          if row.kind == "delivery" {
+            pendingDeliveryRowID = row.id
+          }
           if row.kind == "delivery", let index = projected.lastIndex(where: { $0.entryID == row.entryID }) {
             projected.insert(row, at: index + 1)
           } else {
@@ -532,13 +558,23 @@ extension LodyChatView {
           projected[index].detail = liveStatusLabel
         }
       } else if let pendingSend,
-                let index = projected.lastIndex(where: { $0.id == pendingSend.id + ":delivery" && $0.kind == "delivery" }),
+                let deliveryID = pendingDeliveryRowID,
+                let index = projected.lastIndex(where: { $0.id == deliveryID && $0.kind == "delivery" }),
                 pendingSend.failed != true, pendingSend.phase != "unknown" {
         projected[index].text = liveStatusLabel
       } else if !projected.isEmpty {
+        var liveEntryCandidate = "__live_status__"
+        var liveRowCandidate = "__live_status__:duration"
+        var liveSeq = 1
+        while usedOverlayIDs.contains(liveRowCandidate) || projected.contains(where: { $0.entryID == liveEntryCandidate }) {
+          liveEntryCandidate = "__live_status_\(liveSeq)__"
+          liveRowCandidate = "\(liveEntryCandidate):duration"
+          liveSeq += 1
+        }
+        usedOverlayIDs.insert(liveRowCandidate)
         projected.append(ChatRow(
-          id: "__live_status__:duration",
-          entryID: "__live_status__",
+          id: liveRowCandidate,
+          entryID: liveEntryCandidate,
           kind: "duration",
           text: liveStatusLabel,
           running: true

@@ -15,8 +15,11 @@ import { StreamsClient } from '@loro-dev/streams-client';
 import { decompress } from 'fzstd';
 import { decodeFrames, encodeFrame } from '../frames';
 import {
+  decodeSubagentChildItemId,
   disposeProjection,
+  entryFallbackIdentity,
   identityAt,
+  itemFallbackIdentity,
   itemRev,
   parsePendingNoticeEntryId,
   pendingNoticeKey,
@@ -237,8 +240,12 @@ type SessionState = {
     {
       update: Uint8Array;
       outcome: Record<string, unknown>;
+      baseVersion: string;
+      atomicAncestor: boolean;
+      ackUncertain?: boolean;
     }
   >;
+  inFlightEntryMutations?: Map<string, Promise<unknown>>;
   inFlightPermissions?: Map<
     string,
     {
@@ -5251,21 +5258,108 @@ function makePlainHistoryEntrySlotItem(
   };
 }
 
+function docVersionKey(doc: LoroDoc): string {
+  const raw = doc.version().toJSON() as unknown;
+  const pairs: Array<[string, number]> =
+    raw instanceof Map
+      ? [...raw.entries()].map(([k, v]) => [String(k), Number(v)])
+      : raw && typeof raw === 'object'
+        ? Object.entries(raw as Record<string, unknown>).map(([k, v]) => [
+            k,
+            Number(v),
+          ])
+        : [];
+  pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  return JSON.stringify(pairs);
+}
+
+function unsentKeyTargetsEntry(unsentKey: string, entryId: string): boolean {
+  if (unsentKey.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(unsentKey);
+      return (
+        Array.isArray(parsed) &&
+        (parsed[0] === 'perm' || parsed[0] === 'notice') &&
+        parsed[1] === entryId
+      );
+    } catch {
+      return false;
+    }
+  }
+  return parsePendingNoticeEntryId(unsentKey) === entryId;
+}
+
+async function syncAtomicUnsentFromRemoteIfNeeded(
+  state: SessionState,
+  entryId: string,
+  currentKey: string,
+): Promise<void> {
+  let needsRemoteCheck = false;
+  for (const [k, pending] of state.unsent) {
+    if (!pending.atomicAncestor || !unsentKeyTargetsEntry(k, entryId)) continue;
+    if (k !== currentKey || pending.baseVersion !== docVersionKey(state.doc)) {
+      needsRemoteCheck = true;
+      break;
+    }
+  }
+  if (!needsRemoteCheck) return;
+  try {
+    const remote = await syncRemoteSessionDoc(
+      state,
+      state.controller.signal,
+      () => {
+        if (sessions.get(state.id) !== state || !targetIsCurrent(state)) {
+          throw new Error('session_not_ready');
+        }
+      },
+    );
+    try {
+      mergeConfirmedRemote(state, remote);
+    } finally {
+      remote.free();
+    }
+  } catch {
+    // If offline during retry, local `state.doc` already holds all locally confirmed updates.
+  }
+}
+
+function withEntryMutationLock<T>(
+  state: SessionState,
+  entryId: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  state.inFlightEntryMutations ??= new Map();
+  const prev = state.inFlightEntryMutations.get(entryId) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  state.inFlightEntryMutations.set(entryId, next);
+  return next.finally(() => {
+    if (state.inFlightEntryMutations?.get(entryId) === next) {
+      state.inFlightEntryMutations.delete(entryId);
+    }
+  });
+}
+
+type LocatedDocItem = {
+  item: MutableHistoryItem;
+  atomicAncestor: boolean;
+};
+
 function locateDocItem(
   doc: LoroDoc,
   entryId: string,
   itemId: string,
-): MutableHistoryItem | undefined {
+): LocatedDocItem | undefined {
   const history = doc.getList('history');
   const seenEntryIds = new Set<string>();
   for (let i = 0; i < history.length; i++) {
     const entry = history.get(i);
-    const fallbackEntryId = identityAt(history, i);
-    const rawEntryId =
+    const fallbackEntryId = entryFallbackIdentity(history, i);
+    const rawEntryIdVal =
       entry instanceof LoroMap ? scalar(entry.get('id')) : (entry as any)?.id;
+    const rawEntryId = String(rawEntryIdVal ?? fallbackEntryId);
     const resolvedEntryId = uniqueEntryId(
       seenEntryIds,
-      rawEntryId,
+      rawEntryIdVal,
       fallbackEntryId,
       i,
     );
@@ -5277,7 +5371,13 @@ function locateDocItem(
       const seenItemIds = new Set<string>();
       for (let j = 0; j < rawEntry.items.length; j++) {
         const item = rawEntry.items[j];
-        const fallbackItemId = `idx:${i}:${j}`;
+        const fallbackItemId = itemFallbackIdentity(
+          history,
+          i,
+          rawEntryId,
+          rawEntry.items,
+          j,
+        );
         if (!item || typeof item !== 'object') {
           uniqueItemId(seenItemIds, fallbackItemId, fallbackItemId, j);
           continue;
@@ -5295,13 +5395,16 @@ function locateDocItem(
           j,
         );
         if (resolvedItemId === itemId) {
-          return makePlainHistoryEntrySlotItem(
-            history,
-            i,
-            rawEntry,
-            j,
-            item as Record<string, any>,
-          );
+          return {
+            item: makePlainHistoryEntrySlotItem(
+              history,
+              i,
+              rawEntry,
+              j,
+              item as Record<string, any>,
+            ),
+            atomicAncestor: true,
+          };
         }
       }
       return undefined;
@@ -5311,7 +5414,13 @@ function locateDocItem(
       const seenItemIds = new Set<string>();
       for (let j = 0; j < items.length; j++) {
         const item = items.get(j);
-        const fallbackItemId = identityAt(items, j);
+        const fallbackItemId = itemFallbackIdentity(
+          history,
+          i,
+          rawEntryId,
+          items,
+          j,
+        );
         const itemType =
           item instanceof LoroMap
             ? scalar(item.get('type'))
@@ -5333,9 +5442,18 @@ function locateDocItem(
           j,
         );
         if (resolvedItemId === itemId) {
-          if (item instanceof LoroMap) return item;
+          if (item instanceof LoroMap) {
+            return { item, atomicAncestor: false };
+          }
           if (item && typeof item === 'object') {
-            return makePlainListSlotItem(items, j, item as Record<string, any>);
+            return {
+              item: makePlainListSlotItem(
+                items,
+                j,
+                item as Record<string, any>,
+              ),
+              atomicAncestor: true,
+            };
           }
           return undefined;
         }
@@ -5346,7 +5464,13 @@ function locateDocItem(
       const seenItemIds = new Set<string>();
       for (let j = 0; j < items.length; j++) {
         const item = items[j];
-        const fallbackItemId = `idx:${i}:${j}`;
+        const fallbackItemId = itemFallbackIdentity(
+          history,
+          i,
+          rawEntryId,
+          items,
+          j,
+        );
         if (!item || typeof item !== 'object') {
           uniqueItemId(seenItemIds, fallbackItemId, fallbackItemId, j);
           continue;
@@ -5364,12 +5488,15 @@ function locateDocItem(
           j,
         );
         if (resolvedItemId === itemId) {
-          return makePlainMapArraySlotItem(
-            entry,
-            items,
-            j,
-            item as Record<string, any>,
-          );
+          return {
+            item: makePlainMapArraySlotItem(
+              entry,
+              items,
+              j,
+              item as Record<string, any>,
+            ),
+            atomicAncestor: true,
+          };
         }
       }
     }
@@ -5383,12 +5510,13 @@ function locateEntryAndItem(entryId: string, itemId: string) {
   const history = historyList(state);
   const docHistory = state.doc.getList('history');
   const isRoost = Boolean(state.roostWindow);
+  const backingHistory = isRoost ? undefined : docHistory;
   const seenEntryIds = new Set<string>();
   for (let i = 0; i < history.length; i++) {
     const entry = history.get(i);
     if (!(entry instanceof LoroMap) && entry && typeof entry === 'object') {
       const raw = entry as Record<string, any>;
-      const fallbackEntryId = isRoost ? `idx:${i}` : identityAt(docHistory, i);
+      const fallbackEntryId = entryFallbackIdentity(backingHistory, i);
       const rawEntryId = String(raw.id ?? fallbackEntryId);
       const resolvedEntryId = uniqueEntryId(
         seenEntryIds,
@@ -5401,9 +5529,13 @@ function locateEntryAndItem(entryId: string, itemId: string) {
       const seenItemIds = new Set<string>();
       for (let j = 0; j < raw.items.length; j++) {
         const item = raw.items[j];
-        const fallbackItemId = isRoost
-          ? `idx:${rawEntryId}:${j}`
-          : `idx:${i}:${j}`;
+        const fallbackItemId = itemFallbackIdentity(
+          backingHistory,
+          i,
+          rawEntryId,
+          raw.items,
+          j,
+        );
         if (!item || typeof item !== 'object') {
           uniqueItemId(seenItemIds, fallbackItemId, fallbackItemId, j);
           continue;
@@ -5423,9 +5555,9 @@ function locateEntryAndItem(entryId: string, itemId: string) {
         if (resolvedItemId === itemId)
           return {
             rawEntryId,
-            detailEntryKey: isRoost ? undefined : fallbackEntryId,
-            parentDetailKey: isRoost ? undefined : fallbackItemId,
-            usePayloadDetailDigest: isRoost,
+            detailEntryKey: undefined,
+            parentDetailKey: undefined,
+            usePayloadDetailDigest: true,
             item: {
               get: (key: string) => item[key],
               toJSON: () => item,
@@ -5437,7 +5569,7 @@ function locateEntryAndItem(entryId: string, itemId: string) {
       }
       return undefined;
     }
-    const fallbackEntryId = isRoost ? `idx:${i}` : identityAt(docHistory, i);
+    const fallbackEntryId = entryFallbackIdentity(backingHistory, i);
     const rawId =
       entry instanceof LoroMap ? scalar(entry.get('id')) : undefined;
     const resolvedEntryId = uniqueEntryId(
@@ -5453,7 +5585,13 @@ function locateEntryAndItem(entryId: string, itemId: string) {
       const seenItemIds = new Set<string>();
       for (let j = 0; j < items.length; j++) {
         const item = items.get(j);
-        const fallbackItemId = identityAt(items, j);
+        const fallbackItemId = itemFallbackIdentity(
+          backingHistory,
+          i,
+          rawEntryId,
+          items,
+          j,
+        );
         // Desktop writes toolCallId as LoroText; the projection reads it via toJSON.
         const itemType =
           item instanceof LoroMap
@@ -5489,9 +5627,9 @@ function locateEntryAndItem(entryId: string, itemId: string) {
             const plainObj = item as Record<string, any>;
             return {
               rawEntryId,
-              detailEntryKey: fallbackEntryId,
-              parentDetailKey: fallbackItemId,
-              usePayloadDetailDigest: false,
+              detailEntryKey: undefined,
+              parentDetailKey: undefined,
+              usePayloadDetailDigest: true,
               item: {
                 get: (key: string) => plainObj[key],
                 toJSON: () => plainObj,
@@ -5510,7 +5648,13 @@ function locateEntryAndItem(entryId: string, itemId: string) {
       const seenItemIds = new Set<string>();
       for (let j = 0; j < items.length; j++) {
         const item = items[j];
-        const fallbackItemId = `idx:${i}:${j}`;
+        const fallbackItemId = itemFallbackIdentity(
+          backingHistory,
+          i,
+          rawEntryId,
+          items,
+          j,
+        );
         if (!item || typeof item !== 'object') {
           uniqueItemId(seenItemIds, fallbackItemId, fallbackItemId, j);
           continue;
@@ -5530,9 +5674,9 @@ function locateEntryAndItem(entryId: string, itemId: string) {
         if (resolvedItemId === itemId) {
           return {
             rawEntryId,
-            detailEntryKey: fallbackEntryId,
-            parentDetailKey: fallbackItemId,
-            usePayloadDetailDigest: false,
+            detailEntryKey: undefined,
+            parentDetailKey: undefined,
+            usePayloadDetailDigest: true,
             item: {
               get: (key: string) => item[key],
               toJSON: () => item,
@@ -5553,18 +5697,8 @@ function locateItem(entryId: string, itemId: string) {
 }
 const DETAIL_LIMIT = 512 * 1024;
 function locateRunItem(entryId: string, itemId: string) {
-  let path: unknown;
-  try {
-    path = JSON.parse(itemId);
-  } catch {
-    return;
-  }
-  if (
-    !Array.isArray(path) ||
-    path.length !== 2 ||
-    !path.every((id) => typeof id === 'string')
-  )
-    return;
+  const path = decodeSubagentChildItemId(itemId);
+  if (!path) return;
   const parent: any = locateItem(entryId, path[0])?.toJSON();
   if (parent?.type !== 'subagent_task' || !Array.isArray(parent.run?.items))
     return;
@@ -5586,6 +5720,7 @@ function locateRunItem(entryId: string, itemId: string) {
       candidate,
       fallbackChildId,
       index,
+      { allowSubagentEncodedShape: true },
     );
     if (resolvedChildId === path[1]) return item;
   }
@@ -5602,7 +5737,10 @@ export async function itemDetail(args: {
   if (!active || active.id !== args.sessionId || !active.ready)
     throw new Error('session_not_ready');
   if (!targetIsCurrent(active)) throw new Error('workspace_changed');
-  const located = locateEntryAndItem(args.entryId, args.itemId);
+  const isSubagentChild = decodeSubagentChildItemId(args.itemId) !== null;
+  const located = isSubagentChild
+    ? undefined
+    : locateEntryAndItem(args.entryId, args.itemId);
   const item = located?.item;
   if (args.run && item)
     return {
@@ -5622,7 +5760,9 @@ export async function itemDetail(args: {
       truncated: false,
       nextCursor: undefined as string | undefined,
     };
-  const raw: any = item?.toJSON() ?? locateRunItem(args.entryId, args.itemId);
+  const raw: any = isSubagentChild
+    ? locateRunItem(args.entryId, args.itemId)
+    : item?.toJSON();
   if (!raw) throw new Error('item_not_found');
   const content: unknown[] = Array.isArray(raw.content) ? raw.content : [];
   const start = Math.max(0, Number(args.cursor ?? 0) || 0);
@@ -5698,8 +5838,14 @@ export async function respondPermission(args: {
   if (current.outcome != null) {
     if (!samePermissionOutcome(current.outcome, outcome))
       return { state: 'conflict' as const };
-    if (isRoost ? !roostUnsentOutcome : !state.unsent.has(key))
+    if (isRoost) {
+      if (!roostUnsentOutcome) return { state: 'accepted' as const };
+    } else {
+      // Loro stages updates on a forked doc and only imports onto `state.doc` after upload succeeds
+      // or via remote sync; a matching outcome already on `state.doc` is already durable on server.
+      state.unsent.delete(key);
       return { state: 'accepted' as const };
+    }
   }
   state.inFlightPermissions ??= new Map();
   const inFlight = state.inFlightPermissions.get(key);
@@ -5774,56 +5920,148 @@ export async function respondPermission(args: {
   ) {
     return { state: 'conflict' as const };
   }
-  const run = (async (): Promise<{
-    state: 'accepted' | 'conflict' | 'stale';
-  }> => {
-    const releaseDoc = holdDoc(state);
-    try {
-      let update: Uint8Array;
-      const cachedUnsent = state.unsent.get(key);
-      if (
-        cachedUnsent &&
-        samePermissionOutcome(cachedUnsent.outcome, outcome)
-      ) {
-        update = cachedUnsent.update;
-      } else {
-        const before = state.doc.version();
-        const staged = forkStagedSessionDoc(state.doc);
-        try {
-          const stagedItem = locateDocItem(staged, args.entryId, args.itemId);
-          if (!stagedItem) return { state: 'stale' as const };
-          const stagedRequest = stagedItem.get('permissionRequest');
-          if (stagedRequest instanceof LoroMap)
-            stagedRequest.set('outcome', outcome);
-          else stagedItem.set('permissionRequest', { ...current, outcome });
-          staged.commit();
-          update = staged.export({ mode: 'update', from: before });
-        } finally {
-          staged.free();
+  const run = withEntryMutationLock(
+    state,
+    args.entryId,
+    async (): Promise<{
+      state: 'accepted' | 'conflict' | 'stale';
+    }> => {
+      const releaseDoc = holdDoc(state);
+      try {
+        await syncAtomicUnsentFromRemoteIfNeeded(state, args.entryId, key);
+        const liveItem = locateEntryAndItem(args.entryId, args.itemId)?.item;
+        const liveReqRaw = liveItem?.get('permissionRequest');
+        const liveReq: any =
+          liveReqRaw instanceof LoroMap
+            ? liveReqRaw.toJSON()
+            : (liveReqRaw ?? undefined);
+        if (!liveItem || !liveReq || liveReq.requestId !== args.requestId) {
+          state.unsent.delete(key);
+          return { state: 'stale' as const };
         }
+        if (liveReq.outcome != null) {
+          if (!samePermissionOutcome(liveReq.outcome, outcome)) {
+            return { state: 'conflict' as const };
+          }
+          state.unsent.delete(key);
+          return { state: 'accepted' as const };
+        }
+
+        let update: Uint8Array;
+        let baseVersion: string;
+        let atomicAncestor: boolean;
+        const currentVersion = docVersionKey(state.doc);
+        const cachedUnsent = state.unsent.get(key);
+        if (
+          cachedUnsent &&
+          samePermissionOutcome(cachedUnsent.outcome, outcome) &&
+          (!cachedUnsent.atomicAncestor ||
+            cachedUnsent.baseVersion === currentVersion)
+        ) {
+          update = cachedUnsent.update;
+          baseVersion = cachedUnsent.baseVersion;
+          atomicAncestor = cachedUnsent.atomicAncestor;
+        } else {
+          const before = state.doc.version();
+          baseVersion = currentVersion;
+          const staged = forkStagedSessionDoc(state.doc);
+          try {
+            const stagedLocated = locateDocItem(
+              staged,
+              args.entryId,
+              args.itemId,
+            );
+            if (!stagedLocated) return { state: 'stale' as const };
+            atomicAncestor = stagedLocated.atomicAncestor;
+            const stagedItem = stagedLocated.item;
+            const stagedRequest = stagedItem.get('permissionRequest');
+            const stagedCurrent: any =
+              stagedRequest instanceof LoroMap
+                ? stagedRequest.toJSON()
+                : (stagedRequest ?? undefined);
+            if (!stagedCurrent || stagedCurrent.requestId !== args.requestId) {
+              return { state: 'stale' as const };
+            }
+            if (stagedRequest instanceof LoroMap) {
+              stagedRequest.set('outcome', outcome);
+            } else {
+              stagedItem.set('permissionRequest', {
+                ...stagedCurrent,
+                outcome,
+              });
+            }
+            staged.commit();
+            update = staged.export({ mode: 'update', from: before });
+          } finally {
+            staged.free();
+          }
+        }
+        // Register before awaiting: a thrown transport error also needs explicit retry.
+        state.unsent.set(key, {
+          update,
+          outcome,
+          baseVersion,
+          atomicAncestor,
+          ackUncertain: true,
+        });
+        let result: Awaited<ReturnType<typeof state.client.append>>;
+        try {
+          result = await state.client.append({
+            part: {
+              contentType: 'application/octet-stream',
+              body: encodeFrame(update),
+            },
+          });
+        } catch (error) {
+          state.unsent.set(key, {
+            update,
+            outcome,
+            baseVersion,
+            atomicAncestor,
+            ackUncertain: true,
+          });
+          throw error;
+        }
+        if (!result.ok) {
+          // Explicit server rejection: frame was not applied. Record `ackUncertain: false`
+          // and `baseVersion` so if a sibling modifies an atomic ancestor before retry, retry re-stages.
+          state.unsent.set(key, {
+            update,
+            outcome,
+            baseVersion,
+            atomicAncestor,
+            ackUncertain: false,
+          });
+          throw new Error('upload_failed');
+        }
+        state.doc.import(update);
+        const mergedItem = locateEntryAndItem(args.entryId, args.itemId)?.item;
+        const mergedReqRaw = mergedItem?.get('permissionRequest');
+        const mergedReq: any =
+          mergedReqRaw instanceof LoroMap
+            ? mergedReqRaw.toJSON()
+            : (mergedReqRaw ?? undefined);
+        if (
+          !mergedItem ||
+          !mergedReq ||
+          mergedReq.requestId !== args.requestId
+        ) {
+          state.unsent.delete(key);
+          return { state: 'stale' as const };
+        }
+        if (!samePermissionOutcome(mergedReq.outcome, outcome)) {
+          state.unsent.delete(key);
+          return { state: 'conflict' as const };
+        }
+        persistSessionDocIfManaged(state);
+        state.unsent.delete(key);
+        if (active === state) scheduleEmit(state, 'live');
+        return { state: 'accepted' as const };
+      } finally {
+        releaseDoc();
       }
-      // Register before awaiting: a thrown transport error also needs explicit retry.
-      state.unsent.set(key, { update, outcome });
-      const result = await state.client.append({
-        part: {
-          contentType: 'application/octet-stream',
-          body: encodeFrame(update),
-        },
-      });
-      if (!result.ok) {
-        // A user-initiated retry re-sends the staged update; nothing replays on its own.
-        state.unsent.set(key, { update, outcome });
-        throw new Error('upload_failed');
-      }
-      state.doc.import(update);
-      persistSessionDocIfManaged(state);
-      state.unsent.delete(key);
-      if (active === state) scheduleEmit(state, 'live');
-      return { state: 'accepted' as const };
-    } finally {
-      releaseDoc();
-    }
-  })();
+    },
+  );
   state.inFlightPermissions.set(key, { outcome, promise: run });
   try {
     return await run;
@@ -5996,60 +6234,92 @@ export async function writeNoticeMeta(
   const prevNotice = state.inFlightNotices.get(key) ?? Promise.resolve();
   const runNotice = prevNotice
     .catch(() => {})
-    .then(async () => {
-      if (sessions.get(state.id) !== state || !targetIsCurrent(state)) {
-        throw new Error('session_not_ready');
-      }
-      const releaseDoc = holdDoc(state);
-      try {
-        let update: Uint8Array;
-        const cachedUnsent = state.unsent.get(key);
-        if (
-          cachedUnsent &&
-          JSON.stringify(cachedUnsent.outcome) === JSON.stringify(args.patch)
-        ) {
-          update = cachedUnsent.update;
-        } else {
-          const before = state.doc.version();
-          const staged = forkStagedSessionDoc(state.doc);
-          try {
-            const stagedItem = locateDocItem(staged, args.entryId, args.itemId);
-            if (!stagedItem) throw new Error('proposal_unavailable');
-            const stagedMeta = stagedItem.get('meta');
-            let stagedCurrent: Record<string, unknown> = {};
-            if (stagedMeta instanceof LoroMap) {
-              stagedCurrent = stagedMeta.toJSON() as Record<string, unknown>;
-            } else if (stagedMeta && typeof stagedMeta === 'object') {
-              stagedCurrent = stagedMeta as Record<string, unknown>;
+    .then(() =>
+      withEntryMutationLock(state, args.entryId, async () => {
+        if (sessions.get(state.id) !== state || !targetIsCurrent(state)) {
+          throw new Error('session_not_ready');
+        }
+        const releaseDoc = holdDoc(state);
+        try {
+          let update: Uint8Array;
+          let baseVersion: string;
+          let atomicAncestor: boolean;
+          const currentVersion = docVersionKey(state.doc);
+          const cachedUnsent = state.unsent.get(key);
+          if (
+            cachedUnsent &&
+            JSON.stringify(cachedUnsent.outcome) ===
+              JSON.stringify(args.patch) &&
+            (!cachedUnsent.atomicAncestor ||
+              cachedUnsent.baseVersion === currentVersion)
+          ) {
+            update = cachedUnsent.update;
+            baseVersion = cachedUnsent.baseVersion;
+            atomicAncestor = cachedUnsent.atomicAncestor;
+          } else {
+            const before = state.doc.version();
+            baseVersion = currentVersion;
+            const staged = forkStagedSessionDoc(state.doc);
+            try {
+              const stagedLocated = locateDocItem(
+                staged,
+                args.entryId,
+                args.itemId,
+              );
+              if (!stagedLocated) throw new Error('proposal_unavailable');
+              atomicAncestor = stagedLocated.atomicAncestor;
+              const stagedItem = stagedLocated.item;
+              const stagedMeta = stagedItem.get('meta');
+              let stagedCurrent: Record<string, unknown> = {};
+              if (stagedMeta instanceof LoroMap) {
+                stagedCurrent = stagedMeta.toJSON() as Record<string, unknown>;
+              } else if (stagedMeta && typeof stagedMeta === 'object') {
+                stagedCurrent = stagedMeta as Record<string, unknown>;
+              }
+              if (stagedMeta instanceof LoroMap)
+                for (const [field, value] of Object.entries(args.patch))
+                  stagedMeta.set(field, value);
+              else stagedItem.set('meta', { ...stagedCurrent, ...args.patch });
+              staged.commit();
+              update = staged.export({ mode: 'update', from: before });
+            } finally {
+              staged.free();
             }
-            if (stagedMeta instanceof LoroMap)
-              for (const [field, value] of Object.entries(args.patch))
-                stagedMeta.set(field, value);
-            else stagedItem.set('meta', { ...stagedCurrent, ...args.patch });
-            staged.commit();
-            update = staged.export({ mode: 'update', from: before });
-          } finally {
-            staged.free();
           }
+          state.unsent.set(key, {
+            update,
+            outcome: args.patch,
+            baseVersion,
+            atomicAncestor,
+            ackUncertain: true,
+          });
+          const result = await state.client.append({
+            part: {
+              contentType: 'application/octet-stream',
+              body: encodeFrame(update),
+            },
+          });
+          if (!result.ok) {
+            state.unsent.set(key, {
+              update,
+              outcome: args.patch,
+              baseVersion,
+              atomicAncestor,
+              ackUncertain: false,
+            });
+            throw new Error('upload_failed');
+          }
+          state.doc.import(update);
+          persistSessionDocIfManaged(state);
+          if (state.unsent.get(key)?.update === update) {
+            state.unsent.delete(key);
+          }
+          if (active === state) scheduleEmit(state, 'live');
+        } finally {
+          releaseDoc();
         }
-        state.unsent.set(key, { update, outcome: args.patch });
-        const result = await state.client.append({
-          part: {
-            contentType: 'application/octet-stream',
-            body: encodeFrame(update),
-          },
-        });
-        if (!result.ok) throw new Error('upload_failed');
-        state.doc.import(update);
-        persistSessionDocIfManaged(state);
-        if (state.unsent.get(key)?.update === update) {
-          state.unsent.delete(key);
-        }
-        if (active === state) scheduleEmit(state, 'live');
-      } finally {
-        releaseDoc();
-      }
-    });
+      }),
+    );
   state.inFlightNotices.set(key, runNotice);
   try {
     await runNotice;

@@ -377,9 +377,10 @@ final class LodyChatView: LodyAppearanceView, UICollectionViewDelegateFlowLayout
   func scrollToPaTarget(_ targetId: String) {
     guard !targetId.isEmpty else { return }
     let ids = dataSource.snapshot().itemIdentifiers
-    guard let match = ids.compactMap({ rows[$0] }).first(where: {
-      $0.paBubble?.targetId == targetId || $0.entryID == targetId
-    }), let index = dataSource.indexPath(for: match.id) else { return }
+    let orderedRows = ids.compactMap { rows[$0] }
+    let match = orderedRows.first(where: { $0.paBubble?.targetId == targetId })
+      ?? orderedRows.first(where: { $0.entryID == targetId })
+    guard let match, let index = dataSource.indexPath(for: match.id) else { return }
     pauseTracking()
     collection.scrollToItem(at: index, at: .centeredVertically, animated: !UIAccessibility.isReduceMotionEnabled)
     Task { @MainActor [weak self] in

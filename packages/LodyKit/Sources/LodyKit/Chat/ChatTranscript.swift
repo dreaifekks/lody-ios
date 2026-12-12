@@ -259,15 +259,32 @@ struct ChatOperationPresentation: Decodable {
       rows.append(ChatRow(id: prefix + ":notice:\(index)", entryID: entryID, kind: "operationNotice", text: title,
         itemID: itemID, detail: notice.detail ?? ""))
     }
-    let created = cards.filter { $0.kind == "created" }
-    if !created.isEmpty {
-      rows.append(ChatRow(id: prefix + ":created", entryID: entryID, kind: "operationHeader",
-        text: String.localizedStringWithFormat(String(localized: "session.operation.createdCount", bundle: .lody), created.count),
-        itemID: itemID, actionable: created.count > 5))
-    }
-    for card in cards {
-      rows.append(ChatRow(id: prefix + ":card:" + card.id, entryID: entryID, kind: "operationCard",
-        text: card.label ?? "", itemID: itemID, actionable: true, operation: card, detail: card.opening))
+    var createdRunIndex = 0
+    var cardIndex = 0
+    while cardIndex < cards.count {
+      let card = cards[cardIndex]
+      if card.kind == "created" {
+        var runEnd = cardIndex + 1
+        while runEnd < cards.count, cards[runEnd].kind == "created" {
+          runEnd += 1
+        }
+        let runCount = runEnd - cardIndex
+        let headerSuffix = createdRunIndex == 0 ? ":created" : ":created:\(createdRunIndex)"
+        createdRunIndex += 1
+        rows.append(ChatRow(id: prefix + headerSuffix, entryID: entryID, kind: "operationHeader",
+          text: String.localizedStringWithFormat(String(localized: "session.operation.createdCount", bundle: .lody), runCount),
+          itemID: itemID, actionable: runCount > 5))
+        for idx in cardIndex..<runEnd {
+          let createdCard = cards[idx]
+          rows.append(ChatRow(id: prefix + ":card:" + createdCard.id, entryID: entryID, kind: "operationCard",
+            text: createdCard.label ?? "", itemID: itemID, actionable: true, operation: createdCard, detail: createdCard.opening))
+        }
+        cardIndex = runEnd
+      } else {
+        rows.append(ChatRow(id: prefix + ":card:" + card.id, entryID: entryID, kind: "operationCard",
+          text: card.label ?? "", itemID: itemID, actionable: true, operation: card, detail: card.opening))
+        cardIndex += 1
+      }
     }
     return rows
   }
@@ -276,16 +293,40 @@ struct ChatOperationPresentation: Decodable {
   static func visible(_ rows: [ChatRow], expanded: Set<String>, titles: [String: String]) -> [ChatRow] {
     var grouped: [ChatRow] = []
     var pending: [ChatRow] = []
-    var groupForRow: [String: String] = [:]
+    var runGroupForRow: [String: String] = [:]
+    var expandKeyForRow: [String: String] = [:]
+    var syntheticHeaderSeq = 0
+    var usedIDs = Set(rows.map(\.id))
     func flush() {
-      guard var header = pending.first else { return }
-      let cards = pending.filter { $0.operation != nil }
-      let group = header.entryID + ":" + header.itemID
+      guard !pending.isEmpty else { return }
+      defer { pending.removeAll() }
+      let cards = pending.filter { $0.operation?.kind == "created" }
+      guard !cards.isEmpty else { return }
+      var header: ChatRow
+      if let existingHeader = pending.first(where: { $0.kind == "operationHeader" }) {
+        header = existingHeader
+      } else {
+        let anchor = cards[0]
+        syntheticHeaderSeq += 1
+        var headerID = "\(anchor.id)#created-header:\(syntheticHeaderSeq)"
+        while !usedIDs.insert(headerID).inserted {
+          syntheticHeaderSeq += 1
+          headerID = "\(anchor.id)#created-header:\(syntheticHeaderSeq)"
+        }
+        header = ChatRow(id: headerID, entryID: anchor.entryID, kind: "operationHeader", text: "", itemID: anchor.itemID)
+      }
+      let expandKey = header.entryID + ":" + header.itemID
+      let runKey = header.id
       header.text = String.localizedStringWithFormat(String(localized: "session.operation.createdCount", bundle: .lody), cards.count)
       header.actionable = cards.count > 5
+      runGroupForRow[header.id] = runKey
+      expandKeyForRow[header.id] = expandKey
       grouped.append(header)
-      for card in cards { groupForRow[card.id] = group; grouped.append(card) }
-      pending.removeAll()
+      for card in cards {
+        runGroupForRow[card.id] = runKey
+        expandKeyForRow[card.id] = expandKey
+        grouped.append(card)
+      }
     }
     for row in rows {
       if row.kind == "operationHeader" || row.operation?.kind == "created" { pending.append(row) }
@@ -295,12 +336,13 @@ struct ChatOperationPresentation: Decodable {
     var counts: [String: Int] = [:]
     return grouped.compactMap { source in
       var row = source
-      let group = groupForRow[row.id] ?? (row.entryID + ":" + row.itemID)
-      if row.kind == "operationHeader" { row.disclosed = expanded.contains(group) }
+      let expandKey = expandKeyForRow[row.id] ?? (row.entryID + ":" + row.itemID)
+      let runKey = runGroupForRow[row.id] ?? expandKey
+      if row.kind == "operationHeader" { row.disclosed = expanded.contains(expandKey) }
       if let card = row.operation {
         if card.kind == "created" {
-          counts[group, default: 0] += 1
-          if counts[group, default: 0] > 5 && !expanded.contains(group) { return nil }
+          counts[runKey, default: 0] += 1
+          if counts[runKey, default: 0] > 5 && !expanded.contains(expandKey) { return nil }
         }
         row.text = titles[card.sessionId]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if row.text.isEmpty { row.text = card.label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
@@ -418,7 +460,9 @@ struct ChatItem: Decodable {
   var run: ChatSubagentRun? = nil
   /// Web `isProcessStatusToolCall`: `context_compaction` reads as a one-line status, not a tool.
   var activityKind: String? = nil
-  var isContextCompaction: Bool { type == "tool_call" && activityKind == "context_compaction" }
+  var isContextCompaction: Bool {
+    type == "tool_call" && activityKind == "context_compaction" && permission?.pending != true
+  }
   var isProcess: Bool { !isOrchestration && operation == nil && proposal == nil && type != "text" && type != "proposed_plan" && !isAttachment && !isNotice && type != "subagent_task" }
   var hidesFromTranscript: Bool {
     if let operation { return operation.cards.isEmpty && operation.notices.isEmpty }
@@ -1274,7 +1318,7 @@ struct ChatTranscript {
         var thoughtStart: Int?
         for index in entry.items.indices {
           let item = entry.items[index]
-          if item.hidesFromTranscript || (item.type == "tool_call" && item.kind == "think") { continue }
+          if item.hidesFromTranscript || (item.type == "tool_call" && item.kind == "think" && item.permission?.pending != true) { continue }
           if item.type == "thought" {
             toolStart = nil
             if let start = thoughtStart {
@@ -1353,7 +1397,7 @@ struct ChatTranscript {
             let process = indices.map { entry.items[$0] }
             let tail = entry.items.indices.last {
               let item = entry.items[$0]
-              return !item.hidesFromTranscript && !(item.type == "tool_call" && item.kind == "think")
+              return !item.hidesFromTranscript && !(item.type == "tool_call" && item.kind == "think" && item.permission?.pending != true)
             }
             let live = entry.isRunning && indices.last == tail
             row.detail = ChatProcessSummary.title(items: process, running: live)
@@ -1371,7 +1415,7 @@ struct ChatTranscript {
           let needsPermission = process.contains { $0.permission?.pending == true }
           let tail = entry.items.indices.last {
             let item = entry.items[$0]
-            return !item.hidesFromTranscript && !(item.type == "tool_call" && item.kind == "think")
+            return !item.hidesFromTranscript && !(item.type == "tool_call" && item.kind == "think" && item.permission?.pending != true)
           }
           let running = entry.isRunning && indices.last == tail
           let firstGroup = index == groups.keys.min()

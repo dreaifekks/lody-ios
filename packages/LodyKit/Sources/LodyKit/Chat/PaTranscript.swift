@@ -356,6 +356,11 @@ enum PaTranscript {
       return suffix.isEmpty ? base : "\(base):\(suffix)"
     }
     var realRowOwnerEntryById: [String: String] = [:]
+    for entry in visibleEntries where entry.role == "user" && !entry.isQueued {
+      realRowOwnerEntryById["\(entry.id):user"] = entry.id
+      realRowOwnerEntryById["\(entry.id):pa-wakeup"] = entry.id
+      realRowOwnerEntryById["\(entry.id):attachments"] = entry.id
+    }
     func isolateCrossEntryRowId(_ row: ChatRow, entryId: String) -> ChatRow {
       if let owner = realRowOwnerEntryById[row.id], owner != entryId {
         return row.withID(syntheticRowId(entryId, kind: "item", suffix: "\(row.itemID.utf8.count):\(row.itemID):\(row.id)"))
@@ -505,7 +510,8 @@ enum PaTranscript {
             .rows(now: now, turnStartedAt: turnStartedAt)
             .filter { $0.kind != "meta" }
           for (idx, row) in fallback.enumerated() {
-            units.append(TimelineUnit(sortTimeMs: entryTimeMs, entryOrder: entryIndex, itemOrder: idx, row: row))
+            let isolatedRow = isolateCrossEntryRowId(row, entryId: entry.id)
+            units.append(TimelineUnit(sortTimeMs: entryTimeMs, entryOrder: entryIndex, itemOrder: idx, row: isolatedRow))
           }
         }
         continue
@@ -839,7 +845,7 @@ enum PaTranscript {
         }
 
         for (itemIdx, item) in entry.items.enumerated() {
-          if item.type == "tool_call", let recMs = item.recordedAtMs, recMs.isFinite, recMs > 0 {
+          if item.type == "tool_call", let recMs = item.recordedAtMs, recMs.isFinite {
             maxToolRecordedAtMs = max(maxToolRecordedAtMs, recMs)
           }
           if item.type == "thought" || item.type == "subagent_task" || item.type == "available_commands" {
@@ -873,10 +879,10 @@ enum PaTranscript {
           }
           if let resolved = resolvedSaysByIndex[itemIdx] {
             let say = resolved.say
-            let sayTs = (say.timestampMs != nil && say.timestampMs!.isFinite && say.timestampMs! > 0)
+            let sayTs = (say.timestampMs != nil && say.timestampMs!.isFinite)
               ? say.timestampMs!
               : nil
-            let recTs = (item.recordedAtMs != nil && item.recordedAtMs!.isFinite && item.recordedAtMs! > 0)
+            let recTs = (item.recordedAtMs != nil && item.recordedAtMs!.isFinite)
               ? item.recordedAtMs!
               : nil
             let candidateMs = sayTs ?? recTs ?? monotonicMs
@@ -957,7 +963,7 @@ enum PaTranscript {
             flushOpenFallback()
             if isInlineSurfaceItem(item) {
               let cardTimeMs: Double
-              if item.type == "tool_call", let recMs = item.recordedAtMs, recMs.isFinite, recMs > 0 {
+              if item.type == "tool_call", let recMs = item.recordedAtMs, recMs.isFinite {
                 cardTimeMs = max(recMs, monotonicMs)
               } else {
                 cardTimeMs = monotonicMs

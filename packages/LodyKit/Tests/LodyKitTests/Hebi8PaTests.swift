@@ -1611,4 +1611,340 @@ final class Hebi8PaTests: XCTestCase {
     XCTAssertTrue(expandedProvEmpty.duplicateRowIds.isEmpty)
     XCTAssertTrue(expandedProvEmpty.rows.contains { $0.id == "a-prov-empty:draft-priv" && $0.kind == "text" })
   }
+
+  func testCrossEntryUserCollisionLiveStatusThinkFilterMixedOperationBatchScrollAndWithID() async throws {
+    let config = ChatPaConfig(enabled: true, style: "telegram")
+
+    // 1. H11 Counterexample A: User entry `a:b` (`"a:b:user"`) + Assistant entry `a` with pending Bash `itemId = "b:user"`
+    // tested in BOTH physical orders (user-before-assistant and assistant-before-user).
+    let userEntryObj: [String: Any] = [
+      "id": "a:b",
+      "role": "user",
+      "status": "completed",
+      "finished": true,
+      "timestamp": "2025-12-11T10:00:05.000Z",
+      "paDelivery": "delivered",
+      "items": [["itemId": "ut", "type": "text", "text": "User message in a:b"]],
+    ]
+    let assistantEntryObj: [String: Any] = [
+      "id": "a",
+      "role": "assistant",
+      "status": "streaming",
+      "finished": false,
+      "timestamp": "2025-12-11T10:00:00.000Z",
+      "startedAt": 1_765_447_200_000.0,
+      "items": [
+        [
+          "itemId": "b:user",
+          "type": "tool_call",
+          "toolName": "Bash",
+          "kind": "execute",
+          "title": "Bash",
+          "status": "pending",
+          "hasDetail": true,
+          "permission": [
+            "requestId": "req-b-user",
+            "pending": true,
+            "options": [["optionId": "yes", "name": "Allow", "kind": "allow_once"]],
+          ],
+        ],
+      ],
+    ]
+
+    for objects in [[userEntryObj, assistantEntryObj], [assistantEntryObj, userEntryObj]] {
+      let decoded = try decodeEntries(objects)
+      let proj = PaTranscript.project(entries: decoded, config: config, now: 1_765_447_210_000.0)
+      XCTAssertTrue(proj.duplicateRowIds.isEmpty)
+      XCTAssertEqual(Set(proj.rawRowIds).count, proj.rawRowIds.count)
+      let userRow = try XCTUnwrap(proj.rows.first { $0.entryID == "a:b" && $0.kind == "pa_bubble" })
+      XCTAssertEqual(userRow.id, "a:b:user")
+      XCTAssertEqual(userRow.text, "User message in a:b")
+      let permRow = try XCTUnwrap(proj.rows.first { $0.entryID == "a" && $0.kind == "tool_call" })
+      XCTAssertEqual(permRow.itemID, "b:user")
+      XCTAssertTrue(permRow.attention)
+      XCTAssertTrue(permRow.actionable)
+      XCTAssertNotEqual(permRow.id, userRow.id)
+    }
+
+    // 2. H11 Counterexample B + H12: End-to-end `LodyChatView` (`showsThoughts == false`, `setEntries` + `scheduleUpdate`)
+    // with finished entry `"__live_status__"`, pending `"duration"` tool, non-empty `liveStatusLabel`, AND pending `kind == "think"` compaction tool!
+    let liveAndThinkObjects: [[String: Any]] = [
+      [
+        "id": "__live_status__",
+        "role": "assistant",
+        "status": "completed",
+        "finished": true,
+        "timestamp": "2025-12-11T10:00:00.000Z",
+        "startedAt": 1_765_447_200_000.0,
+        "endedAt": 1_765_447_202_000.0,
+        "items": [
+          [
+            "itemId": "duration",
+            "type": "tool_call",
+            "toolName": "Bash",
+            "kind": "execute",
+            "title": "Approve live-status collision tool",
+            "status": "pending",
+            "hasDetail": true,
+            "permission": [
+              "requestId": "req-live-dur",
+              "pending": true,
+              "options": [["optionId": "yes", "name": "Allow", "kind": "allow_once"]],
+            ],
+          ],
+          ["itemId": "hidden-thought", "type": "thought", "text": "Internal chain of thought"],
+          [
+            "itemId": "hidden-think-tool",
+            "type": "tool_call",
+            "kind": "think",
+            "title": "Passive think step",
+            "status": "completed",
+          ],
+          [
+            "itemId": "c-think-perm",
+            "type": "tool_call",
+            "kind": "think",
+            "activityKind": "context_compaction",
+            "title": "Compact context",
+            "status": "pending",
+            "hasDetail": true,
+            "permission": [
+              "requestId": "rc",
+              "pending": true,
+              "options": [["optionId": "yes", "name": "Yes", "kind": "allow_once"]],
+            ],
+          ],
+        ],
+      ],
+    ]
+    let jsonData = try JSONSerialization.data(withJSONObject: liveAndThinkObjects)
+    let jsonString = try XCTUnwrap(String(data: jsonData, encoding: .utf8))
+
+    for paEnabled in [true, false] {
+      let chat = LodyChatView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+      chat.showsThoughts = false
+      chat.paConfig = ChatPaConfig(enabled: paEnabled, style: paEnabled ? "telegram" : "lody")
+      chat.liveStatusLabel = "Reconnecting stream..."
+      chat.preparedEntries = try PreparedChatEntries(jsonString)
+      chat.setEntries(jsonString, animate: false)
+      chat.scheduleUpdate()
+      await settle(chat)
+
+      XCTAssertNil(chat.displayError)
+      let snapshotIDs = chat.dataSource.snapshot().itemIdentifiers
+      XCTAssertEqual(Set(snapshotIDs).count, snapshotIDs.count)
+      let renderedRows = snapshotIDs.compactMap { chat.rows[$0] }
+      XCTAssertFalse(renderedRows.contains { $0.itemID == "hidden-thought" })
+      XCTAssertFalse(renderedRows.contains { $0.itemID == "hidden-think-tool" })
+
+      let thinkPermRow = try XCTUnwrap(renderedRows.first { $0.itemID == "c-think-perm" })
+      XCTAssertEqual(thinkPermRow.kind, "tool_call")
+      XCTAssertTrue(thinkPermRow.attention)
+      XCTAssertTrue(thinkPermRow.actionable)
+
+      let durPermRow = try XCTUnwrap(renderedRows.first { $0.entryID == "__live_status__" && $0.itemID == "duration" })
+      XCTAssertEqual(durPermRow.kind, "tool_call")
+      XCTAssertTrue(durPermRow.attention)
+
+      let liveBannerRow = try XCTUnwrap(renderedRows.first { $0.kind == "duration" && $0.text == "Reconnecting stream..." })
+      XCTAssertNotEqual(liveBannerRow.id, durPermRow.id)
+      XCTAssertNotEqual(liveBannerRow.entryID, "__live_status__")
+    }
+
+    // 3. H14: Mixed `operation_completion_batch` card orders (`[reply, created]` and `[created, reply, created]`)
+    // never emit 0-count headers and never duplicate `created` cards in `ChatOperationPresentation.visible`.
+    let replyCard = ChatOperationCard(
+      id: "rep-1",
+      kind: "reply",
+      sessionId: "sess-reply",
+      label: "Reviewer",
+      status: "succeeded",
+      detail: "LGTM",
+      reply: nil
+    )
+    let createdCard1 = ChatOperationCard(
+      id: "cre-1",
+      kind: "created",
+      sessionId: "sess-created-1",
+      label: "Worker 1",
+      status: "succeeded",
+      detail: "Spawned 1",
+      reply: nil
+    )
+    let createdCard2 = ChatOperationCard(
+      id: "cre-2",
+      kind: "created",
+      sessionId: "sess-created-2",
+      label: "Worker 2",
+      status: "succeeded",
+      detail: "Spawned 2",
+      reply: nil
+    )
+    let notice = ChatOperationPresentation.Notice(kind: "batchCompleted", detail: nil, count: 2)
+
+    let mixedReplyThenCreated = ChatOperationPresentation(cards: [replyCard, createdCard1], notices: [notice])
+    let rawMixed1 = mixedReplyThenCreated.rows(entryID: "e-op", itemID: "op-1")
+    let visMixed1 = ChatOperationPresentation.visible(rawMixed1, expanded: [], titles: [:])
+    let grpMixed1 = ChatOperationGrouping.rows(visMixed1, roots: [:], opened: [])
+    XCTAssertEqual(visMixed1.map(\.kind), ["operationNotice", "operationCard", "operationHeader", "operationCard"])
+    XCTAssertEqual(Set(visMixed1.map(\.id)).count, visMixed1.count)
+    XCTAssertEqual(grpMixed1.filter { $0.kind == "operationCard" }.count, 2)
+    XCTAssertTrue(grpMixed1.allSatisfy { $0.operationPeers.isEmpty })
+
+    let mixedSandwich = ChatOperationPresentation(cards: [createdCard1, replyCard, createdCard2], notices: [])
+    let rawMixed2 = mixedSandwich.rows(entryID: "e-op", itemID: "op-2")
+    let visMixed2 = ChatOperationPresentation.visible(rawMixed2, expanded: [], titles: [:])
+    XCTAssertEqual(
+      visMixed2.map(\.kind),
+      ["operationHeader", "operationCard", "operationCard", "operationHeader", "operationCard"]
+    )
+    XCTAssertEqual(Set(visMixed2.map(\.id)).count, visMixed2.count)
+
+    // 4. S01: Exact `paBubble?.targetId` priority over earlier `duration` row sharing `entryID == targetId`
+    let scrollEntries = try decodeEntries([
+      [
+        "id": "a-scroll",
+        "role": "assistant",
+        "status": "completed",
+        "finished": true,
+        "timestamp": "2025-12-11T10:00:10.000Z",
+        "startedAt": 1_765_447_210_000.0,
+        "endedAt": 1_765_447_212_000.0,
+        "items": [
+          ["itemId": "tool-1", "type": "tool_call", "toolName": "Read", "kind": "read", "status": "completed"],
+          ["itemId": "fb-text", "type": "text", "text": "Fallback target bubble"],
+        ],
+      ],
+    ])
+    let scrollProj = PaTranscript.project(entries: scrollEntries, config: config, now: 1_765_447_215_000.0)
+    XCTAssertEqual(scrollProj.rows.first?.kind, "duration")
+    XCTAssertEqual(scrollProj.rows.first?.entryID, "a-scroll")
+    let exactMatch = scrollProj.rows.first(where: { $0.paBubble?.targetId == "a-scroll" })
+      ?? scrollProj.rows.first(where: { $0.entryID == "a-scroll" })
+    XCTAssertEqual(exactMatch?.kind, "pa_bubble")
+    XCTAssertEqual(exactMatch?.text, "Fallback target bubble")
+
+    // 5. S02: Full 55-field `ChatRow.withID` round-trip invariance via synthesized `Equatable`
+    var fullRow = ChatRow(id: "orig-id", entryID: "entry-55", kind: "pa_bubble", text: "Non-default text")
+    fullRow.references = [ChatTextReference(start: 0, end: 3, kind: "file", target: "README.md", quote: "hi")]
+    fullRow.errorMeta = ChatItem.NoticeMeta(reason: "err", code: "E1", message: "boom")
+    fullRow.errorRetry = ChatErrorRetryState(
+      entryId: "entry-55",
+      itemId: "item-55",
+      enabled: true,
+      pending: true,
+      visible: true,
+      message: "retry"
+    )
+    fullRow.errorSignIn = true
+    fullRow.planIsLatest = false
+    fullRow.planPermissionItemID = "plan-perm-1"
+    fullRow.planDecision = ChatPlanDecisionState(
+      entryId: "entry-55",
+      itemId: "item-55",
+      enabled: true,
+      pending: true,
+      message: "deciding"
+    )
+    fullRow.symbol = "bolt.fill"
+    fullRow.itemID = "item-55"
+    fullRow.processStartID = "proc-start-1"
+    fullRow.actionable = true
+    fullRow.running = true
+    fullRow.attention = true
+    fullRow.streaming = true
+    fullRow.localImageURI = "file:///tmp/pic.png"
+    let sampleImg = ChatImage(id: "img-1", fileName: "pic.png", storageSessionId: "s-1", width: 100, height: 80)
+    fullRow.image = sampleImg
+    fullRow.stack = [
+      ChatImagePreviewItem(
+        id: "prev-1",
+        image: sampleImg,
+        localURI: "file:///tmp/pic.png",
+        remoteURL: URL(string: "https://example.invalid/pic.png")
+      ),
+    ]
+    fullRow.file = ChatMessageAttachment(id: "att-1", fileName: "doc.pdf")
+    fullRow.fileDiff = ChatFileDiff(path: "a.swift", add: 3, del: 1, status: "modified")
+    fullRow.fileDiffs = [ChatFileDiff(path: "b.swift", add: 2, del: 0, status: "added")]
+    fullRow.attachments = [ChatMessageAttachment(id: "att-2", fileName: "note.txt")]
+    fullRow.uploadProgress = ["att-2": ChatAttachmentUploadProgress(phase: "uploading", percent: 50)]
+    fullRow.workDurationMs = 4200
+    fullRow.imageAsset = "custom-asset"
+    fullRow.subagent = ChatSubagentCard(
+      actor: "Worker",
+      description: "Audit",
+      status: "completed",
+      detail: "OK",
+      background: true,
+      groupTitle: "Subagents"
+    )
+    fullRow.operation = createdCard1
+    fullRow.proposal = ChatProposal(kind: "agent_role", action: "create", roleId: "r-1", requesterUserId: "u-1")
+    fullRow.proposalDecidable = true
+    fullRow.proposalState = ChatProposalState(pending: true, message: "Saving")
+    fullRow.proposalInspection = try XCTUnwrap(SessionPreviewController.inspection("edit-pending"))
+    fullRow.operationCurrent = true
+    fullRow.operationPeers = [
+      ChatOperationPeer(
+        card: replyCard,
+        text: "Peer",
+        detail: "LGTM",
+        actionable: true,
+        cliType: "builtin",
+        agentType: "codex",
+        current: true
+      ),
+    ]
+    fullRow.operationCLIType = "builtin"
+    fullRow.operationAgentType = "codex"
+    fullRow.detail = "Extra detail"
+    fullRow.treeChild = true
+    fullRow.treeLast = true
+    fullRow.treeDown = true
+    fullRow.group = "middle"
+    fullRow.disclosed = true
+    fullRow.author = "u-42"
+    fullRow.authorImage = "https://example.invalid/u.png"
+    fullRow.authorName = "Alice"
+    fullRow.authorTime = "10:00"
+    fullRow.readState = "seen"
+    fullRow.agentAuthor = ChatMessageAuthor(kind: "agent", sessionId: "s-src", turnId: "t-src", name: "Helper")
+    fullRow.authorSourceNavigable = true
+    fullRow.authorSourceTitle = "Helper Session"
+    fullRow.paBubble = ChatPaBubbleData(
+      isFromUser: false,
+      targetId: "say_55",
+      turnId: "entry-55",
+      spokeId: "say_55",
+      partIndex: 0,
+      displayName: "Hebi8",
+      avatar: "A",
+      timeLabel: "10:00",
+      timestampMs: 1_765_447_200_000.0,
+      delivery: "delivered",
+      replyTo: ChatPaReplyTo(targetId: "u1", from: "user", linkedSessionId: nil, quote: "q"),
+      reactions: [ChatPaReactionPill(emoji: "\u{1F44D}", fromUser: true, fromPa: false, count: 1)],
+      quickReactions: ["\u{1F44D}"],
+      groupPosition: .middle,
+      style: "telegram",
+      streaming: true,
+      interactive: false
+    )
+    fullRow.paWakeup = ChatPaWakeup(kind: "wakeup", source: "schedule", summary: "Digest", detail: "Full digest")
+    fullRow.paFoldMeta = ChatItem.NoticeMeta(
+      reason: nil,
+      code: nil,
+      message: nil,
+      trigger: "manual",
+      status: "done",
+      foldedCount: 4,
+      foldId: "fold-1"
+    )
+
+    let rekeyed = fullRow.withID("rekeyed-id")
+    XCTAssertEqual(rekeyed.id, "rekeyed-id")
+    XCTAssertNotEqual(rekeyed, fullRow)
+    XCTAssertEqual(rekeyed.withID("orig-id"), fullRow)
+  }
 }

@@ -13,6 +13,7 @@ import {
   normalizePaDeliveryState,
   normalizePaReactions,
   normalizePaReplyTo,
+  parseStreamingPaSayInput,
   reconcilePaSayToolItems,
   sliceCodePoints,
   type PaDelegationCardSummary,
@@ -48,6 +49,7 @@ import type {
   LoroList,
   LoroMap,
   LoroMovableList,
+  LoroText,
 } from 'loro-crdt/base64';
 
 const LORO_CONTAINERS = new Set([
@@ -491,14 +493,18 @@ export function releaseProjection(doc: LoroDoc) {
 }
 
 const plain = (value: unknown): any =>
-  isContainer(value) ? (value as { toJSON(): unknown }).toJSON() : value;
+  isText(value)
+    ? value.toString()
+    : isContainer(value)
+      ? (value as { toJSON(): unknown }).toJSON()
+      : value;
 const kindOf = (value: unknown) =>
   isContainer(value) ? value.kind() : undefined;
+const isText = (value: unknown): value is LoroText => kindOf(value) === 'Text';
 const isMap = (value: unknown): value is LoroMap => kindOf(value) === 'Map';
 const isList = (value: unknown): value is LoroList | LoroMovableList =>
   kindOf(value) === 'List' || kindOf(value) === 'MovableList';
 const PAYLOAD_KEYS = new Set(['_meta', 'rawInput', 'rawOutput']);
-const PA_SAY_STREAMING_STRING_BUDGET = 16 * 1024 * 1024;
 const PA_DELEGATION_PREVIEW_MAX_CODE_POINTS = 512;
 
 type PermissionDecisionKind = 'pending' | 'allowed' | 'rejected' | 'withdrawn';
@@ -516,7 +522,8 @@ function copyInternalItemMeta<T extends object>(source: object, target: T): T {
   return target;
 }
 
-function hashRoostDetailPayload(
+function hashDetailPayload(
+  content: unknown,
   rawInput: unknown,
   rawOutput: unknown,
   meta: unknown,
@@ -532,30 +539,31 @@ function hashRoostDetailPayload(
   };
   const seen = new Set<object>();
   const visit = (val: unknown) => {
-    if (val === undefined) {
+    const resolved = isContainer(val) ? plain(val) : val;
+    if (resolved === undefined) {
       feed('u;');
       return;
     }
-    if (val === null) {
+    if (resolved === null) {
       feed('n;');
       return;
     }
-    const t = typeof val;
+    const t = typeof resolved;
     if (t === 'string') {
-      feed(`s:${(val as string).length}:`);
-      feed(val as string);
+      feed(`s:${(resolved as string).length}:`);
+      feed(resolved as string);
       feed(';');
       return;
     }
     if (t === 'number' || t === 'boolean') {
-      feed(`${t[0]}:${String(val)};`);
+      feed(`${t[0]}:${String(resolved)};`);
       return;
     }
     if (t !== 'object') {
-      feed(`x:${String(val)};`);
+      feed(`x:${String(resolved)};`);
       return;
     }
-    const obj = val as object;
+    const obj = resolved as object;
     if (seen.has(obj)) {
       feed('cyc;');
       return;
@@ -584,6 +592,7 @@ function hashRoostDetailPayload(
       seen.delete(obj);
     }
   };
+  visit(content);
   visit(rawInput);
   visit(rawOutput);
   visit(meta);
@@ -765,14 +774,6 @@ function readBoundedPaSayOutput(outputField: unknown): unknown {
   return true;
 }
 
-function boundStreamingJsonString(raw: string): string {
-  if (raw.length <= PA_SAY_STREAMING_STRING_BUDGET) return raw;
-  const end = PA_SAY_STREAMING_STRING_BUDGET;
-  return (raw.charCodeAt(end - 1) & 0xfc00) === 0xd800
-    ? raw.slice(0, end - 1)
-    : raw.slice(0, end);
-}
-
 function readBoundedPaSayInput(inputField: unknown): unknown {
   if (inputField == null) return inputField;
   type BuildFrame =
@@ -804,7 +805,9 @@ function readBoundedPaSayInput(inputField: unknown): unknown {
       if (frame.assign) frame.assign.target[frame.assign.key] = val;
       continue;
     }
-    const current = frame.source;
+    const current = isText(frame.source)
+      ? frame.source.toString()
+      : frame.source;
     if (current == null) {
       if (frame.assign) frame.assign.target[frame.assign.key] = current;
       continue;
@@ -812,7 +815,7 @@ function readBoundedPaSayInput(inputField: unknown): unknown {
     if (!isContainer(current) && typeof current === 'string') {
       if (frame.assign) {
         frame.assign.target[frame.assign.key] =
-          boundStreamingJsonString(current);
+          parseStreamingPaSayInput(current) ?? true;
       }
       continue;
     }
@@ -823,7 +826,9 @@ function readBoundedPaSayInput(inputField: unknown): unknown {
       const raw = plain(current);
       if (frame.assign) {
         frame.assign.target[frame.assign.key] =
-          typeof raw === 'string' ? boundStreamingJsonString(raw) : true;
+          typeof raw === 'string'
+            ? (parseStreamingPaSayInput(raw) ?? true)
+            : true;
       }
       continue;
     }
@@ -1023,8 +1028,9 @@ function readBoundedPaDelegationRow(
 
 function readBoundedPaDelegationOutput(outputField: unknown): unknown {
   if (outputField == null) return outputField;
-  if (!isContainer(outputField) && typeof outputField === 'string') {
-    const trimmed = outputField.trim();
+  const resolved = isText(outputField) ? outputField.toString() : outputField;
+  if (!isContainer(resolved) && typeof resolved === 'string') {
+    const trimmed = resolved.trim();
     if (trimmed.startsWith('{')) {
       try {
         const parsed = JSON.parse(trimmed);
@@ -1036,16 +1042,16 @@ function readBoundedPaDelegationOutput(outputField: unknown): unknown {
     return true;
   }
   if (
-    !isMap(outputField) &&
-    (typeof outputField !== 'object' || Array.isArray(outputField))
+    !isMap(resolved) &&
+    (typeof resolved !== 'object' || Array.isArray(resolved))
   ) {
-    const raw = plain(outputField);
+    const raw = plain(resolved);
     if (typeof raw === 'string') return readBoundedPaDelegationOutput(raw);
     return true;
   }
-  const base = readBoundedPaDelegationRow(outputField) ?? {};
+  const base = readBoundedPaDelegationRow(resolved) ?? {};
   for (const listKey of ['items', 'results', 'sessions', 'targets'] as const) {
-    const listField = readFieldProp(outputField, listKey);
+    const listField = readFieldProp(resolved, listKey);
     if (isList(listField)) {
       const rows: Record<string, unknown>[] = [];
       for (let i = 0; i < listField.length; i += 1) {
@@ -1094,8 +1100,9 @@ function readBoundedPaDelegationInputObject(
 
 function readBoundedPaDelegationInput(inputField: unknown): unknown {
   if (inputField == null) return inputField;
-  if (!isContainer(inputField) && typeof inputField === 'string') {
-    const trimmed = inputField.trim();
+  const resolved = isText(inputField) ? inputField.toString() : inputField;
+  if (!isContainer(resolved) && typeof resolved === 'string') {
+    const trimmed = resolved.trim();
     if (trimmed.startsWith('{')) {
       try {
         return readBoundedPaDelegationInput(JSON.parse(trimmed));
@@ -1106,24 +1113,26 @@ function readBoundedPaDelegationInput(inputField: unknown): unknown {
     return true;
   }
   if (
-    !isMap(inputField) &&
-    (typeof inputField !== 'object' || Array.isArray(inputField))
+    !isMap(resolved) &&
+    (typeof resolved !== 'object' || Array.isArray(resolved))
   ) {
-    const raw = plain(inputField);
+    const raw = plain(resolved);
     if (typeof raw === 'string') return readBoundedPaDelegationInput(raw);
     return true;
   }
-  const server = plain(readFieldProp(inputField, 'server'));
-  const tool = plain(readFieldProp(inputField, 'tool'));
+  const server = plain(readFieldProp(resolved, 'server'));
+  const tool = plain(readFieldProp(resolved, 'tool'));
   if (typeof server === 'string' && typeof tool === 'string') {
-    const argsField = readFieldProp(inputField, 'arguments');
+    const argsField = readFieldProp(resolved, 'arguments');
     let boundedArgs: unknown;
     if (argsField !== undefined) {
-      const argsPlain = isContainer(argsField)
-        ? isMap(argsField)
-          ? undefined
-          : plain(argsField)
-        : argsField;
+      const argsPlain = isText(argsField)
+        ? argsField.toString()
+        : isContainer(argsField)
+          ? isMap(argsField)
+            ? undefined
+            : plain(argsField)
+          : argsField;
       if (typeof argsPlain === 'string') {
         const trimmed = argsPlain.trim();
         if (trimmed.startsWith('{')) {
@@ -1145,7 +1154,7 @@ function readBoundedPaDelegationInput(inputField: unknown): unknown {
       ...(boundedArgs !== undefined ? { arguments: boundedArgs } : {}),
     };
   }
-  return readBoundedPaDelegationInputObject(inputField) ?? true;
+  return readBoundedPaDelegationInputObject(resolved) ?? true;
 }
 
 function isCodexLodyPaInput(rawInput: unknown): {
@@ -1439,8 +1448,32 @@ function lightItem(item: unknown): any {
   }
   return value;
 }
-const itemRevKey = (entryId: string, itemId: string) =>
-  JSON.stringify(['item', entryId, itemId]);
+export function decodeSubagentChildItemId(
+  itemId: string,
+): [string, string] | null {
+  if (!itemId.startsWith('[')) return null;
+  try {
+    const parsed = JSON.parse(itemId);
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 2 &&
+      typeof parsed[0] === 'string' &&
+      typeof parsed[1] === 'string'
+    ) {
+      return [parsed[0], parsed[1]];
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+const itemRevKey = (entryId: string, itemId: string) => {
+  const sub = decodeSubagentChildItemId(itemId);
+  return sub
+    ? JSON.stringify(['subitem', entryId, sub[0], sub[1]])
+    : JSON.stringify(['item', entryId, itemId]);
+};
 const entryRevKey = (entryId: string) => JSON.stringify(['entry', entryId]);
 const queueRevKey = (queuedId: string) => JSON.stringify(['queue', queuedId]);
 
@@ -1492,6 +1525,35 @@ export function identityAt(list: LoroList, index: number) {
   return id ? `${id.peer}:${id.counter}` : `idx:${index}`;
 }
 
+export function entryFallbackIdentity(
+  history: LoroList | undefined,
+  position: number,
+): string {
+  if (!history) return `idx:${position}`;
+  const container = history.get(position);
+  return isMap(container) ? identityAt(history, position) : `idx:${position}`;
+}
+
+export function itemFallbackIdentity(
+  history: LoroList | undefined,
+  entryIndex: number,
+  rawEntryId: string,
+  itemsContainer: unknown,
+  itemIndex: number,
+): string {
+  if (!history) return `idx:${rawEntryId}:${itemIndex}`;
+  if (
+    isList(itemsContainer) &&
+    typeof (itemsContainer as LoroList).getIdAt === 'function' &&
+    itemIndex >= 0 &&
+    itemIndex < itemsContainer.length &&
+    isMap((itemsContainer as LoroList).get(itemIndex))
+  ) {
+    return identityAt(itemsContainer as LoroList, itemIndex);
+  }
+  return `idx:${entryIndex}:${itemIndex}`;
+}
+
 export function uniqueEntryId(
   seen: Set<string>,
   rawId: unknown,
@@ -1519,9 +1581,13 @@ export function uniqueItemId(
   candidate: string,
   fallbackIdentity: string,
   index: number,
+  options?: { allowSubagentEncodedShape?: boolean },
 ): string {
   const base = candidate.length > 0 ? candidate : fallbackIdentity;
-  if (!seen.has(base)) {
+  const reservedTopLevel =
+    options?.allowSubagentEncodedShape !== true &&
+    decodeSubagentChildItemId(base) !== null;
+  if (!reservedTopLevel && !seen.has(base)) {
     seen.add(base);
     return base;
   }
@@ -1681,6 +1747,8 @@ function summarizeItem(
   detailEntryKey?: string,
   parentDetailKey?: string,
   usePayloadDetailDigest = false,
+  precomputedDetailDigest?: string,
+  backingContainer?: unknown,
 ) {
   const type = String(raw?.type ?? 'unknown');
   const rawToolCallId =
@@ -2100,16 +2168,15 @@ function summarizeItem(
         ? raw.toolName.trim()
         : undefined;
     const recordedAtMs =
-      typeof raw.recordedAtMs === 'number' &&
-      Number.isFinite(raw.recordedAtMs) &&
-      raw.recordedAtMs > 0
+      typeof raw.recordedAtMs === 'number' && Number.isFinite(raw.recordedAtMs)
         ? raw.recordedAtMs
         : undefined;
     const isPaSay = !parentItemId && isPaSayToolItem(raw);
     const paSay =
       isPaSay && !permissionBlocked && raw.status !== 'failed'
-        ? (extractPaSayFromToolItem(raw, 0, { includeRecordedAt: false }) ??
-          undefined)
+        ? (extractPaSayFromToolItem(raw, undefined, {
+            includeRecordedAt: false,
+          }) ?? undefined)
         : undefined;
     const paDelegationCards =
       !parentItemId && !isPaSay && !permissionBlocked
@@ -2139,14 +2206,8 @@ function summarizeItem(
       permission,
     } as ItemSummary;
     const detailFingerprint = usePayloadDetailDigest
-      ? JSON.stringify({
-          content: lightContent(raw.content),
-          roostDetail: hashRoostDetailPayload(
-            raw.rawInput,
-            raw.rawOutput,
-            raw._meta,
-          ),
-        })
+      ? (precomputedDetailDigest ??
+        hashDetailPayload(raw.content, raw.rawInput, raw.rawOutput, raw._meta))
       : JSON.stringify({
           content: lightContent(raw.content),
           detailVersion:
@@ -2196,6 +2257,13 @@ function summarizeItem(
   }
 
   if (type === 'subagent_task') {
+    const rawBackingRun = isMap(backingContainer)
+      ? backingContainer.get('run')
+      : undefined;
+    const rawBackingItems = readField(rawBackingRun, 'items');
+    const backingRunItems = isLoroList(rawBackingItems)
+      ? rawBackingItems
+      : undefined;
     const fullRun = summarizeRun(
       projection,
       raw.run,
@@ -2205,6 +2273,7 @@ function summarizeItem(
       detailEntryKey,
       identity,
       usePayloadDetailDigest,
+      backingRunItems,
     );
     const summary: ItemSummary = {
       itemId,
@@ -2256,6 +2325,7 @@ function summarizeRun(
   detailEntryKey?: string,
   parentDetailKey?: string,
   usePayloadDetailDigest = false,
+  backingRunItems?: LoroList,
 ): SubagentRunSummary | undefined {
   if (!run || typeof run !== 'object' || !Array.isArray(run.items)) return;
   const snapshot = run.snapshot ?? {};
@@ -2279,7 +2349,27 @@ function summarizeRun(
       childRawCallId ?? childIdentity,
       childIdentity,
       index,
+      { allowSubagentEncodedShape: true },
     );
+    const backingChild =
+      backingRunItems && index < backingRunItems.length
+        ? backingRunItems.get(index)
+        : undefined;
+    const childIsLoroMap =
+      !usePayloadDetailDigest &&
+      backingRunItems !== undefined &&
+      isLoroMap(backingChild);
+    const childDigest =
+      !childIsLoroMap &&
+      backingChild !== undefined &&
+      item?.type === 'tool_call'
+        ? hashDetailPayload(
+            (backingChild as any)?.content,
+            (backingChild as any)?.rawInput,
+            (backingChild as any)?.rawOutput,
+            (backingChild as any)?._meta,
+          )
+        : undefined;
     runItems.push(
       summarizeItem(
         projection,
@@ -2289,9 +2379,11 @@ function summarizeRun(
         parentItemId,
         undefined,
         projectedChildId,
-        detailEntryKey,
-        parentDetailKey,
-        usePayloadDetailDigest,
+        childIsLoroMap ? detailEntryKey : undefined,
+        childIsLoroMap ? parentDetailKey : undefined,
+        !childIsLoroMap,
+        childDigest,
+        backingChild,
       ),
     );
   }
@@ -2329,7 +2421,7 @@ function resolveSubagentRunKeysFromDoc(
   const seenEntryIds = new Set<string>();
   for (let i = 0; i < history.length; i += 1) {
     const entry = history.get(i);
-    const entryIdentity = identityAt(history, i);
+    const entryIdentity = entryFallbackIdentity(history, i);
     const rawId = isLoroMap(entry)
       ? readScalar(entry.get('id'))
       : (entry as any)?.id;
@@ -2340,18 +2432,26 @@ function resolveSubagentRunKeysFromDoc(
       i,
     );
     if (resolvedEntryId !== entryId) continue;
+    const rawEntryId = String(rawId ?? entryIdentity);
     const items = isLoroMap(entry) ? entry.get('items') : (entry as any)?.items;
     if (isLoroList(items)) {
       const seenItemIds = new Set<string>();
       for (let j = 0; j < items.length; j += 1) {
         const child = items.get(j);
-        const childIdentity = identityAt(items, j);
-        const childType = isLoroMap(child)
+        const childIsLoroMap = isLoroMap(child);
+        const childIdentity = itemFallbackIdentity(
+          history,
+          i,
+          rawEntryId,
+          items,
+          j,
+        );
+        const childType = childIsLoroMap
           ? readString(child.get('type'))
           : (child as any)?.type;
         const callId =
           childType === 'tool_call'
-            ? isLoroMap(child)
+            ? childIsLoroMap
               ? readString(child.get('toolCallId'))
               : (child as any)?.toolCallId
             : undefined;
@@ -2364,11 +2464,15 @@ function resolveSubagentRunKeysFromDoc(
           j,
         );
         if (resolvedItemId === itemId) {
-          return {
-            detailEntryKey: entryIdentity,
-            parentDetailKey: childIdentity,
-            usePayloadDetailDigest: false,
-          };
+          return childIsLoroMap
+            ? {
+                detailEntryKey: entryIdentity,
+                parentDetailKey: childIdentity,
+                usePayloadDetailDigest: false,
+              }
+            : {
+                usePayloadDetailDigest: true,
+              };
         }
       }
     } else if (Array.isArray(items)) {
@@ -2390,14 +2494,14 @@ function resolveSubagentRunKeysFromDoc(
         );
         if (resolvedItemId === itemId) {
           return {
-            detailEntryKey: entryIdentity,
-            parentDetailKey: childIdentity,
-            usePayloadDetailDigest: false,
+            usePayloadDetailDigest: true,
           };
         }
       }
     }
-    return { detailEntryKey: entryIdentity, usePayloadDetailDigest: false };
+    return isLoroMap(entry)
+      ? { detailEntryKey: entryIdentity, usePayloadDetailDigest: false }
+      : { usePayloadDetailDigest: true };
   }
   return { usePayloadDetailDigest: !isContainer(item) };
 }
@@ -2421,15 +2525,22 @@ export function subagentRun(
     options ?? resolveSubagentRunKeysFromDoc(doc, entryId, itemId, item);
   const usePayloadDetailDigest = resolved.usePayloadDetailDigest === true;
   const rawRun = item.get('run');
+  const rawBackingItems = readField(rawRun, 'items');
+  const backingRunItems = isLoroList(rawBackingItems)
+    ? rawBackingItems
+    : undefined;
   return summarizeRun(
     projectionFor(doc),
-    usePayloadDetailDigest ? rawRun : lightRun(rawRun),
+    usePayloadDetailDigest || !backingRunItems
+      ? plain(rawRun)
+      : lightRun(rawRun),
     entryId,
     itemId,
     readScalar(item.get('taskId')),
     resolved.detailEntryKey,
     resolved.parentDetailKey,
     usePayloadDetailDigest,
+    backingRunItems,
   );
 }
 
@@ -2451,6 +2562,28 @@ function isPaInlineSurfaceToolItem(item: ToolCallItemSummary): boolean {
   return false;
 }
 
+function mergePaDelegationCard(
+  prev: PaDelegationCardSummary,
+  next: PaDelegationCardSummary,
+): PaDelegationCardSummary {
+  const rank = (status: PaDelegationCardSummary['status']): number =>
+    status === 'succeeded' ? 3 : status === 'failed' ? 2 : 1;
+  const preferNext = rank(next.status) >= rank(prev.status);
+  const primary = preferNext ? next : prev;
+  const secondary = preferNext ? prev : next;
+  const operationId = primary.operationId ?? secondary.operationId;
+  const title = primary.title ?? secondary.title;
+  const detail = primary.detail ?? secondary.detail;
+  return {
+    kind: primary.kind,
+    sessionId: primary.sessionId,
+    ...(operationId ? { operationId } : {}),
+    ...(title ? { title } : {}),
+    status: primary.status,
+    ...(detail ? { detail } : {}),
+  };
+}
+
 function reconcileAssistantPaSayItems(
   items: ItemSummary[],
   entryTiming?: EntryTiming,
@@ -2461,7 +2594,7 @@ function reconcileAssistantPaSayItems(
   const blockedRawIds = new Set<string>();
   const delegationGroupCounts = new Map<string, number>();
   const rawIdHasCompletedDelegation = new Set<string>();
-  const rawIdLatestFailed = new Map<string, boolean>();
+  const rawIdHasFailedCopy = new Set<string>();
 
   for (const item of items) {
     if (!isToolCallItemSummary(item)) continue;
@@ -2486,9 +2619,7 @@ function reconcileAssistantPaSayItems(
       }
     }
     if (item.status === 'failed') {
-      rawIdLatestFailed.set(rawId, true);
-    } else if (item.status === 'completed' && item.paDelegationCards?.length) {
-      rawIdLatestFailed.set(rawId, false);
+      rawIdHasFailedCopy.add(rawId);
     }
   }
 
@@ -2499,9 +2630,8 @@ function reconcileAssistantPaSayItems(
       break;
     }
   }
-  const hasFailedDelegationGroup = [...rawIdLatestFailed.entries()].some(
-    ([rawId, failed]) =>
-      failed &&
+  const hasFailedDelegationGroup = [...rawIdHasFailedCopy].some(
+    (rawId) =>
       !rawIdHasCompletedDelegation.has(rawId) &&
       (delegationGroupCounts.get(rawId) ?? 0) > 0,
   );
@@ -2522,9 +2652,10 @@ function reconcileAssistantPaSayItems(
     hasFailedDelegationGroup
   ) {
     // Merge / suppress `paDelegationCards` per raw tool group:
-    // - Blocked (`pending` / `rejected` / `withdrawn`) or failed-without-completion groups emit 0 cards.
+    // - Blocked (`pending` / `rejected` / `withdrawn`) groups emit 0 cards.
     // - Allowed multi-copy groups merge unique `(operationId, sessionId)` cards onto the first copy
-    //   (preferring later/completed card attributes) and strip duplicate secondary copies.
+    //   using finality priority (`succeeded` > `failed` > `running`) while preserving completed
+    //   detail/title, and transition running cards to `failed` if a sibling copy failed without completion.
     const mergedCardsByRawId = new Map<string, PaDelegationCardSummary[]>();
     const ownerIdxByRawId = new Map<string, number>();
     for (let idx = 0; idx < workingItems.length; idx += 1) {
@@ -2533,11 +2664,7 @@ function reconcileAssistantPaSayItems(
         continue;
       }
       const rawId = internalItemMeta.get(item)?.rawToolCallId ?? item.itemId;
-      if (
-        blockedRawIds.has(rawId) ||
-        (rawIdLatestFailed.get(rawId) === true &&
-          !rawIdHasCompletedDelegation.has(rawId))
-      ) {
+      if (blockedRawIds.has(rawId)) {
         continue;
       }
       if (!ownerIdxByRawId.has(rawId)) {
@@ -2550,14 +2677,21 @@ function reconcileAssistantPaSayItems(
         byKey.set(`${c.operationId ?? ''}\0${c.sessionId}`, cIdx);
       }
       const nextCards = [...existing];
-      for (const card of item.paDelegationCards) {
+      const promoteRunningToFailed =
+        rawIdHasFailedCopy.has(rawId) &&
+        !rawIdHasCompletedDelegation.has(rawId);
+      for (const rawCard of item.paDelegationCards) {
+        const card =
+          promoteRunningToFailed && rawCard.status === 'running'
+            ? { ...rawCard, status: 'failed' as const }
+            : rawCard;
         const key = `${card.operationId ?? ''}\0${card.sessionId}`;
         const prevPos = byKey.get(key);
         if (prevPos === undefined) {
           byKey.set(key, nextCards.length);
           nextCards.push(card);
         } else {
-          nextCards[prevPos] = card;
+          nextCards[prevPos] = mergePaDelegationCard(nextCards[prevPos]!, card);
         }
       }
       mergedCardsByRawId.set(rawId, nextCards);
@@ -2648,7 +2782,9 @@ function reconcileAssistantPaSayItems(
     if (item.paSay) {
       const candidateMs = item.paSay.timestampMs;
       const atMs =
-        candidateMs > 0 ? Math.max(candidateMs, monotonicMs) : monotonicMs;
+        typeof candidateMs === 'number' && Number.isFinite(candidateMs)
+          ? Math.max(candidateMs, monotonicMs)
+          : monotonicMs;
       monotonicMs = atMs;
       if (atMs === item.paSay.timestampMs) return item;
       timestampsAdjusted = true;
@@ -2660,7 +2796,7 @@ function reconcileAssistantPaSayItems(
     if (
       isPaInlineSurfaceToolItem(item) &&
       typeof item.recordedAtMs === 'number' &&
-      item.recordedAtMs > 0
+      Number.isFinite(item.recordedAtMs)
     ) {
       monotonicMs = Math.max(monotonicMs, item.recordedAtMs);
     }
@@ -2678,31 +2814,27 @@ function summarizeEntry(
   pendingOutcomes?: ReadonlyMap<string, unknown>,
   resolvedEntryId?: string,
 ) {
-  const entryIdentity = history ? identityAt(history, index) : undefined;
-  const usePayloadDetailDigest = history === undefined;
+  const container = history?.get(index);
+  const entryIsLoroMap = isLoroMap(container);
+  const entryIdentity = history
+    ? entryFallbackIdentity(history, index)
+    : undefined;
   const rawEntryId = String(entry?.id ?? entryIdentity ?? `idx:${index}`);
   const id = resolvedEntryId ?? rawEntryId;
-  const fallbackItemId = (itemIndex: number) => {
-    if (history) return `idx:${index}:${itemIndex}`;
-    return `idx:${rawEntryId}:${itemIndex}`;
-  };
-  const container = history?.get(index) as LoroMap | undefined;
-  const items =
-    container && typeof (container as any).get === 'function'
-      ? ((container as any).get('items') as LoroList | undefined)
-      : undefined;
+  const items = entryIsLoroMap ? container.get('items') : undefined;
   const rawItems = Array.isArray(entry?.items) ? entry.items : [];
-  const useLoroIdentity =
-    rawItems.length > 0 && items && typeof items.getIdAt === 'function';
   if (pendingOutcomes?.size && Array.isArray(entry?.items)) {
     const pendingSeenIds = new Set<string>();
     entry = {
       ...entry,
       items: entry.items.map((item: any, i: number) => {
-        const identity =
-          useLoroIdentity && i < rawItems.length
-            ? identityAt(items!, i)
-            : fallbackItemId(i);
+        const identity = itemFallbackIdentity(
+          history,
+          index,
+          rawEntryId,
+          items,
+          i,
+        );
         const rawCallId =
           item?.type === 'tool_call' &&
           typeof item.toolCallId === 'string' &&
@@ -2741,10 +2873,15 @@ function summarizeEntry(
   );
   const seenItemIds = new Set<string>();
   const summarizedItems: ItemSummary[] = list.map((item: any, i: number) => {
-    const identity =
-      useLoroIdentity && i < rawItems.length
-        ? identityAt(items!, i)
-        : fallbackItemId(i);
+    const identity = itemFallbackIdentity(history, index, rawEntryId, items, i);
+    const backingChild =
+      entryIsLoroMap &&
+      isLoroList(items) &&
+      i < rawItems.length &&
+      i < items.length
+        ? items.get(i)
+        : undefined;
+    const backingChildIsLoroMap = isLoroMap(backingChild);
     const rawCallId =
       item?.type === 'tool_call' &&
       typeof item.toolCallId === 'string' &&
@@ -2767,9 +2904,11 @@ function summarizeEntry(
       undefined,
       entryTiming,
       projectedItemId,
-      entryIdentity,
+      backingChildIsLoroMap ? entryIdentity : undefined,
       undefined,
-      usePayloadDetailDigest,
+      !backingChildIsLoroMap,
+      undefined,
+      backingChild,
     );
   });
   const fileDiffs = (Array.isArray(entry?.fileDiff) ? entry.fileDiff : [])
@@ -3087,6 +3226,7 @@ function summarizeLoroSubagentTask(
           : childIdentity,
         childIdentity,
         childIndex,
+        { allowSubagentEncodedShape: true },
       );
       childSummaries.push(
         summarizeLoroItem(
@@ -3129,6 +3269,7 @@ function summarizeLoroSubagentTask(
         childRawCallId ?? childIdentity,
         childIdentity,
         childIndex,
+        { allowSubagentEncodedShape: true },
       );
       childSummaries.push(
         summarizeItem(
@@ -3139,9 +3280,9 @@ function summarizeLoroSubagentTask(
           itemId,
           undefined,
           projectedChildId,
-          detailEntryKey,
-          identity,
-          false,
+          undefined,
+          undefined,
+          true,
         ),
       );
     }
@@ -3312,7 +3453,22 @@ function summarizeLoroItem(
   }
 
   let rawItemId = identity;
-  const plainItem = lightItem(rawItem) as any;
+  const rawObj =
+    rawItem && typeof rawItem === 'object' && !Array.isArray(rawItem)
+      ? (rawItem as Record<string, unknown>)
+      : undefined;
+  const precomputedDetailDigest =
+    rawObj?.type === 'tool_call'
+      ? hashDetailPayload(
+          rawObj.content,
+          rawObj.rawInput,
+          rawObj.rawOutput,
+          rawObj._meta,
+        )
+      : undefined;
+  const plainItem = (
+    rawObj?.type === 'subagent_task' ? rawObj : lightItem(rawItem)
+  ) as any;
   if (
     plainItem?.type === 'tool_call' &&
     typeof plainItem.toolCallId === 'string' &&
@@ -3347,9 +3503,10 @@ function summarizeLoroItem(
     parentItemId,
     entryTiming,
     effectiveItemId,
-    detailEntryKey,
-    parentDetailKey,
-    false,
+    undefined,
+    undefined,
+    true,
+    precomputedDetailDigest,
   );
 }
 
@@ -3448,7 +3605,13 @@ function summarizeLoroEntry(
   if (isLoroList(itemsContainer)) {
     for (let i = 0; i < itemsContainer.length; i += 1) {
       const child = itemsContainer.get(i);
-      const identity = identityAt(itemsContainer, i);
+      const identity = itemFallbackIdentity(
+        history,
+        entryIndex,
+        rawEntryId,
+        itemsContainer,
+        i,
+      );
       const childType = isLoroMap(child)
         ? readString(child.get('type'))
         : (child as any)?.type;
@@ -3839,7 +4002,7 @@ function project(
         seenEntryIds,
         entry?.id,
         history && !historyOverride
-          ? identityAt(history, position)
+          ? entryFallbackIdentity(history, position)
           : `idx:${position}`,
         position,
       ),
@@ -3885,7 +4048,7 @@ function project(
         uniqueEntryId(
           seenEntryIds,
           rawId,
-          identityAt(history!, position),
+          entryFallbackIdentity(history!, position),
           position,
         ),
       );

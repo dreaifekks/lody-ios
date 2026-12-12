@@ -79,7 +79,7 @@ export type PaReplyTo = {
 export type PaSaySummary = {
   spokeId: string;
   parts: string[];
-  timestampMs: number;
+  timestampMs?: number;
   streaming: boolean;
   authoritative?: boolean;
   interactive?: boolean;
@@ -146,17 +146,86 @@ export function isCodePointLengthAtMost(str: string, max: number): boolean {
   return true;
 }
 
+export function sanitizeWellFormedUtf16(str: string): string {
+  const units = str.length;
+  for (let i = 0; i < units; i += 1) {
+    const code = str.charCodeAt(i);
+    if ((code & 0xf800) !== 0xd800) continue;
+    if (
+      (code & 0xfc00) === 0xd800 &&
+      i + 1 < units &&
+      (str.charCodeAt(i + 1) & 0xfc00) === 0xdc00
+    ) {
+      i += 1;
+      continue;
+    }
+    let out = str.slice(0, i);
+    for (let j = i; j < units; j += 1) {
+      const c = str.charCodeAt(j);
+      if (
+        (c & 0xfc00) === 0xd800 &&
+        j + 1 < units &&
+        (str.charCodeAt(j + 1) & 0xfc00) === 0xdc00
+      ) {
+        out += str.slice(j, j + 2);
+        j += 1;
+      } else if ((c & 0xf800) === 0xd800) {
+        out += '\ufffd';
+      } else {
+        out += str[j]!;
+      }
+    }
+    return out;
+  }
+  return str;
+}
+
+export function sliceUtf16PrefixWellFormed(
+  str: string,
+  maxUnits: number,
+): string {
+  if (maxUnits <= 0 || str.length === 0) return '';
+  let end = Math.min(str.length, maxUnits);
+  if (
+    end > 0 &&
+    end < str.length &&
+    (str.charCodeAt(end - 1) & 0xfc00) === 0xd800 &&
+    (str.charCodeAt(end) & 0xfc00) === 0xdc00
+  ) {
+    end -= 1;
+  }
+  return sanitizeWellFormedUtf16(str.slice(0, end));
+}
+
+export function sliceUtf16SuffixWellFormed(
+  str: string,
+  maxUnits: number,
+): string {
+  if (maxUnits <= 0 || str.length === 0) return '';
+  let start = Math.max(0, str.length - maxUnits);
+  if (
+    start > 0 &&
+    start < str.length &&
+    (str.charCodeAt(start) & 0xfc00) === 0xdc00 &&
+    (str.charCodeAt(start - 1) & 0xfc00) === 0xd800
+  ) {
+    start += 1;
+  }
+  return sanitizeWellFormedUtf16(str.slice(start));
+}
+
 export function sliceCodePoints(str: string, maxCodePoints: number): string {
   if (maxCodePoints <= 0) return '';
-  const units = str.length;
-  if (units <= maxCodePoints) return str;
+  const clean = sanitizeWellFormedUtf16(str);
+  const units = clean.length;
+  if (units <= maxCodePoints) return clean;
   let count = 0;
   let i = 0;
   while (i < units && count < maxCodePoints) {
     if (
       i + 1 < units &&
-      (str.charCodeAt(i) & 0xfc00) === 0xd800 &&
-      (str.charCodeAt(i + 1) & 0xfc00) === 0xdc00
+      (clean.charCodeAt(i) & 0xfc00) === 0xd800 &&
+      (clean.charCodeAt(i + 1) & 0xfc00) === 0xdc00
     ) {
       i += 2;
     } else {
@@ -164,7 +233,7 @@ export function sliceCodePoints(str: string, maxCodePoints: number): string {
     }
     count += 1;
   }
-  return i >= units ? str : str.slice(0, i);
+  return i >= units ? clean : clean.slice(0, i);
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -193,12 +262,8 @@ export function normalizePaQuickReactions(value: unknown): string[] {
   const deduped: string[] = [];
   for (const item of value) {
     if (typeof item !== 'string') continue;
-    const trimmed = item.trim();
-    if (
-      !trimmed ||
-      !isCodePointLengthAtMost(trimmed, 16) ||
-      deduped.includes(trimmed)
-    ) {
+    const trimmed = sanitizeWellFormedUtf16(item.trim());
+    if (!trimmed || trimmed.length > 16 || deduped.includes(trimmed)) {
       continue;
     }
     deduped.push(trimmed);
@@ -257,13 +322,14 @@ export function normalizeWorkspaceHebi8PaSetting(
     : 'telegram';
 
   const rawDisplayName = nonEmptyString(record.displayName);
-  const displayName = rawDisplayName
-    ? sliceCodePoints(rawDisplayName, 48)
-    : HEBI8_PA_TITLE;
+  const slicedDisplayName = rawDisplayName
+    ? sliceUtf16PrefixWellFormed(rawDisplayName, 48).trim()
+    : '';
+  const displayName = slicedDisplayName || HEBI8_PA_TITLE;
 
   const avatar =
     typeof record.avatar === 'string'
-      ? sliceCodePoints(record.avatar.trim(), 512)
+      ? sliceUtf16PrefixWellFormed(record.avatar.trim(), 512)
       : '';
 
   let reactionWakeMode: PaReactionWakeMode = 'silent';
@@ -368,7 +434,7 @@ export function paSayPartTargetId(spokeId: string, partIdx: number): string {
 }
 
 export function provisionalPaSaySpokeId(toolCallId: string): string {
-  const tail = toolCallId.slice(-8);
+  const tail = sliceUtf16SuffixWellFormed(toolCallId, 8);
   return `say_${tail || 'fallback'}`;
 }
 
@@ -1253,7 +1319,10 @@ export function parseStreamingPaSayInput(
     if (typeof record.arguments === 'string' || asRecord(record.arguments)) {
       stack.push({ kind: 'visit', value: record.arguments });
     }
-    if (typeof record.argumentsJson === 'string') {
+    if (
+      typeof record.argumentsJson === 'string' ||
+      asRecord(record.argumentsJson)
+    ) {
       stack.push({ kind: 'visit', value: record.argumentsJson });
     }
   }
@@ -1264,16 +1333,21 @@ export function parseStreamingPaSayParts(rawInput: unknown): string[] {
   return parseStreamingPaSayInput(rawInput)?.parts ?? [];
 }
 
-function parseIsoStringTimestampMs(value: unknown): number | undefined {
+function normalizePaSayTimestampString(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
-  if (!trimmed || !isCodePointLengthAtMost(trimmed, 64)) return undefined;
-  const parsed = Date.parse(trimmed);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+  if (!trimmed || trimmed.length > 64) return undefined;
+  return trimmed;
+}
+
+function parseTimestampStringMs(value: string | undefined): number | undefined {
+  if (!value) return undefined;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
 }
 
 function parseRecordedAtMs(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) && value > 0
+  return typeof value === 'number' && Number.isFinite(value)
     ? value
     : undefined;
 }
@@ -1282,8 +1356,8 @@ export function pickEarlierPaSayTimestampMs(
   a: number | undefined,
   b: number | undefined,
 ): number | undefined {
-  const aValid = typeof a === 'number' && Number.isFinite(a) && a > 0;
-  const bValid = typeof b === 'number' && Number.isFinite(b) && b > 0;
+  const aValid = typeof a === 'number' && Number.isFinite(a);
+  const bValid = typeof b === 'number' && Number.isFinite(b);
   if (aValid && bValid) return Math.min(a, b);
   if (aValid) return a;
   if (bValid) return b;
@@ -1293,6 +1367,7 @@ export function pickEarlierPaSayTimestampMs(
 type ParsedAuthoritativePaSayPayload = {
   spokeId: string;
   parts: string[];
+  timestampStr?: string;
   timestampMs?: number;
   replyTo?: string;
   react?: string;
@@ -1342,10 +1417,12 @@ function parseAuthoritativePaSayPayload(
   ) {
     return null;
   }
-  const timestampMs = parseIsoStringTimestampMs(payload.timestamp);
+  const timestampStr = normalizePaSayTimestampString(payload.timestamp);
+  const timestampMs = parseTimestampStringMs(timestampStr);
   return {
     spokeId,
     parts,
+    ...(timestampStr !== undefined ? { timestampStr } : {}),
     ...(timestampMs !== undefined ? { timestampMs } : {}),
     ...(replyTo ? { replyTo } : {}),
     ...(react ? { react } : {}),
@@ -1361,10 +1438,13 @@ export function parseAuthoritativePaSayMeta(
   if (!candidate) return null;
   const parsed = parseAuthoritativePaSayPayload(candidate);
   if (!parsed) return null;
-  const timestampMs =
-    parseIsoStringTimestampMs(lody?.paSayTimestamp) ?? parsed.timestampMs;
+  const timestampStr =
+    normalizePaSayTimestampString(lody?.paSayTimestamp) ?? parsed.timestampStr;
+  const timestampMs = parseTimestampStringMs(timestampStr);
+  const { timestampStr: _prevStr, timestampMs: _prevMs, ...rest } = parsed;
   return {
-    ...parsed,
+    ...rest,
+    ...(timestampStr !== undefined ? { timestampStr } : {}),
     ...(timestampMs !== undefined ? { timestampMs } : {}),
   };
 }
@@ -1374,10 +1454,13 @@ function parseAuthoritativePaSayRecord(
 ): ParsedAuthoritativePaSayPayload | null {
   const parsed = parseAuthoritativePaSayPayload(record.paSay ?? record);
   if (!parsed) return null;
-  const timestampMs =
-    parseIsoStringTimestampMs(record.paSayTimestamp) ?? parsed.timestampMs;
+  const timestampStr =
+    normalizePaSayTimestampString(record.paSayTimestamp) ?? parsed.timestampStr;
+  const timestampMs = parseTimestampStringMs(timestampStr);
+  const { timestampStr: _prevStr, timestampMs: _prevMs, ...rest } = parsed;
   return {
-    ...parsed,
+    ...rest,
+    ...(timestampStr !== undefined ? { timestampStr } : {}),
     ...(timestampMs !== undefined ? { timestampMs } : {}),
   };
 }
@@ -1388,8 +1471,10 @@ export function extractPaSayFirstSeenTimestampMs(item: {
 }): number | undefined {
   const metaLody = asRecord(asRecord(item._meta)?.lody);
   const metaSay = parseAuthoritativePaSayMeta(item._meta);
-  const siblingMs =
-    metaSay?.timestampMs ?? parseIsoStringTimestampMs(metaLody?.paSayTimestamp);
+  const siblingStr =
+    metaSay?.timestampStr ??
+    normalizePaSayTimestampString(metaLody?.paSayTimestamp);
+  const siblingMs = parseTimestampStringMs(siblingStr);
   const recordedMs = parseRecordedAtMs(item.recordedAtMs);
   return pickEarlierPaSayTimestampMs(siblingMs, recordedMs);
 }
@@ -1408,7 +1493,7 @@ export function extractPaSayFromToolItem(
     rawOutput?: unknown;
     content?: unknown;
   },
-  fallbackTimestampMs: number,
+  fallbackTimestampMs?: number,
   options?: { includeRecordedAt?: boolean },
 ): PaSaySummary | null {
   if (item.status === 'failed') return null;
@@ -1429,9 +1514,12 @@ export function extractPaSayFromToolItem(
     ? parseRecordedAtMs(item.recordedAtMs)
     : undefined;
   const fromMeta = parseAuthoritativePaSayMeta(item._meta);
-  const siblingPayloadTimestampMs =
-    fromMeta?.timestampMs ??
-    parseIsoStringTimestampMs(metaLody?.paSayTimestamp);
+  const siblingPayloadTimestampStr =
+    fromMeta?.timestampStr ??
+    normalizePaSayTimestampString(metaLody?.paSayTimestamp);
+  const siblingPayloadTimestampMs = parseTimestampStringMs(
+    siblingPayloadTimestampStr,
+  );
   const siblingTimestampMs = pickEarlierPaSayTimestampMs(
     siblingPayloadTimestampMs,
     recordedAtMs,
@@ -1445,7 +1533,7 @@ export function extractPaSayFromToolItem(
     return {
       spokeId: fromMeta.spokeId,
       parts: fromMeta.parts,
-      timestampMs: resolvedTs,
+      ...(resolvedTs !== undefined ? { timestampMs: resolvedTs } : {}),
       streaming: false,
       authoritative: true,
       interactive: true,
@@ -1457,14 +1545,15 @@ export function extractPaSayFromToolItem(
 
   if (!isPaSayToolCallName(item)) {
     if (!fromMeta) return null;
+    const resolvedTs =
+      pickEarlierPaSayTimestampMs(fromMeta.timestampMs, siblingTimestampMs) ??
+      fallbackTimestampMs;
     return {
       spokeId: fromMeta.spokeId,
       parts: isCompleted
         ? fromMeta.parts
         : splitOversizedPaSayParts(fromMeta.parts),
-      timestampMs:
-        pickEarlierPaSayTimestampMs(fromMeta.timestampMs, siblingTimestampMs) ??
-        fallbackTimestampMs,
+      ...(resolvedTs !== undefined ? { timestampMs: resolvedTs } : {}),
       streaming,
       authoritative: false,
       interactive: isCompleted,
@@ -1486,7 +1575,7 @@ export function extractPaSayFromToolItem(
       return {
         spokeId: parsedOut.spokeId,
         parts: parsedOut.parts,
-        timestampMs: mergedTs,
+        ...(mergedTs !== undefined ? { timestampMs: mergedTs } : {}),
         streaming: false,
         authoritative: true,
         interactive: true,
@@ -1521,7 +1610,7 @@ export function extractPaSayFromToolItem(
               return {
                 spokeId: parsed.spokeId,
                 parts: parsed.parts,
-                timestampMs: mergedTs,
+                ...(mergedTs !== undefined ? { timestampMs: mergedTs } : {}),
                 streaming: false,
                 authoritative: true,
                 interactive: true,
@@ -1546,10 +1635,11 @@ export function extractPaSayFromToolItem(
       ? fromInput.parts
       : splitOversizedPaSayParts(fromInput.parts);
     if (parts.length > 0 || fromInput.react || fromInput.end === true) {
+      const resolvedTs = siblingTimestampMs ?? fallbackTimestampMs;
       return {
         spokeId: provisionalId,
         parts,
-        timestampMs: siblingTimestampMs ?? fallbackTimestampMs,
+        ...(resolvedTs !== undefined ? { timestampMs: resolvedTs } : {}),
         streaming,
         authoritative: false,
         interactive: isCompleted,
@@ -1561,12 +1651,13 @@ export function extractPaSayFromToolItem(
   }
 
   if (fromMeta) {
+    const resolvedTs = siblingTimestampMs ?? fallbackTimestampMs;
     return {
       spokeId: fromMeta.spokeId,
       parts: isCompleted
         ? fromMeta.parts
         : splitOversizedPaSayParts(fromMeta.parts),
-      timestampMs: siblingTimestampMs ?? fallbackTimestampMs,
+      ...(resolvedTs !== undefined ? { timestampMs: resolvedTs } : {}),
       streaming,
       authoritative: false,
       interactive: isCompleted,
@@ -1754,14 +1845,25 @@ export function reconcilePaSayToolItems(
   };
 
   const blockedRawIds = new Set<string>();
-  let hasAnyPaSay = false;
+  const paSayRawIds = new Set<string>();
+  const failedRawIds = new Set<string>();
+  const authoritativeRawIds = new Set<string>();
   for (const item of items) {
-    if (item.isPaSay) hasAnyPaSay = true;
+    const rawId = item.rawToolCallId ?? item.itemId;
+    if (item.isPaSay) {
+      paSayRawIds.add(rawId);
+      if (item.status !== 'failed' && item.paSay?.authoritative === true) {
+        authoritativeRawIds.add(rawId);
+      }
+    }
+    if (item.status === 'failed') {
+      failedRawIds.add(rawId);
+    }
     if (item.permissionBlocked === true || item.permissionPending === true) {
-      blockedRawIds.add(item.rawToolCallId ?? item.itemId);
+      blockedRawIds.add(rawId);
     }
   }
-  if (!hasAnyPaSay && blockedRawIds.size === 0) return null;
+  if (paSayRawIds.size === 0 && blockedRawIds.size === 0) return null;
 
   const extracted: ExtractedEntry[] = [];
   const seenRawIds = new Map<string, number>();
@@ -1771,8 +1873,8 @@ export function reconcilePaSayToolItems(
 
   for (let itemIndex = 0; itemIndex < items.length; itemIndex += 1) {
     const item = items[itemIndex]!;
-    if (!item.isPaSay) continue;
     const rawId = item.rawToolCallId ?? item.itemId;
+    if (!item.isPaSay && !paSayRawIds.has(rawId)) continue;
     if (blockedRawIds.has(rawId)) {
       emptyInProgressByRawId.delete(rawId);
       if (item.paSay !== undefined) {
@@ -1791,6 +1893,18 @@ export function reconcilePaSayToolItems(
           seenRawIds.delete(rawId);
         }
       }
+      if (item.paSay !== undefined) {
+        suppressedIndices.add(itemIndex);
+      }
+      continue;
+    }
+    if (!item.isPaSay) continue;
+    if (
+      failedRawIds.has(rawId) &&
+      !authoritativeRawIds.has(rawId) &&
+      item.paSay?.authoritative !== true
+    ) {
+      emptyInProgressByRawId.delete(rawId);
       if (item.paSay !== undefined) {
         suppressedIndices.add(itemIndex);
       }
@@ -1820,7 +1934,10 @@ export function reconcilePaSayToolItems(
     }
     emptyInProgressByRawId.delete(rawId);
     const payloadTs =
-      item.paSay.timestampMs > 0 ? item.paSay.timestampMs : undefined;
+      typeof item.paSay.timestampMs === 'number' &&
+      Number.isFinite(item.paSay.timestampMs)
+        ? item.paSay.timestampMs
+        : undefined;
     const authoritative = item.paSay.authoritative === true;
     const interactive =
       item.paSay.interactive ?? (authoritative || !isInProgress);
@@ -1855,6 +1972,7 @@ export function reconcilePaSayToolItems(
       );
       const mergedInteractive = prev.interactive || entry.interactive;
       suppressedIndices.add(entry.itemIndex);
+      const { timestampMs: _prevChosenTs, ...chosenRest } = chosen.say;
       extracted[existingRawIdx] = {
         ...chosen,
         itemIndex: prev.itemIndex,
@@ -1864,9 +1982,11 @@ export function reconcilePaSayToolItems(
         payloadTimestampMs: mergedPayloadTs,
         recordedAtMs: mergedRecordedMs,
         say: {
-          ...chosen.say,
+          ...chosenRest,
           interactive: mergedInteractive,
-          timestampMs: mergedPayloadTs ?? 0,
+          ...(mergedPayloadTs !== undefined
+            ? { timestampMs: mergedPayloadTs }
+            : {}),
         },
       };
     } else {
@@ -1917,6 +2037,7 @@ export function reconcilePaSayToolItems(
     if (logicalOrderIndex !== targetItemIndex) {
       orderRanks.set(targetItemIndex, logicalOrderIndex);
     }
+    const { timestampMs: _prevChosenSpokeTs, ...chosenSpokeRest } = chosen.say;
     bySpokeId[existingIdx] = {
       ...chosen,
       itemIndex: targetItemIndex,
@@ -1926,9 +2047,11 @@ export function reconcilePaSayToolItems(
       payloadTimestampMs: mergedPayloadTs,
       recordedAtMs: mergedRecordedMs,
       say: {
-        ...chosen.say,
+        ...chosenSpokeRest,
         interactive: mergedInteractive,
-        timestampMs: mergedPayloadTs ?? 0,
+        ...(mergedPayloadTs !== undefined
+          ? { timestampMs: mergedPayloadTs }
+          : {}),
       },
     };
   }
@@ -1946,11 +2069,22 @@ export function reconcilePaSayToolItems(
   const resolveSlotTimestampMs = (
     payloadTs: number | undefined,
     logicalSlotIndex: number,
-  ): number => {
+  ): number | undefined => {
     const slotRecordedMs = parseRecordedAtMs(
       items[logicalSlotIndex]?.recordedAtMs,
     );
-    return pickEarlierPaSayTimestampMs(payloadTs, slotRecordedMs) ?? 0;
+    return pickEarlierPaSayTimestampMs(payloadTs, slotRecordedMs);
+  };
+
+  const withResolvedTimestamp = (
+    base: PaSaySummary,
+    resolvedTs: number | undefined,
+  ): PaSaySummary => {
+    if (resolvedTs === base.timestampMs) return base;
+    const { timestampMs: _prev, ...rest } = base;
+    return resolvedTs !== undefined
+      ? { ...rest, timestampMs: resolvedTs }
+      : rest;
   };
 
   const applySyntheticMatch = (authIdx: number, matchIdx: number) => {
@@ -1973,13 +2107,22 @@ export function reconcilePaSayToolItems(
     if (logicalOrderIndex !== matched.itemIndex) {
       orderRanks.set(matched.itemIndex, logicalOrderIndex);
     }
-    overrides.set(matched.itemIndex, {
-      ...auth.say,
-      timestampMs: resolveSlotTimestampMs(mergedPayloadTs, logicalOrderIndex),
-      streaming: false,
-      authoritative: true,
-      interactive: true,
-    });
+    const resolvedTs = resolveSlotTimestampMs(
+      mergedPayloadTs,
+      logicalOrderIndex,
+    );
+    overrides.set(
+      matched.itemIndex,
+      withResolvedTimestamp(
+        {
+          ...auth.say,
+          streaming: false,
+          authoritative: true,
+          interactive: true,
+        },
+        resolvedTs,
+      ),
+    );
     overrides.set(auth.itemIndex, undefined);
   };
 
@@ -1996,13 +2139,22 @@ export function reconcilePaSayToolItems(
     if (logicalOrderIndex !== empty.itemIndex) {
       orderRanks.set(empty.itemIndex, logicalOrderIndex);
     }
-    overrides.set(empty.itemIndex, {
-      ...auth.say,
-      timestampMs: resolveSlotTimestampMs(mergedPayloadTs, logicalOrderIndex),
-      streaming: false,
-      authoritative: true,
-      interactive: true,
-    });
+    const resolvedTs = resolveSlotTimestampMs(
+      mergedPayloadTs,
+      logicalOrderIndex,
+    );
+    overrides.set(
+      empty.itemIndex,
+      withResolvedTimestamp(
+        {
+          ...auth.say,
+          streaming: false,
+          authoritative: true,
+          interactive: true,
+        },
+        resolvedTs,
+      ),
+    );
     overrides.set(auth.itemIndex, undefined);
   };
 
@@ -2129,10 +2281,7 @@ export function reconcilePaSayToolItems(
         entry.payloadTimestampMs,
         entry.logicalOrderIndex,
       );
-      const nextSay =
-        resolvedTs !== entry.say.timestampMs
-          ? { ...entry.say, timestampMs: resolvedTs }
-          : entry.say;
+      const nextSay = withResolvedTimestamp(entry.say, resolvedTs);
       if (nextSay !== items[entry.itemIndex]!.paSay) {
         overrides.set(entry.itemIndex, nextSay);
       }
@@ -2177,8 +2326,7 @@ export function extractPaDelegationCardsFromToolItem(item: {
       asRecord(item.rawInput.arguments) ??
       (typeof item.rawInput.arguments === 'string'
         ? parseJsonObjectString(item.rawInput.arguments)
-        : undefined) ??
-      inputRecord;
+        : undefined);
   } else if (typeof item.rawInput === 'string') {
     inputRecord = parseJsonObjectString(item.rawInput);
   }
@@ -2189,16 +2337,9 @@ export function extractPaDelegationCardsFromToolItem(item: {
     inputRecord?.prompt,
     inputRecord?.task,
   );
-  let fallbackTitle: string | undefined;
-  if (rawFallbackTitle) {
-    const sliced = rawFallbackTitle.slice(0, 120);
-    fallbackTitle =
-      sliced.length === 120 &&
-      rawFallbackTitle.length > 120 &&
-      (sliced.charCodeAt(119) & 0xfc00) === 0xd800
-        ? sliced.slice(0, 119)
-        : sliced;
-  }
+  const fallbackTitle = rawFallbackTitle
+    ? sliceUtf16PrefixWellFormed(rawFallbackTitle, 120)
+    : undefined;
 
   const outputRecords: Record<string, unknown>[] = [];
   const rawOut =
@@ -2558,9 +2699,10 @@ export function classifyPaUserTurn(
     const schedRec = asRecord(entry.scheduleRun);
     const title =
       typeof schedRec?.title === 'string' ? schedRec.title.trim() : '';
+    const slicedTitle = title ? sliceUtf16PrefixWellFormed(title, 36) : '';
     return {
       kind: 'system_wake',
-      label: title ? `定时任务 · ${title.slice(0, 36)}` : '定时任务',
+      label: slicedTitle ? `定时任务 · ${slicedTitle}` : '定时任务',
     };
   }
 
@@ -2596,9 +2738,12 @@ export function classifyPaUserTurn(
     }
     if (parsedAuthor?.kind === 'agent') {
       const agentLabel = parsedAuthor.roleName || parsedAuthor.name;
+      const slicedAgent = agentLabel
+        ? sliceUtf16PrefixWellFormed(agentLabel, 48)
+        : '';
       return {
         kind: 'system_wake',
-        label: agentLabel ? agentLabel.slice(0, 48) : 'Agent 消息',
+        label: slicedAgent || 'Agent 消息',
       };
     }
     if (parsedAuthor?.kind === 'system') {
@@ -2607,11 +2752,12 @@ export function classifyPaUserTurn(
       }
       if (PA_SCHEDULED_TEXT_PREFIX_RE.test(text)) {
         const schedTitle = text.match(PA_SCHEDULED_TITLE_LINE_RE)?.[1]?.trim();
+        const slicedSched = schedTitle
+          ? sliceUtf16PrefixWellFormed(schedTitle, 36)
+          : '';
         return {
           kind: 'system_wake',
-          label: schedTitle
-            ? `定时任务 · ${schedTitle.slice(0, 36)}`
-            : '定时任务',
+          label: slicedSched ? `定时任务 · ${slicedSched}` : '定时任务',
         };
       }
       return { kind: 'system_wake', label: '外部检查' };
@@ -2632,9 +2778,12 @@ export function classifyPaUserTurn(
 
   if (PA_SCHEDULED_TEXT_PREFIX_RE.test(text)) {
     const schedTitle = text.match(PA_SCHEDULED_TITLE_LINE_RE)?.[1]?.trim();
+    const slicedSched = schedTitle
+      ? sliceUtf16PrefixWellFormed(schedTitle, 36)
+      : '';
     return {
       kind: 'system_wake',
-      label: schedTitle ? `定时任务 · ${schedTitle.slice(0, 36)}` : '定时任务',
+      label: slicedSched ? `定时任务 · ${slicedSched}` : '定时任务',
     };
   }
 
@@ -2653,7 +2802,7 @@ function summarizeWakeupDetail(
     }
   }
   if (texts.length > 0) {
-    return texts.join('\n\n').slice(0, 4_000);
+    return sliceUtf16PrefixWellFormed(texts.join('\n\n'), 4_000);
   }
   const completionLines: string[] = [];
   for (const item of items) {
@@ -2682,10 +2831,10 @@ function summarizeWakeupDetail(
     }
   }
   if (completionLines.length > 0) {
-    return completionLines.join('\n').slice(0, 4_000);
+    return sliceUtf16PrefixWellFormed(completionLines.join('\n'), 4_000);
   }
   if (typeof inputConfig?.prompt === 'string' && inputConfig.prompt.trim()) {
-    return inputConfig.prompt.trim().slice(0, 4_000);
+    return sliceUtf16PrefixWellFormed(inputConfig.prompt.trim(), 4_000);
   }
   return undefined;
 }
