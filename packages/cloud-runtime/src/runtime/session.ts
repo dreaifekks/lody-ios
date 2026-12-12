@@ -18,6 +18,9 @@ import {
   disposeProjection,
   identityAt,
   itemRev,
+  parsePendingNoticeEntryId,
+  pendingNoticeKey,
+  pendingPermissionKey,
   projectSession,
   releaseProjection,
   subagentRun,
@@ -454,7 +457,7 @@ async function reconcileRoostUnsentWrites(state: SessionState) {
     }
     if (state.roostUnsentNotices?.size) {
       for (const noticeKey of [...state.roostUnsentNotices.keys()]) {
-        const entryId = noticeKey.slice(0, noticeKey.indexOf('/'));
+        const entryId = parsePendingNoticeEntryId(noticeKey);
         if (entryId && state.inFlightNotices?.has(`roost:${entryId}`)) continue;
         state.roostUnsentNotices.delete(noticeKey);
         cleared = true;
@@ -5174,11 +5177,85 @@ export async function editSession(
 function scalar(value: unknown) {
   return value instanceof LoroText ? value.toString() : value;
 }
+
+type MutableHistoryItem = {
+  get(key: string): unknown;
+  toJSON(): unknown;
+  set(key: string, value: unknown): void;
+};
+
+function makePlainListSlotItem(
+  items: LoroList,
+  index: number,
+  initial: Record<string, any>,
+): MutableHistoryItem {
+  let current = initial;
+  return {
+    get: (key: string) => current[key],
+    toJSON: () => current,
+    set: (key: string, value: unknown) => {
+      const next = { ...current, [key]: value };
+      items.delete(index, 1);
+      items.insert(index, next);
+      current = next;
+    },
+  };
+}
+
+function makePlainMapArraySlotItem(
+  entry: LoroMap,
+  initialItems: any[],
+  index: number,
+  initial: Record<string, any>,
+): MutableHistoryItem {
+  let currentItems = initialItems;
+  let current = initial;
+  return {
+    get: (key: string) => current[key],
+    toJSON: () => current,
+    set: (key: string, value: unknown) => {
+      const next = { ...current, [key]: value };
+      const nextItems = [...currentItems];
+      nextItems[index] = next;
+      entry.set('items', nextItems);
+      currentItems = nextItems;
+      current = next;
+    },
+  };
+}
+
+function makePlainHistoryEntrySlotItem(
+  history: LoroList,
+  entryIndex: number,
+  initialEntry: Record<string, any>,
+  itemIndex: number,
+  initial: Record<string, any>,
+): MutableHistoryItem {
+  let currentEntry = initialEntry;
+  let current = initial;
+  return {
+    get: (key: string) => current[key],
+    toJSON: () => current,
+    set: (key: string, value: unknown) => {
+      const next = { ...current, [key]: value };
+      const nextItems = [
+        ...(Array.isArray(currentEntry.items) ? currentEntry.items : []),
+      ];
+      nextItems[itemIndex] = next;
+      const nextEntry = { ...currentEntry, items: nextItems };
+      history.delete(entryIndex, 1);
+      history.insert(entryIndex, nextEntry);
+      currentEntry = nextEntry;
+      current = next;
+    },
+  };
+}
+
 function locateDocItem(
   doc: LoroDoc,
   entryId: string,
   itemId: string,
-): LoroMap | undefined {
+): MutableHistoryItem | undefined {
   const history = doc.getList('history');
   const seenEntryIds = new Set<string>();
   for (let i = 0; i < history.length; i++) {
@@ -5192,35 +5269,108 @@ function locateDocItem(
       fallbackEntryId,
       i,
     );
-    if (!(entry instanceof LoroMap) || resolvedEntryId !== entryId) continue;
+    if (resolvedEntryId !== entryId) continue;
+    if (!(entry instanceof LoroMap)) {
+      if (!entry || typeof entry !== 'object') return undefined;
+      const rawEntry = entry as Record<string, any>;
+      if (!Array.isArray(rawEntry.items)) return undefined;
+      const seenItemIds = new Set<string>();
+      for (let j = 0; j < rawEntry.items.length; j++) {
+        const item = rawEntry.items[j];
+        const fallbackItemId = `idx:${i}:${j}`;
+        if (!item || typeof item !== 'object') {
+          uniqueItemId(seenItemIds, fallbackItemId, fallbackItemId, j);
+          continue;
+        }
+        const candidate =
+          item.type === 'tool_call' &&
+          typeof item.toolCallId === 'string' &&
+          item.toolCallId.length > 0
+            ? item.toolCallId
+            : fallbackItemId;
+        const resolvedItemId = uniqueItemId(
+          seenItemIds,
+          candidate,
+          fallbackItemId,
+          j,
+        );
+        if (resolvedItemId === itemId) {
+          return makePlainHistoryEntrySlotItem(
+            history,
+            i,
+            rawEntry,
+            j,
+            item as Record<string, any>,
+          );
+        }
+      }
+      return undefined;
+    }
     const items = entry.get('items');
-    if (!(items instanceof LoroList)) return undefined;
-    const seenItemIds = new Set<string>();
-    for (let j = 0; j < items.length; j++) {
-      const item = items.get(j);
-      const fallbackItemId = identityAt(items, j);
-      const itemType =
-        item instanceof LoroMap
-          ? scalar(item.get('type'))
-          : (item as any)?.type;
-      const callId =
-        item instanceof LoroMap
-          ? scalar(item.get('toolCallId'))
-          : (item as any)?.toolCallId;
-      const candidate =
-        itemType === 'tool_call' &&
-        typeof callId === 'string' &&
-        callId.length > 0
-          ? callId
-          : fallbackItemId;
-      const resolvedItemId = uniqueItemId(
-        seenItemIds,
-        candidate,
-        fallbackItemId,
-        j,
-      );
-      if (resolvedItemId === itemId) {
-        return item instanceof LoroMap ? item : undefined;
+    if (items instanceof LoroList) {
+      const seenItemIds = new Set<string>();
+      for (let j = 0; j < items.length; j++) {
+        const item = items.get(j);
+        const fallbackItemId = identityAt(items, j);
+        const itemType =
+          item instanceof LoroMap
+            ? scalar(item.get('type'))
+            : (item as any)?.type;
+        const callId =
+          item instanceof LoroMap
+            ? scalar(item.get('toolCallId'))
+            : (item as any)?.toolCallId;
+        const candidate =
+          itemType === 'tool_call' &&
+          typeof callId === 'string' &&
+          callId.length > 0
+            ? callId
+            : fallbackItemId;
+        const resolvedItemId = uniqueItemId(
+          seenItemIds,
+          candidate,
+          fallbackItemId,
+          j,
+        );
+        if (resolvedItemId === itemId) {
+          if (item instanceof LoroMap) return item;
+          if (item && typeof item === 'object') {
+            return makePlainListSlotItem(items, j, item as Record<string, any>);
+          }
+          return undefined;
+        }
+      }
+      return undefined;
+    }
+    if (Array.isArray(items)) {
+      const seenItemIds = new Set<string>();
+      for (let j = 0; j < items.length; j++) {
+        const item = items[j];
+        const fallbackItemId = `idx:${i}:${j}`;
+        if (!item || typeof item !== 'object') {
+          uniqueItemId(seenItemIds, fallbackItemId, fallbackItemId, j);
+          continue;
+        }
+        const candidate =
+          item.type === 'tool_call' &&
+          typeof item.toolCallId === 'string' &&
+          item.toolCallId.length > 0
+            ? item.toolCallId
+            : fallbackItemId;
+        const resolvedItemId = uniqueItemId(
+          seenItemIds,
+          candidate,
+          fallbackItemId,
+          j,
+        );
+        if (resolvedItemId === itemId) {
+          return makePlainMapArraySlotItem(
+            entry,
+            items,
+            j,
+            item as Record<string, any>,
+          );
+        }
       }
     }
     return undefined;
@@ -5232,14 +5382,13 @@ function locateEntryAndItem(entryId: string, itemId: string) {
   if (!state) return undefined;
   const history = historyList(state);
   const docHistory = state.doc.getList('history');
+  const isRoost = Boolean(state.roostWindow);
   const seenEntryIds = new Set<string>();
   for (let i = 0; i < history.length; i++) {
     const entry = history.get(i);
     if (!(entry instanceof LoroMap) && entry && typeof entry === 'object') {
       const raw = entry as Record<string, any>;
-      const fallbackEntryId = state.roostWindow
-        ? `idx:${i}`
-        : identityAt(docHistory, i);
+      const fallbackEntryId = isRoost ? `idx:${i}` : identityAt(docHistory, i);
       const rawEntryId = String(raw.id ?? fallbackEntryId);
       const resolvedEntryId = uniqueEntryId(
         seenEntryIds,
@@ -5252,7 +5401,7 @@ function locateEntryAndItem(entryId: string, itemId: string) {
       const seenItemIds = new Set<string>();
       for (let j = 0; j < raw.items.length; j++) {
         const item = raw.items[j];
-        const fallbackItemId = state.roostWindow
+        const fallbackItemId = isRoost
           ? `idx:${rawEntryId}:${j}`
           : `idx:${i}:${j}`;
         if (!item || typeof item !== 'object') {
@@ -5274,6 +5423,9 @@ function locateEntryAndItem(entryId: string, itemId: string) {
         if (resolvedItemId === itemId)
           return {
             rawEntryId,
+            detailEntryKey: isRoost ? undefined : fallbackEntryId,
+            parentDetailKey: isRoost ? undefined : fallbackItemId,
+            usePayloadDetailDigest: isRoost,
             item: {
               get: (key: string) => item[key],
               toJSON: () => item,
@@ -5285,9 +5437,7 @@ function locateEntryAndItem(entryId: string, itemId: string) {
       }
       return undefined;
     }
-    const fallbackEntryId = state.roostWindow
-      ? `idx:${i}`
-      : identityAt(docHistory, i);
+    const fallbackEntryId = isRoost ? `idx:${i}` : identityAt(docHistory, i);
     const rawId =
       entry instanceof LoroMap ? scalar(entry.get('id')) : undefined;
     const resolvedEntryId = uniqueEntryId(
@@ -5299,34 +5449,99 @@ function locateEntryAndItem(entryId: string, itemId: string) {
     if (!(entry instanceof LoroMap) || resolvedEntryId !== entryId) continue;
     const rawEntryId = String(rawId ?? fallbackEntryId);
     const items = entry.get('items');
-    if (!(items instanceof LoroList)) return undefined;
-    const seenItemIds = new Set<string>();
-    for (let j = 0; j < items.length; j++) {
-      const item = items.get(j);
-      const fallbackItemId = identityAt(items, j);
-      // Desktop writes toolCallId as LoroText; the projection reads it via toJSON.
-      const itemType =
-        item instanceof LoroMap
-          ? scalar(item.get('type'))
-          : (item as any)?.type;
-      const callId =
-        item instanceof LoroMap
-          ? scalar(item.get('toolCallId'))
-          : (item as any)?.toolCallId;
-      const candidate =
-        itemType === 'tool_call' &&
-        typeof callId === 'string' &&
-        callId.length > 0
-          ? callId
-          : fallbackItemId;
-      const resolvedItemId = uniqueItemId(
-        seenItemIds,
-        candidate,
-        fallbackItemId,
-        j,
-      );
-      if (resolvedItemId === itemId) {
-        return item instanceof LoroMap ? { rawEntryId, item } : undefined;
+    if (items instanceof LoroList) {
+      const seenItemIds = new Set<string>();
+      for (let j = 0; j < items.length; j++) {
+        const item = items.get(j);
+        const fallbackItemId = identityAt(items, j);
+        // Desktop writes toolCallId as LoroText; the projection reads it via toJSON.
+        const itemType =
+          item instanceof LoroMap
+            ? scalar(item.get('type'))
+            : (item as any)?.type;
+        const callId =
+          item instanceof LoroMap
+            ? scalar(item.get('toolCallId'))
+            : (item as any)?.toolCallId;
+        const candidate =
+          itemType === 'tool_call' &&
+          typeof callId === 'string' &&
+          callId.length > 0
+            ? callId
+            : fallbackItemId;
+        const resolvedItemId = uniqueItemId(
+          seenItemIds,
+          candidate,
+          fallbackItemId,
+          j,
+        );
+        if (resolvedItemId === itemId) {
+          if (item instanceof LoroMap) {
+            return {
+              rawEntryId,
+              detailEntryKey: fallbackEntryId,
+              parentDetailKey: fallbackItemId,
+              usePayloadDetailDigest: false,
+              item,
+            };
+          }
+          if (item && typeof item === 'object') {
+            const plainObj = item as Record<string, any>;
+            return {
+              rawEntryId,
+              detailEntryKey: fallbackEntryId,
+              parentDetailKey: fallbackItemId,
+              usePayloadDetailDigest: false,
+              item: {
+                get: (key: string) => plainObj[key],
+                toJSON: () => plainObj,
+                set: () => {
+                  throw new Error('readonly_history');
+                },
+              },
+            };
+          }
+          return undefined;
+        }
+      }
+      return undefined;
+    }
+    if (Array.isArray(items)) {
+      const seenItemIds = new Set<string>();
+      for (let j = 0; j < items.length; j++) {
+        const item = items[j];
+        const fallbackItemId = `idx:${i}:${j}`;
+        if (!item || typeof item !== 'object') {
+          uniqueItemId(seenItemIds, fallbackItemId, fallbackItemId, j);
+          continue;
+        }
+        const candidate =
+          item.type === 'tool_call' &&
+          typeof item.toolCallId === 'string' &&
+          item.toolCallId.length > 0
+            ? item.toolCallId
+            : fallbackItemId;
+        const resolvedItemId = uniqueItemId(
+          seenItemIds,
+          candidate,
+          fallbackItemId,
+          j,
+        );
+        if (resolvedItemId === itemId) {
+          return {
+            rawEntryId,
+            detailEntryKey: fallbackEntryId,
+            parentDetailKey: fallbackItemId,
+            usePayloadDetailDigest: false,
+            item: {
+              get: (key: string) => item[key],
+              toJSON: () => item,
+              set: () => {
+                throw new Error('readonly_history');
+              },
+            },
+          };
+        }
       }
     }
     return undefined;
@@ -5387,12 +5602,18 @@ export async function itemDetail(args: {
   if (!active || active.id !== args.sessionId || !active.ready)
     throw new Error('session_not_ready');
   if (!targetIsCurrent(active)) throw new Error('workspace_changed');
-  const item = locateItem(args.entryId, args.itemId);
+  const located = locateEntryAndItem(args.entryId, args.itemId);
+  const item = located?.item;
   if (args.run && item)
     return {
       itemId: args.itemId,
       rev: itemRev(active.doc, args.entryId, args.itemId),
-      run: subagentRun(active.doc, args.entryId, args.itemId, item) ?? null,
+      run:
+        subagentRun(active.doc, args.entryId, args.itemId, item, {
+          detailEntryKey: located?.detailEntryKey,
+          parentDetailKey: located?.parentDetailKey,
+          usePayloadDetailDigest: located?.usePayloadDetailDigest,
+        }) ?? null,
       blocks: [] as unknown[],
       rawInput: undefined as unknown,
       rawOutput: undefined as unknown,
@@ -5453,7 +5674,7 @@ export async function respondPermission(args: {
   const options: any[] = Array.isArray(current.options) ? current.options : [];
   if (!options.some((o) => o?.optionId === args.optionId))
     throw new Error('invalid_option');
-  const key = `${args.entryId}/${args.itemId}/${args.requestId}`;
+  const key = pendingPermissionKey(args.entryId, args.itemId, args.requestId);
   const meta = parseQuestionMeta(current._meta);
   const selected = options.find((o) => o?.optionId === args.optionId);
   const isReject = selected?.kind?.startsWith('reject');
@@ -5654,7 +5875,7 @@ export async function noticeAt(args: NoticeTarget) {
   if (state.target?.backend === 'roost') {
     const notice = await readRoostNotice(state, args);
     if (!notice) return undefined;
-    const noticeKey = `${args.entryId}/${args.itemId}/notice`;
+    const noticeKey = pendingNoticeKey(args.entryId, args.itemId);
     if (state.roostUnsentNotices?.has(noticeKey) && record(notice.item.meta)) {
       const { outcome: _outcome, ...meta } = notice.item.meta;
       return { name: notice.name, meta };
@@ -5685,7 +5906,7 @@ export async function writeNoticeMeta(
     throw new Error('session_not_ready');
   if (state.target?.backend === 'roost') {
     const turnLockKey = `roost:${args.entryId}`;
-    const noticeKey = `${args.entryId}/${args.itemId}/notice`;
+    const noticeKey = pendingNoticeKey(args.entryId, args.itemId);
     state.inFlightNotices ??= new Map();
     const prevNotice =
       state.inFlightNotices.get(turnLockKey) ?? Promise.resolve();
@@ -5759,7 +5980,7 @@ export async function writeNoticeMeta(
     throw new Error('proposal_unavailable');
   if (scalar(item.get('name')) !== args.name)
     throw new Error('proposal_unavailable');
-  const key = `${args.entryId}/${args.itemId}/notice`;
+  const key = pendingNoticeKey(args.entryId, args.itemId);
   const meta = item.get('meta');
   let current: Record<string, unknown> = {};
   if (meta instanceof LoroMap) {

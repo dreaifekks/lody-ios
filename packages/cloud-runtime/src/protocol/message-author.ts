@@ -52,6 +52,27 @@ const MODEL_SOURCES = new Set<AgentAuthorModelSource>([
 ]);
 const UUID_PREFIX_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\//i;
+const HIGH_SURROGATE_RE = /[\ud800-\udbff]/;
+
+function isCodePointLengthAtMost(str: string, max: number): boolean {
+  const units = str.length;
+  if (units <= max) return true;
+  if (units > max * 2) return false;
+  if (!HIGH_SURROGATE_RE.test(str)) return false;
+  let count = 0;
+  for (let i = 0; i < units; i += 1) {
+    count += 1;
+    if (count > max) return false;
+    if (
+      i + 1 < units &&
+      (str.charCodeAt(i) & 0xfc00) === 0xd800 &&
+      (str.charCodeAt(i + 1) & 0xfc00) === 0xdc00
+    ) {
+      i += 1;
+    }
+  }
+  return true;
+}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -60,7 +81,9 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 function parseBoundedText(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
-  if (trimmed.length < 1 || trimmed.length > 256) return undefined;
+  if (trimmed.length < 1 || !isCodePointLengthAtMost(trimmed, 256)) {
+    return undefined;
+  }
   return trimmed;
 }
 
@@ -162,7 +185,7 @@ export function readAgentMessageAuthor(
       !Number.isInteger(revision) ||
       revision < 0 ||
       typeof rawEmoji !== 'string' ||
-      rawEmoji.length > 64
+      !isCodePointLengthAtMost(rawEmoji, 64)
     ) {
       return undefined;
     }

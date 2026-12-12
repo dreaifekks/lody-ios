@@ -14,6 +14,7 @@ import {
   normalizePaReactions,
   normalizePaReplyTo,
   reconcilePaSayToolItems,
+  sliceCodePoints,
   type PaDelegationCardSummary,
   type PaDeliveryState,
   type PaReplyTo,
@@ -256,6 +257,14 @@ export type ItemSummary =
   | {
       itemId: string;
       rev: number;
+      type: 'goal';
+      objective?: string;
+      title?: string;
+      status?: string;
+    }
+  | {
+      itemId: string;
+      rev: number;
       type: 'subagent_task';
       taskId: string;
       status: string;
@@ -352,6 +361,7 @@ let revision = 0;
 type CachedLoroEntry = {
   generation: number;
   version: number;
+  entryDetailVersion: number;
   pendingKey: string;
   value: EntrySummary & { userTurnId?: string };
 };
@@ -411,10 +421,12 @@ function projectionFor(doc: LoroDoc) {
         const [root, index] = event.path;
         if (root !== HISTORY || event.path.length < 2) continue;
         const entry =
-          typeof index === 'number' ? history.get(index) : undefined;
+          typeof index === 'number' && index >= 0 && index < history.length
+            ? history.get(index)
+            : undefined;
         const detailsChanged =
           event.path.some((part) =>
-            ['content', 'rawInput', 'rawOutput', '_meta'].includes(
+            ['content', 'rawInput', 'rawOutput', '_meta', 'run'].includes(
               String(part),
             ),
           ) ||
@@ -429,8 +441,9 @@ function projectionFor(doc: LoroDoc) {
                 'items',
               ].includes(key),
             ));
-        if (!detailsChanged || !isMap(entry)) continue;
+        if (!detailsChanged || typeof index !== 'number') continue;
         if (
+          isMap(entry) &&
           event.path.length >= 4 &&
           event.path[2] === 'items' &&
           typeof event.path[3] === 'number'
@@ -446,8 +459,9 @@ function projectionFor(doc: LoroDoc) {
             continue;
           }
         }
-        const id = plain(entry.get('id'));
-        if (typeof id === 'string') changedEntries.add(id);
+        if (index >= 0 && index < history.length) {
+          changedEntries.add(identityAt(history, index));
+        }
       }
       for (const id of changedEntries) {
         projection!.detailVersions.set(
@@ -485,12 +499,14 @@ const isList = (value: unknown): value is LoroList | LoroMovableList =>
   kindOf(value) === 'List' || kindOf(value) === 'MovableList';
 const PAYLOAD_KEYS = new Set(['_meta', 'rawInput', 'rawOutput']);
 const PA_SAY_STREAMING_STRING_BUDGET = 16 * 1024 * 1024;
-const PA_DELEGATION_FIELD_MAX_CHARS = 1024;
-const PA_DELEGATION_MAX_LIST_ITEMS = 64;
+const PA_DELEGATION_PREVIEW_MAX_CODE_POINTS = 512;
+
+type PermissionDecisionKind = 'pending' | 'allowed' | 'rejected' | 'withdrawn';
 
 type InternalItemMeta = {
   readonly detailFingerprint?: string;
   readonly rawToolCallId?: string;
+  readonly permissionDecision?: PermissionDecisionKind;
 };
 const internalItemMeta = new WeakMap<object, InternalItemMeta>();
 
@@ -500,20 +516,103 @@ function copyInternalItemMeta<T extends object>(source: object, target: T): T {
   return target;
 }
 
-function boundRawPaSayString(value: unknown, maxLen: number): unknown {
+function hashRoostDetailPayload(
+  rawInput: unknown,
+  rawOutput: unknown,
+  meta: unknown,
+): string {
+  let h1 = 0xdeadbeef;
+  let h2 = 0x41c6ce57;
+  const feed = (str: string) => {
+    for (let i = 0; i < str.length; i += 1) {
+      const ch = str.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 2654435761);
+      h2 = Math.imul(h2 ^ ch, 1597334677);
+    }
+  };
+  const seen = new Set<object>();
+  const visit = (val: unknown) => {
+    if (val === undefined) {
+      feed('u;');
+      return;
+    }
+    if (val === null) {
+      feed('n;');
+      return;
+    }
+    const t = typeof val;
+    if (t === 'string') {
+      feed(`s:${(val as string).length}:`);
+      feed(val as string);
+      feed(';');
+      return;
+    }
+    if (t === 'number' || t === 'boolean') {
+      feed(`${t[0]}:${String(val)};`);
+      return;
+    }
+    if (t !== 'object') {
+      feed(`x:${String(val)};`);
+      return;
+    }
+    const obj = val as object;
+    if (seen.has(obj)) {
+      feed('cyc;');
+      return;
+    }
+    seen.add(obj);
+    try {
+      if (Array.isArray(obj)) {
+        feed(`a:${obj.length}[`);
+        for (let i = 0; i < obj.length; i += 1) {
+          visit(obj[i]);
+        }
+        feed(']');
+        return;
+      }
+      const rec = obj as Record<string, unknown>;
+      const keys = Object.keys(rec).sort();
+      feed(`o:${keys.length}{`);
+      for (const k of keys) {
+        feed(`k:${k.length}:`);
+        feed(k);
+        feed('=');
+        visit(rec[k]);
+      }
+      feed('}');
+    } finally {
+      seen.delete(obj);
+    }
+  };
+  visit(rawInput);
+  visit(rawOutput);
+  visit(meta);
+  h1 =
+    Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^
+    Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 =
+    Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^
+    Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return `${(h2 >>> 0).toString(16).padStart(8, '0')}${(h1 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+function boundRawPaSayString(value: unknown, maxCodePoints: number): unknown {
   const raw = plain(value);
-  if (typeof raw === 'string' && raw.length > maxLen + 1) {
-    return raw.slice(0, maxLen + 1);
+  if (typeof raw === 'string' && raw.length > maxCodePoints) {
+    return sliceCodePoints(raw, maxCodePoints + 1);
   }
   return raw;
 }
 
-function boundTrimmedPaSayString(value: unknown, maxLen: number): unknown {
+function boundTrimmedPaSayString(
+  value: unknown,
+  maxCodePoints: number,
+): unknown {
   const raw = plain(value);
   if (typeof raw !== 'string') return raw;
   const trimmed = raw.trim();
-  if (trimmed.length > maxLen + 1) {
-    return trimmed.slice(0, maxLen + 1);
+  if (trimmed.length > maxCodePoints) {
+    return sliceCodePoints(trimmed, maxCodePoints + 1);
   }
   return trimmed;
 }
@@ -666,79 +765,153 @@ function readBoundedPaSayOutput(outputField: unknown): unknown {
   return true;
 }
 
-function readBoundedPaSayInputAt(inputField: unknown, depth: number): unknown {
-  if (inputField == null) return inputField;
-  if (depth > 64) return true;
-  if (!isContainer(inputField) && typeof inputField === 'string') {
-    return inputField.length > PA_SAY_STREAMING_STRING_BUDGET
-      ? inputField.slice(0, PA_SAY_STREAMING_STRING_BUDGET)
-      : inputField;
-  }
-  if (
-    !isMap(inputField) &&
-    (typeof inputField !== 'object' || Array.isArray(inputField))
-  ) {
-    const raw = plain(inputField);
-    if (typeof raw === 'string') {
-      return raw.length > PA_SAY_STREAMING_STRING_BUDGET
-        ? raw.slice(0, PA_SAY_STREAMING_STRING_BUDGET)
-        : raw;
-    }
-    return true;
-  }
-  const out: Record<string, unknown> = {};
-  const server = plain(readFieldProp(inputField, 'server'));
-  const tool = plain(readFieldProp(inputField, 'tool'));
-  if (typeof server === 'string') out.server = server.slice(0, 256);
-  if (typeof tool === 'string') out.tool = tool.slice(0, 256);
-  const argsJson = readFieldProp(inputField, 'argumentsJson');
-  if (argsJson !== undefined) {
-    out.argumentsJson = readBoundedPaSayInputAt(argsJson, depth + 1);
-  }
-  const args = readFieldProp(inputField, 'arguments');
-  if (args !== undefined) {
-    out.arguments = readBoundedPaSayInputAt(args, depth + 1);
-  }
-  const rawParts = readFieldProp(inputField, 'parts');
-  if (isList(rawParts)) {
-    const limit = Math.min(rawParts.length, 33);
-    const parts: unknown[] = [];
-    for (let i = 0; i < limit; i += 1) {
-      parts.push(boundRawPaSayString(rawParts.get(i), 64 * 1024));
-    }
-    out.parts = parts;
-  } else if (rawParts !== undefined) {
-    const plainParts = plain(rawParts);
-    if (Array.isArray(plainParts)) {
-      out.parts = plainParts
-        .slice(0, 33)
-        .map((part) => boundRawPaSayString(part, 64 * 1024));
-    }
-  }
-  const replyTo = readFieldProp(inputField, 'replyTo');
-  if (replyTo !== undefined) {
-    out.replyTo = boundTrimmedPaSayString(replyTo, 256);
-  }
-  const react = readFieldProp(inputField, 'react');
-  if (react !== undefined) {
-    out.react = boundTrimmedPaSayString(react, 32);
-  }
-  const end = readFieldProp(inputField, 'end');
-  if (end !== undefined) {
-    out.end = plain(end);
-  }
-  return Object.keys(out).length > 0 ? out : true;
+function boundStreamingJsonString(raw: string): string {
+  if (raw.length <= PA_SAY_STREAMING_STRING_BUDGET) return raw;
+  const end = PA_SAY_STREAMING_STRING_BUDGET;
+  return (raw.charCodeAt(end - 1) & 0xfc00) === 0xd800
+    ? raw.slice(0, end - 1)
+    : raw.slice(0, end);
 }
 
-function boundDelegationScalarString(
+function readBoundedPaSayInput(inputField: unknown): unknown {
+  if (inputField == null) return inputField;
+  type BuildFrame =
+    | {
+        kind: 'enter';
+        source: unknown;
+        assign?: { target: Record<string, unknown>; key: string };
+      }
+    | {
+        kind: 'finish';
+        source: object;
+        out: Record<string, unknown>;
+        assign?: { target: Record<string, unknown>; key: string };
+      };
+  const rootHolder: Record<string, unknown> = {};
+  const activeAncestors = new Set<object>();
+  const stack: BuildFrame[] = [
+    {
+      kind: 'enter',
+      source: inputField,
+      assign: { target: rootHolder, key: 'root' },
+    },
+  ];
+  while (stack.length > 0) {
+    const frame = stack.pop()!;
+    if (frame.kind === 'finish') {
+      activeAncestors.delete(frame.source);
+      const val = Object.keys(frame.out).length > 0 ? frame.out : true;
+      if (frame.assign) frame.assign.target[frame.assign.key] = val;
+      continue;
+    }
+    const current = frame.source;
+    if (current == null) {
+      if (frame.assign) frame.assign.target[frame.assign.key] = current;
+      continue;
+    }
+    if (!isContainer(current) && typeof current === 'string') {
+      if (frame.assign) {
+        frame.assign.target[frame.assign.key] =
+          boundStreamingJsonString(current);
+      }
+      continue;
+    }
+    if (
+      !isMap(current) &&
+      (typeof current !== 'object' || Array.isArray(current))
+    ) {
+      const raw = plain(current);
+      if (frame.assign) {
+        frame.assign.target[frame.assign.key] =
+          typeof raw === 'string' ? boundStreamingJsonString(raw) : true;
+      }
+      continue;
+    }
+    const objRef = current as object;
+    if (activeAncestors.has(objRef)) {
+      if (frame.assign) frame.assign.target[frame.assign.key] = true;
+      continue;
+    }
+    activeAncestors.add(objRef);
+    const out: Record<string, unknown> = {};
+    const server = plain(readFieldProp(current, 'server'));
+    const tool = plain(readFieldProp(current, 'tool'));
+    if (typeof server === 'string') out.server = server;
+    if (typeof tool === 'string') out.tool = tool;
+    const rawParts = readFieldProp(current, 'parts');
+    if (isList(rawParts)) {
+      const parts: unknown[] = [];
+      for (let i = 0; i < rawParts.length; i += 1) {
+        parts.push(plain(rawParts.get(i)));
+      }
+      out.parts = parts;
+    } else if (rawParts !== undefined) {
+      const plainParts = plain(rawParts);
+      if (Array.isArray(plainParts)) {
+        out.parts = plainParts.map((part) => plain(part));
+      }
+    }
+    const replyTo = readFieldProp(current, 'replyTo');
+    if (replyTo !== undefined) {
+      const rawReplyTo = plain(replyTo);
+      if (typeof rawReplyTo === 'string') out.replyTo = rawReplyTo;
+    }
+    const react = readFieldProp(current, 'react');
+    if (react !== undefined) {
+      const rawReact = plain(react);
+      if (typeof rawReact === 'string') out.react = rawReact;
+    }
+    const end = readFieldProp(current, 'end');
+    if (end !== undefined) {
+      out.end = plain(end);
+    }
+    stack.push({
+      kind: 'finish',
+      source: objRef,
+      out,
+      assign: frame.assign,
+    });
+    const args = readFieldProp(current, 'arguments');
+    if (args !== undefined) {
+      stack.push({
+        kind: 'enter',
+        source: args,
+        assign: { target: out, key: 'arguments' },
+      });
+    }
+    const argsJson = readFieldProp(current, 'argumentsJson');
+    if (argsJson !== undefined) {
+      stack.push({
+        kind: 'enter',
+        source: argsJson,
+        assign: { target: out, key: 'argumentsJson' },
+      });
+    }
+  }
+  return rootHolder.root ?? true;
+}
+
+function readDelegationUntrimmedString(value: unknown): string | undefined {
+  const raw = plain(value);
+  return typeof raw === 'string' ? raw : undefined;
+}
+
+function readDelegationTrimmedIdentity(value: unknown): string | undefined {
+  const raw = plain(value);
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function readDelegationBoundedPreview(
   value: unknown,
-  maxChars = PA_DELEGATION_FIELD_MAX_CHARS,
+  maxCodePoints = PA_DELEGATION_PREVIEW_MAX_CODE_POINTS,
 ): string | undefined {
   const raw = plain(value);
   if (typeof raw !== 'string') return undefined;
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
-  return trimmed.length > maxChars ? trimmed.slice(0, maxChars) : trimmed;
+  return sliceCodePoints(trimmed, maxCodePoints);
 }
 
 function readBoundedPaDelegationRow(
@@ -760,21 +933,27 @@ function readBoundedPaDelegationRow(
     'title',
     'sessionTitle',
     'label',
-    'status',
-    'reply',
-    'summary',
-    'message',
   ] as const) {
-    const str = boundDelegationScalarString(readFieldProp(rowField, key));
+    const str = readDelegationTrimmedIdentity(readFieldProp(rowField, key));
+    if (str !== undefined) out[key] = str;
+  }
+  const rawStatus = readDelegationUntrimmedString(
+    readFieldProp(rowField, 'status'),
+  );
+  if (rawStatus !== undefined) {
+    out.status = rawStatus;
+  }
+  for (const key of ['reply', 'summary', 'message'] as const) {
+    const str = readDelegationBoundedPreview(readFieldProp(rowField, key));
     if (str !== undefined) out[key] = str;
   }
   const outputField = readFieldProp(rowField, 'output');
   if (outputField !== undefined) {
-    const outStr = boundDelegationScalarString(outputField);
+    const outStr = readDelegationBoundedPreview(outputField);
     if (outStr !== undefined) {
       out.output = outStr;
     } else {
-      const outText = boundDelegationScalarString(
+      const outText = readDelegationBoundedPreview(
         readFieldProp(outputField, 'text'),
       );
       if (outText !== undefined) out.output = { text: outText };
@@ -782,11 +961,11 @@ function readBoundedPaDelegationRow(
   }
   const errorField = readFieldProp(rowField, 'error');
   if (errorField !== undefined) {
-    const errStr = boundDelegationScalarString(errorField);
+    const errStr = readDelegationBoundedPreview(errorField);
     if (errStr !== undefined) {
       out.error = errStr;
     } else {
-      const errMsg = boundDelegationScalarString(
+      const errMsg = readDelegationBoundedPreview(
         readFieldProp(errorField, 'message'),
       );
       if (errMsg !== undefined) out.error = { message: errMsg };
@@ -794,10 +973,10 @@ function readBoundedPaDelegationRow(
   }
   const targetField = readFieldProp(rowField, 'target');
   if (targetField !== undefined) {
-    const targetSessionId = boundDelegationScalarString(
+    const targetSessionId = readDelegationTrimmedIdentity(
       readFieldProp(targetField, 'sessionId'),
     );
-    const targetTitle = boundDelegationScalarString(
+    const targetTitle = readDelegationTrimmedIdentity(
       readFieldProp(targetField, 'title'),
     );
     if (targetSessionId !== undefined || targetTitle !== undefined) {
@@ -811,10 +990,10 @@ function readBoundedPaDelegationRow(
   }
   const sessionField = readFieldProp(rowField, 'session');
   if (sessionField !== undefined) {
-    const sessId = boundDelegationScalarString(
+    const sessId = readDelegationTrimmedIdentity(
       readFieldProp(sessionField, 'id'),
     );
-    const sessTitle = boundDelegationScalarString(
+    const sessTitle = readDelegationTrimmedIdentity(
       readFieldProp(sessionField, 'title'),
     );
     if (sessId !== undefined || sessTitle !== undefined) {
@@ -826,10 +1005,12 @@ function readBoundedPaDelegationRow(
   }
   const operationField = readFieldProp(rowField, 'operation');
   if (operationField !== undefined) {
-    const opId = boundDelegationScalarString(
+    const opId = readDelegationTrimmedIdentity(
       readFieldProp(operationField, 'operationId'),
     );
-    const id = boundDelegationScalarString(readFieldProp(operationField, 'id'));
+    const id = readDelegationTrimmedIdentity(
+      readFieldProp(operationField, 'id'),
+    );
     if (opId !== undefined || id !== undefined) {
       out.operation = {
         ...(opId !== undefined ? { operationId: opId } : {}),
@@ -866,16 +1047,15 @@ function readBoundedPaDelegationOutput(outputField: unknown): unknown {
   for (const listKey of ['items', 'results', 'sessions', 'targets'] as const) {
     const listField = readFieldProp(outputField, listKey);
     if (isList(listField)) {
-      const limit = Math.min(listField.length, PA_DELEGATION_MAX_LIST_ITEMS);
       const rows: Record<string, unknown>[] = [];
-      for (let i = 0; i < limit; i += 1) {
+      for (let i = 0; i < listField.length; i += 1) {
         const row = readBoundedPaDelegationRow(listField.get(i));
         if (row) rows.push(row);
       }
       if (rows.length > 0) base[listKey] = rows;
     } else if (Array.isArray(listField)) {
       const rows: Record<string, unknown>[] = [];
-      for (const elem of listField.slice(0, PA_DELEGATION_MAX_LIST_ITEMS)) {
+      for (const elem of listField) {
         const row = readBoundedPaDelegationRow(elem);
         if (row) rows.push(row);
       }
@@ -901,10 +1081,12 @@ function readBoundedPaDelegationInputObject(
     'targetSessionId',
     'title',
     'sessionTitle',
-    'prompt',
-    'task',
   ] as const) {
-    const str = boundDelegationScalarString(readFieldProp(inputField, key));
+    const str = readDelegationTrimmedIdentity(readFieldProp(inputField, key));
+    if (str !== undefined) out[key] = str;
+  }
+  for (const key of ['prompt', 'task'] as const) {
+    const str = readDelegationBoundedPreview(readFieldProp(inputField, key));
     if (str !== undefined) out[key] = str;
   }
   return Object.keys(out).length > 0 ? out : undefined;
@@ -972,14 +1154,51 @@ function isCodexLodyPaInput(rawInput: unknown): {
 } {
   const server = plain(readFieldProp(rawInput, 'server'));
   const tool = plain(readFieldProp(rawInput, 'tool'));
-  if (server !== 'lody' || typeof tool !== 'string') {
+  if (
+    typeof server !== 'string' ||
+    typeof tool !== 'string' ||
+    server.trim().toLowerCase() !== 'lody'
+  ) {
     return { isSay: false, isDelegation: false };
   }
   return {
-    isSay: tool === 'lody_pa_say',
-    isDelegation:
-      tool === 'lody_session_create' || tool === 'lody_session_chat',
+    isSay: isPaSayToolCallName({ toolName: tool }),
+    isDelegation: matchPaDelegationToolItem({ toolName: tool }) !== null,
   };
+}
+
+function buildLightRawInput(
+  field: unknown,
+  options: {
+    isPlanSwitch: boolean;
+    isNamedPaSay: boolean;
+    isPaDelegation: boolean;
+    hasCodexEnvelope: boolean;
+  },
+): unknown {
+  if (field == null) return field;
+  let base: unknown;
+  if (options.isNamedPaSay) {
+    base = readBoundedPaSayInput(field);
+  } else if (options.isPaDelegation) {
+    base = readBoundedPaDelegationInput(field);
+  } else if (options.hasCodexEnvelope) {
+    const server = plain(readFieldProp(field, 'server'));
+    const tool = plain(readFieldProp(field, 'tool'));
+    if (typeof server === 'string' && typeof tool === 'string') {
+      base = { server, tool };
+    }
+  }
+  if (options.isPlanSwitch) {
+    const plan = plain(readFieldProp(field, 'plan'));
+    if (typeof plan === 'string') {
+      if (base && typeof base === 'object' && !Array.isArray(base)) {
+        return { ...(base as Record<string, unknown>), plan };
+      }
+      return { plan };
+    }
+  }
+  return base !== undefined ? base : true;
 }
 
 function lightPaSayContent(value: unknown) {
@@ -1122,20 +1341,17 @@ function lightItem(item: unknown): any {
         const field = item.get(key);
         if (key === '_meta') {
           if (paSayMeta !== undefined) value._meta = paSayMeta;
-        } else if (key === 'rawInput' && isPlanSwitch) {
-          const plan = isMap(field)
-            ? plain(field.get('plan'))
-            : (field as any)?.plan;
-          if (typeof plan === 'string') value.rawInput = { plan };
-          else if (field != null) value.rawInput = true;
-        } else if (key === 'rawInput' && isNamedPaSay) {
-          if (field != null) value.rawInput = readBoundedPaSayInputAt(field, 0);
+        } else if (key === 'rawInput') {
+          if (field != null) {
+            value.rawInput = buildLightRawInput(field, {
+              isPlanSwitch,
+              isNamedPaSay,
+              isPaDelegation,
+              hasCodexEnvelope,
+            });
+          }
         } else if (key === 'rawOutput' && isNamedPaSay) {
           if (field != null) value.rawOutput = readBoundedPaSayOutput(field);
-        } else if (key === 'rawInput' && isPaDelegation) {
-          if (field != null) {
-            value.rawInput = readBoundedPaDelegationInput(field);
-          }
         } else if (key === 'rawOutput' && isPaDelegation) {
           if (field != null) {
             value.rawOutput = readBoundedPaDelegationOutput(field);
@@ -1190,16 +1406,17 @@ function lightItem(item: unknown): any {
     if (PAYLOAD_KEYS.has(key)) {
       if (key === '_meta') {
         if (paSayMeta !== undefined) value._meta = paSayMeta;
-      } else if (key === 'rawInput' && isPlanSwitch) {
-        const plan = (field as any)?.plan;
-        if (typeof plan === 'string') value.rawInput = { plan };
-        else if (field != null) value.rawInput = true;
-      } else if (key === 'rawInput' && isNamedPaSay) {
-        if (field != null) value.rawInput = readBoundedPaSayInputAt(field, 0);
+      } else if (key === 'rawInput') {
+        if (field != null) {
+          value.rawInput = buildLightRawInput(field, {
+            isPlanSwitch,
+            isNamedPaSay,
+            isPaDelegation,
+            hasCodexEnvelope,
+          });
+        }
       } else if (key === 'rawOutput' && isNamedPaSay) {
         if (field != null) value.rawOutput = readBoundedPaSayOutput(field);
-      } else if (key === 'rawInput' && isPaDelegation) {
-        if (field != null) value.rawInput = readBoundedPaDelegationInput(field);
       } else if (key === 'rawOutput' && isPaDelegation) {
         if (field != null) {
           value.rawOutput = readBoundedPaDelegationOutput(field);
@@ -1222,6 +1439,42 @@ function lightItem(item: unknown): any {
   }
   return value;
 }
+const itemRevKey = (entryId: string, itemId: string) =>
+  JSON.stringify(['item', entryId, itemId]);
+const entryRevKey = (entryId: string) => JSON.stringify(['entry', entryId]);
+const queueRevKey = (queuedId: string) => JSON.stringify(['queue', queuedId]);
+
+export function pendingPermissionKey(
+  entryId: string,
+  itemId: string,
+  requestId: string,
+): string {
+  return JSON.stringify(['perm', entryId, itemId, requestId]);
+}
+
+export function pendingNoticeKey(entryId: string, itemId: string): string {
+  return JSON.stringify(['notice', entryId, itemId]);
+}
+
+export function parsePendingNoticeEntryId(noticeKey: string): string {
+  if (noticeKey.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(noticeKey);
+      if (
+        Array.isArray(parsed) &&
+        parsed[0] === 'notice' &&
+        typeof parsed[1] === 'string'
+      ) {
+        return parsed[1];
+      }
+    } catch {
+      // Fall back to legacy slash split
+    }
+  }
+  const slashIdx = noticeKey.indexOf('/');
+  return slashIdx >= 0 ? noticeKey.slice(0, slashIdx) : '';
+}
+
 function bump(projection: Projection, key: string, fingerprint: string) {
   const previous = projection.revs.get(key);
   if (previous && previous.fingerprint === fingerprint) return previous.rev;
@@ -1231,7 +1484,7 @@ function bump(projection: Projection, key: string, fingerprint: string) {
 }
 
 export function itemRev(doc: LoroDoc, entryId: string, itemId: string) {
-  return projectionFor(doc).revs.get(`${entryId}/${itemId}`)?.rev ?? 0;
+  return projectionFor(doc).revs.get(itemRevKey(entryId, itemId))?.rev ?? 0;
 }
 
 export function identityAt(list: LoroList, index: number) {
@@ -1295,7 +1548,7 @@ function finalizeEntryItemRevs(
   let changed = false;
   const result = items.map((item) => {
     const meta = internalItemMeta.get(item);
-    const key = `${entryId}/${item.itemId}`;
+    const key = itemRevKey(entryId, item.itemId);
     const fingerprint = JSON.stringify({
       ...item,
       rev: 0,
@@ -1395,6 +1648,28 @@ function resolveEntryTiming(
   return { timestampMs, unfinished };
 }
 
+function resolvePermissionDecision(
+  outcome: any,
+  options: any[] | undefined,
+): PermissionDecisionKind {
+  if (outcome == null) return 'pending';
+  if (outcome?.outcome === 'cancelled') return 'withdrawn';
+  if (outcome?.outcome === 'rejected' || outcome?.outcome === 'denied') {
+    return 'rejected';
+  }
+  if (
+    outcome?.outcome === 'selected' &&
+    typeof outcome.optionId === 'string' &&
+    Array.isArray(options)
+  ) {
+    const chosen = options.find((opt) => opt?.optionId === outcome.optionId);
+    if (typeof chosen?.kind === 'string' && chosen.kind.startsWith('reject')) {
+      return 'rejected';
+    }
+  }
+  return 'allowed';
+}
+
 function summarizeItem(
   projection: Projection,
   raw: any,
@@ -1404,6 +1679,8 @@ function summarizeItem(
   _entryTiming?: EntryTiming,
   projectedLocalId?: string,
   detailEntryKey?: string,
+  parentDetailKey?: string,
+  usePayloadDetailDigest = false,
 ) {
   const type = String(raw?.type ?? 'unknown');
   const rawToolCallId =
@@ -1785,19 +2062,28 @@ function summarizeItem(
       raw.kind === 'ask_user_question';
     // Only the decision itself: question answers (possibly secret) stay in `itemDetail`.
     const outcome = raw.permissionRequest?.outcome;
+    const validOptions = Array.isArray(raw.permissionRequest?.options)
+      ? raw.permissionRequest.options.filter(
+          (option: unknown) =>
+            Boolean(option) &&
+            typeof option === 'object' &&
+            !Array.isArray(option),
+        )
+      : undefined;
+    const permissionDecision: PermissionDecisionKind | undefined =
+      !parentItemId && raw.permissionRequest
+        ? resolvePermissionDecision(outcome, validOptions)
+        : undefined;
+    const permissionBlocked =
+      permissionDecision === 'pending' ||
+      permissionDecision === 'rejected' ||
+      permissionDecision === 'withdrawn';
     const permission =
       !parentItemId && raw.permissionRequest
         ? {
             requestId: String(raw.permissionRequest.requestId ?? ''),
             pending: outcome == null,
-            options: Array.isArray(raw.permissionRequest.options)
-              ? raw.permissionRequest.options.filter(
-                  (option: unknown) =>
-                    Boolean(option) &&
-                    typeof option === 'object' &&
-                    !Array.isArray(option),
-                )
-              : undefined,
+            options: validOptions,
             kind: isQuestion
               ? ('ask_user_question' as const)
               : ('permission' as const),
@@ -1821,11 +2107,12 @@ function summarizeItem(
         : undefined;
     const isPaSay = !parentItemId && isPaSayToolItem(raw);
     const paSay =
-      isPaSay && raw.status !== 'failed'
-        ? (extractPaSayFromToolItem(raw, 0) ?? undefined)
+      isPaSay && !permissionBlocked && raw.status !== 'failed'
+        ? (extractPaSayFromToolItem(raw, 0, { includeRecordedAt: false }) ??
+          undefined)
         : undefined;
     const paDelegationCards =
-      !parentItemId && !isPaSay
+      !parentItemId && !isPaSay && !permissionBlocked
         ? extractPaDelegationCardsFromToolItem(raw)
         : [];
     const summary: ItemSummary = {
@@ -1851,17 +2138,30 @@ function summarizeItem(
       ...(activityKind ? { activityKind } : {}),
       permission,
     } as ItemSummary;
+    const detailFingerprint = usePayloadDetailDigest
+      ? JSON.stringify({
+          content: lightContent(raw.content),
+          roostDetail: hashRoostDetailPayload(
+            raw.rawInput,
+            raw.rawOutput,
+            raw._meta,
+          ),
+        })
+      : JSON.stringify({
+          content: lightContent(raw.content),
+          detailVersion:
+            (detailEntryKey
+              ? (projection.detailVersions.get(detailEntryKey) ?? 0)
+              : 0) +
+            (projection.itemDetailVersions.get(identity) ?? 0) +
+            (parentDetailKey
+              ? (projection.itemDetailVersions.get(parentDetailKey) ?? 0)
+              : 0),
+        });
     internalItemMeta.set(summary, {
       rawToolCallId,
-      detailFingerprint: JSON.stringify({
-        content: lightContent(raw.content),
-        detailVersion:
-          (projection.detailVersions.get(detailEntryKey ?? entryId) ?? 0) +
-          (projection.itemDetailVersions.get(identity) ?? 0) +
-          (parentItemId
-            ? (projection.itemDetailVersions.get(parentItemId) ?? 0)
-            : 0),
-      }),
+      permissionDecision,
+      detailFingerprint,
     });
     return summary;
   }
@@ -1882,6 +2182,19 @@ function summarizeItem(
     } as ItemSummary;
   }
 
+  if (type === 'goal') {
+    const objective =
+      typeof raw.objective === 'string' ? raw.objective : undefined;
+    const status = typeof raw.status === 'string' ? raw.status : undefined;
+    return {
+      itemId,
+      rev: 0,
+      type,
+      ...(objective !== undefined ? { objective, title: objective } : {}),
+      ...(status !== undefined ? { status } : {}),
+    } as ItemSummary;
+  }
+
   if (type === 'subagent_task') {
     const fullRun = summarizeRun(
       projection,
@@ -1890,6 +2203,8 @@ function summarizeItem(
       itemId,
       raw.taskId,
       detailEntryKey,
+      identity,
+      usePayloadDetailDigest,
     );
     const summary: ItemSummary = {
       itemId,
@@ -1939,6 +2254,8 @@ function summarizeRun(
   parentItemId: string,
   fallbackTaskId?: unknown,
   detailEntryKey?: string,
+  parentDetailKey?: string,
+  usePayloadDetailDigest = false,
 ): SubagentRunSummary | undefined {
   if (!run || typeof run !== 'object' || !Array.isArray(run.items)) return;
   const snapshot = run.snapshot ?? {};
@@ -1973,6 +2290,8 @@ function summarizeRun(
         undefined,
         projectedChildId,
         detailEntryKey,
+        parentDetailKey,
+        usePayloadDetailDigest,
       ),
     );
   }
@@ -1990,6 +2309,99 @@ function summarizeRun(
   };
 }
 
+function resolveSubagentRunKeysFromDoc(
+  doc: LoroDoc,
+  entryId: string,
+  itemId: string,
+  item: { get(key: string): unknown },
+): {
+  detailEntryKey?: string;
+  parentDetailKey?: string;
+  usePayloadDetailDigest: boolean;
+} {
+  if (!isContainer(item)) {
+    const history = doc.getList(HISTORY);
+    if (history.length === 0) {
+      return { usePayloadDetailDigest: true };
+    }
+  }
+  const history = doc.getList(HISTORY);
+  const seenEntryIds = new Set<string>();
+  for (let i = 0; i < history.length; i += 1) {
+    const entry = history.get(i);
+    const entryIdentity = identityAt(history, i);
+    const rawId = isLoroMap(entry)
+      ? readScalar(entry.get('id'))
+      : (entry as any)?.id;
+    const resolvedEntryId = uniqueEntryId(
+      seenEntryIds,
+      rawId,
+      entryIdentity,
+      i,
+    );
+    if (resolvedEntryId !== entryId) continue;
+    const items = isLoroMap(entry) ? entry.get('items') : (entry as any)?.items;
+    if (isLoroList(items)) {
+      const seenItemIds = new Set<string>();
+      for (let j = 0; j < items.length; j += 1) {
+        const child = items.get(j);
+        const childIdentity = identityAt(items, j);
+        const childType = isLoroMap(child)
+          ? readString(child.get('type'))
+          : (child as any)?.type;
+        const callId =
+          childType === 'tool_call'
+            ? isLoroMap(child)
+              ? readString(child.get('toolCallId'))
+              : (child as any)?.toolCallId
+            : undefined;
+        const resolvedItemId = uniqueItemId(
+          seenItemIds,
+          typeof callId === 'string' && callId.length > 0
+            ? callId
+            : childIdentity,
+          childIdentity,
+          j,
+        );
+        if (resolvedItemId === itemId) {
+          return {
+            detailEntryKey: entryIdentity,
+            parentDetailKey: childIdentity,
+            usePayloadDetailDigest: false,
+          };
+        }
+      }
+    } else if (Array.isArray(items)) {
+      const seenItemIds = new Set<string>();
+      for (let j = 0; j < items.length; j += 1) {
+        const child = items[j];
+        const childIdentity = `idx:${i}:${j}`;
+        const callId =
+          child?.type === 'tool_call' &&
+          typeof child.toolCallId === 'string' &&
+          child.toolCallId.length > 0
+            ? child.toolCallId
+            : childIdentity;
+        const resolvedItemId = uniqueItemId(
+          seenItemIds,
+          callId,
+          childIdentity,
+          j,
+        );
+        if (resolvedItemId === itemId) {
+          return {
+            detailEntryKey: entryIdentity,
+            parentDetailKey: childIdentity,
+            usePayloadDetailDigest: false,
+          };
+        }
+      }
+    }
+    return { detailEntryKey: entryIdentity, usePayloadDetailDigest: false };
+  }
+  return { usePayloadDetailDigest: !isContainer(item) };
+}
+
 /**
  * Every step of the run a `subagent_task` item holds, for the sheet that shows
  * it. The session envelope carries only the latest step.
@@ -1999,12 +2411,25 @@ export function subagentRun(
   entryId: string,
   itemId: string,
   item: { get(key: string): unknown },
+  options?: {
+    detailEntryKey?: string;
+    parentDetailKey?: string;
+    usePayloadDetailDigest?: boolean;
+  },
 ): SubagentRunSummary | undefined {
+  const resolved =
+    options ?? resolveSubagentRunKeysFromDoc(doc, entryId, itemId, item);
+  const usePayloadDetailDigest = resolved.usePayloadDetailDigest === true;
+  const rawRun = item.get('run');
   return summarizeRun(
     projectionFor(doc),
-    lightRun(item.get('run')),
+    usePayloadDetailDigest ? rawRun : lightRun(rawRun),
     entryId,
     itemId,
+    readScalar(item.get('taskId')),
+    resolved.detailEntryKey,
+    resolved.parentDetailKey,
+    usePayloadDetailDigest,
   );
 }
 
@@ -2033,32 +2458,137 @@ function reconcileAssistantPaSayItems(
   const hasPaSay = items.some(
     (item) => isToolCallItemSummary(item) && item.isPaSay === true,
   );
-  const pendingRawIds = new Set<string>();
+  const blockedRawIds = new Set<string>();
+  const delegationGroupCounts = new Map<string, number>();
+  const rawIdHasCompletedDelegation = new Set<string>();
+  const rawIdLatestFailed = new Map<string, boolean>();
+
   for (const item of items) {
-    if (isToolCallItemSummary(item) && item.permission?.pending === true) {
-      pendingRawIds.add(
-        internalItemMeta.get(item)?.rawToolCallId ?? item.itemId,
+    if (!isToolCallItemSummary(item)) continue;
+    const meta = internalItemMeta.get(item);
+    const rawId = meta?.rawToolCallId ?? item.itemId;
+    const decision = meta?.permissionDecision;
+    if (
+      item.permission?.pending === true ||
+      decision === 'pending' ||
+      decision === 'rejected' ||
+      decision === 'withdrawn'
+    ) {
+      blockedRawIds.add(rawId);
+    }
+    if (item.paDelegationCards?.length) {
+      delegationGroupCounts.set(
+        rawId,
+        (delegationGroupCounts.get(rawId) ?? 0) + 1,
       );
+      if (item.status === 'completed') {
+        rawIdHasCompletedDelegation.add(rawId);
+      }
+    }
+    if (item.status === 'failed') {
+      rawIdLatestFailed.set(rawId, true);
+    } else if (item.status === 'completed' && item.paDelegationCards?.length) {
+      rawIdLatestFailed.set(rawId, false);
     }
   }
-  if (!hasPaSay && pendingRawIds.size === 0) {
+
+  let hasDuplicateDelegationGroup = false;
+  for (const count of delegationGroupCounts.values()) {
+    if (count > 1) {
+      hasDuplicateDelegationGroup = true;
+      break;
+    }
+  }
+  const hasFailedDelegationGroup = [...rawIdLatestFailed.entries()].some(
+    ([rawId, failed]) =>
+      failed &&
+      !rawIdHasCompletedDelegation.has(rawId) &&
+      (delegationGroupCounts.get(rawId) ?? 0) > 0,
+  );
+
+  if (
+    !hasPaSay &&
+    blockedRawIds.size === 0 &&
+    !hasDuplicateDelegationGroup &&
+    !hasFailedDelegationGroup
+  ) {
     return items;
   }
 
   let workingItems = items;
-  if (pendingRawIds.size > 0) {
-    let suppressedDelegations = false;
-    const next = workingItems.map((item) => {
-      if (!isToolCallItemSummary(item)) return item;
+  if (
+    blockedRawIds.size > 0 ||
+    hasDuplicateDelegationGroup ||
+    hasFailedDelegationGroup
+  ) {
+    // Merge / suppress `paDelegationCards` per raw tool group:
+    // - Blocked (`pending` / `rejected` / `withdrawn`) or failed-without-completion groups emit 0 cards.
+    // - Allowed multi-copy groups merge unique `(operationId, sessionId)` cards onto the first copy
+    //   (preferring later/completed card attributes) and strip duplicate secondary copies.
+    const mergedCardsByRawId = new Map<string, PaDelegationCardSummary[]>();
+    const ownerIdxByRawId = new Map<string, number>();
+    for (let idx = 0; idx < workingItems.length; idx += 1) {
+      const item = workingItems[idx]!;
+      if (!isToolCallItemSummary(item) || !item.paDelegationCards?.length) {
+        continue;
+      }
       const rawId = internalItemMeta.get(item)?.rawToolCallId ?? item.itemId;
-      if (!pendingRawIds.has(rawId) || !item.paDelegationCards?.length) {
+      if (
+        blockedRawIds.has(rawId) ||
+        (rawIdLatestFailed.get(rawId) === true &&
+          !rawIdHasCompletedDelegation.has(rawId))
+      ) {
+        continue;
+      }
+      if (!ownerIdxByRawId.has(rawId)) {
+        ownerIdxByRawId.set(rawId, idx);
+      }
+      const existing = mergedCardsByRawId.get(rawId) ?? [];
+      const byKey = new Map<string, number>();
+      for (let cIdx = 0; cIdx < existing.length; cIdx += 1) {
+        const c = existing[cIdx]!;
+        byKey.set(`${c.operationId ?? ''}\0${c.sessionId}`, cIdx);
+      }
+      const nextCards = [...existing];
+      for (const card of item.paDelegationCards) {
+        const key = `${card.operationId ?? ''}\0${card.sessionId}`;
+        const prevPos = byKey.get(key);
+        if (prevPos === undefined) {
+          byKey.set(key, nextCards.length);
+          nextCards.push(card);
+        } else {
+          nextCards[prevPos] = card;
+        }
+      }
+      mergedCardsByRawId.set(rawId, nextCards);
+    }
+
+    let modifiedDelegations = false;
+    const next = workingItems.map((item, idx) => {
+      if (!isToolCallItemSummary(item) || !item.paDelegationCards?.length) {
         return item;
       }
-      suppressedDelegations = true;
-      const { paDelegationCards: _prevCards, ...rest } = item;
-      return copyInternalItemMeta(item, rest);
+      const rawId = internalItemMeta.get(item)?.rawToolCallId ?? item.itemId;
+      const ownerIdx = ownerIdxByRawId.get(rawId);
+      if (ownerIdx !== idx) {
+        modifiedDelegations = true;
+        const { paDelegationCards: _prevCards, ...rest } = item;
+        return copyInternalItemMeta(item, rest);
+      }
+      const merged = mergedCardsByRawId.get(rawId)!;
+      if (
+        merged.length === item.paDelegationCards.length &&
+        merged.every((c, cIdx) => c === item.paDelegationCards![cIdx])
+      ) {
+        return item;
+      }
+      modifiedDelegations = true;
+      return copyInternalItemMeta(item, {
+        ...item,
+        paDelegationCards: merged,
+      });
     });
-    if (suppressedDelegations) workingItems = next;
+    if (modifiedDelegations) workingItems = next;
   }
 
   if (!hasPaSay) {
@@ -2080,6 +2610,7 @@ function reconcileAssistantPaSayItems(
         paSay: item.paSay,
         recordedAtMs: item.recordedAtMs,
         permissionPending: item.permission?.pending === true,
+        permissionBlocked: blockedRawIds.has(rawToolCallId),
       };
     }),
   );
@@ -2147,9 +2678,9 @@ function summarizeEntry(
   pendingOutcomes?: ReadonlyMap<string, unknown>,
   resolvedEntryId?: string,
 ) {
-  const rawEntryId = String(
-    entry?.id ?? (history ? identityAt(history, index) : `idx:${index}`),
-  );
+  const entryIdentity = history ? identityAt(history, index) : undefined;
+  const usePayloadDetailDigest = history === undefined;
+  const rawEntryId = String(entry?.id ?? entryIdentity ?? `idx:${index}`);
   const id = resolvedEntryId ?? rawEntryId;
   const fallbackItemId = (itemIndex: number) => {
     if (history) return `idx:${index}:${itemIndex}`;
@@ -2189,8 +2720,6 @@ function summarizeEntry(
           id,
           projectedItemId,
           pendingOutcomes,
-          rawEntryId,
-          rawCallId ?? identity,
         );
         return adjusted.value;
       }),
@@ -2238,7 +2767,9 @@ function summarizeEntry(
       undefined,
       entryTiming,
       projectedItemId,
-      rawEntryId,
+      entryIdentity,
+      undefined,
+      usePayloadDetailDigest,
     );
   });
   const fileDiffs = (Array.isArray(entry?.fileDiff) ? entry.fileDiff : [])
@@ -2300,7 +2831,7 @@ function summarizeEntry(
     id,
     rev: bump(
       projection,
-      `entry/${id}`,
+      entryRevKey(id),
       finalSummarizedItems.map((i) => `${i.itemId}:${i.rev}`).join(',') +
         `|${entry?.status}|${entryFinished}|${deliveryKind ?? ''}|${paDelivery ?? ''}|${JSON.stringify(paReplyTo)}|${JSON.stringify(paReactions)}|${JSON.stringify(paWakeup)}|${JSON.stringify(fileDiffs)}|${JSON.stringify(modelInfo)}|${JSON.stringify(metadata)}|${JSON.stringify(author)}`,
     ),
@@ -2345,18 +2876,77 @@ export function conversationConfigs(history: any[], queue: any[]): any[] {
   ];
 }
 
+function hasPendingNoticeForTarget(
+  pendingOutcomes: ReadonlyMap<string, unknown>,
+  entryId: string,
+  projectedItemId: string,
+): boolean {
+  if (pendingOutcomes.has(pendingNoticeKey(entryId, projectedItemId))) {
+    return true;
+  }
+  if (!entryId.includes('/') && !projectedItemId.includes('/')) {
+    return pendingOutcomes.has(`${entryId}/${projectedItemId}/notice`);
+  }
+  return false;
+}
+
+function getPendingPermissionForTarget(
+  pendingOutcomes: ReadonlyMap<string, unknown>,
+  entryId: string,
+  projectedItemId: string,
+  requestId: string | undefined,
+): { found: boolean; value: unknown } {
+  if (typeof requestId !== 'string' || requestId.length === 0) {
+    return { found: false, value: undefined };
+  }
+  const structuredKey = pendingPermissionKey(
+    entryId,
+    projectedItemId,
+    requestId,
+  );
+  if (pendingOutcomes.has(structuredKey)) {
+    return { found: true, value: pendingOutcomes.get(structuredKey) };
+  }
+  if (
+    !entryId.includes('/') &&
+    !projectedItemId.includes('/') &&
+    !requestId.includes('/')
+  ) {
+    const legacyKey = `${entryId}/${projectedItemId}/${requestId}`;
+    if (pendingOutcomes.has(legacyKey)) {
+      return { found: true, value: pendingOutcomes.get(legacyKey) };
+    }
+  }
+  return { found: false, value: undefined };
+}
+
+function pendingKeyTargetsEntry(key: string, entryId: string): boolean {
+  if (key.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(key);
+      if (
+        Array.isArray(parsed) &&
+        (parsed[0] === 'perm' || parsed[0] === 'notice') &&
+        parsed[1] === entryId
+      ) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  }
+  return !entryId.includes('/') && key.startsWith(`${entryId}/`);
+}
+
 function entryPendingKey(
   entryId: string,
   pendingOutcomes?: ReadonlyMap<string, unknown>,
-  rawEntryId?: string,
 ): string {
   if (!pendingOutcomes?.size) return '';
-  const prefix = `${entryId}/`;
-  const rawPrefix =
-    rawEntryId && rawEntryId !== entryId ? `${rawEntryId}/` : undefined;
   const parts: string[] = [];
   for (const [key, value] of pendingOutcomes) {
-    if (!key.startsWith(prefix) && (!rawPrefix || !key.startsWith(rawPrefix))) {
+    if (!pendingKeyTargetsEntry(key, entryId)) {
       continue;
     }
     parts.push(`${key}=${JSON.stringify(value)}`);
@@ -2369,41 +2959,27 @@ function applyPendingOverrideToItem(
   entryId: string,
   projectedItemId: string,
   pendingOutcomes?: ReadonlyMap<string, unknown>,
-  rawEntryId?: string,
-  rawItemId?: string,
 ): { value: any; overridden: boolean } {
   if (!pendingOutcomes?.size) return { value: raw, overridden: false };
-  const entryCandidates =
-    rawEntryId && rawEntryId !== entryId ? [entryId, rawEntryId] : [entryId];
-  const itemCandidates =
-    rawItemId && rawItemId !== projectedItemId
-      ? [projectedItemId, rawItemId]
-      : [projectedItemId];
   if (raw?.type === 'system_notice') {
-    for (const eId of entryCandidates) {
-      for (const iId of itemCandidates) {
-        if (pendingOutcomes.has(`${eId}/${iId}/notice`)) {
-          const { outcome: _outcome, ...meta } = raw.meta ?? {};
-          return { value: { ...raw, meta }, overridden: true };
-        }
-      }
+    if (hasPendingNoticeForTarget(pendingOutcomes, entryId, projectedItemId)) {
+      const { outcome: _outcome, ...meta } = raw.meta ?? {};
+      return { value: { ...raw, meta }, overridden: true };
     }
     return { value: raw, overridden: false };
   }
   const request = raw?.permissionRequest;
-  for (const eId of entryCandidates) {
-    for (const iId of itemCandidates) {
-      const key = `${eId}/${iId}/${request?.requestId}`;
-      if (
-        pendingOutcomes.has(key) &&
-        samePermissionOutcome(request?.outcome, pendingOutcomes.get(key))
-      ) {
-        return {
-          value: { ...raw, permissionRequest: { ...request, outcome: null } },
-          overridden: true,
-        };
-      }
-    }
+  const match = getPendingPermissionForTarget(
+    pendingOutcomes,
+    entryId,
+    projectedItemId,
+    request?.requestId,
+  );
+  if (match.found && samePermissionOutcome(request?.outcome, match.value)) {
+    return {
+      value: { ...raw, permissionRequest: { ...request, outcome: null } },
+      overridden: true,
+    };
   }
   return { value: raw, overridden: false };
 }
@@ -2414,29 +2990,20 @@ function itemHasPendingOverride(
   entryId: string,
   projectedItemId: string,
   pendingOutcomes?: ReadonlyMap<string, unknown>,
-  rawEntryId?: string,
-  rawItemId?: string,
 ): boolean {
   if (!pendingOutcomes?.size) return false;
-  const entryCandidates =
-    rawEntryId && rawEntryId !== entryId ? [entryId, rawEntryId] : [entryId];
-  const itemCandidates =
-    rawItemId && rawItemId !== projectedItemId
-      ? [projectedItemId, rawItemId]
-      : [projectedItemId];
   if (type === 'system_notice') {
-    return entryCandidates.some((eId) =>
-      itemCandidates.some((iId) => pendingOutcomes.has(`${eId}/${iId}/notice`)),
-    );
+    return hasPendingNoticeForTarget(pendingOutcomes, entryId, projectedItemId);
   }
   const request = item.get('permissionRequest');
   if (request == null) return false;
   const requestId = readString(readField(request, 'requestId'));
-  return entryCandidates.some((eId) =>
-    itemCandidates.some((iId) =>
-      pendingOutcomes.has(`${eId}/${iId}/${requestId}`),
-    ),
-  );
+  return getPendingPermissionForTarget(
+    pendingOutcomes,
+    entryId,
+    projectedItemId,
+    requestId,
+  ).found;
 }
 
 function summarizeLoroSubagentTask(
@@ -2534,6 +3101,7 @@ function summarizeLoroSubagentTask(
           undefined,
           projectedChildId,
           detailEntryKey,
+          identity,
         ),
       );
     }
@@ -2572,6 +3140,8 @@ function summarizeLoroSubagentTask(
           undefined,
           projectedChildId,
           detailEntryKey,
+          identity,
+          false,
         ),
       );
     }
@@ -2630,9 +3200,9 @@ function summarizeLoroItem(
   parentItemId?: string,
   entryTiming?: EntryTiming,
   projectedLocalId?: string,
-  rawEntryId?: string,
+  detailEntryKey?: string,
+  parentDetailKey?: string,
 ): ItemSummary {
-  const detailKey = rawEntryId ?? entryId;
   if (isLoroMap(rawItem)) {
     const type = readString(rawItem.get('type')) ?? 'unknown';
     const rawToolCallId =
@@ -2649,16 +3219,16 @@ function summarizeLoroItem(
         entryId,
         effectiveItemId,
         pendingOutcomes,
-        rawEntryId,
-        rawItemId,
       );
     const generation = index.generation;
     const version = index.containerVersionOf(rawItem.id);
     const detailVersion =
-      (projection.detailVersions.get(detailKey) ?? 0) +
+      (detailEntryKey
+        ? (projection.detailVersions.get(detailEntryKey) ?? 0)
+        : 0) +
       (projection.itemDetailVersions.get(identity) ?? 0) +
-      (parentItemId
-        ? (projection.itemDetailVersions.get(parentItemId) ?? 0)
+      (parentDetailKey
+        ? (projection.itemDetailVersions.get(parentDetailKey) ?? 0)
         : 0);
     if (!mayHavePending) {
       const cached = projection.loroItems.get(rawItem.id);
@@ -2688,7 +3258,7 @@ function summarizeLoroItem(
         identity,
         parentItemId,
         effectiveItemId,
-        detailKey,
+        detailEntryKey,
       );
     } else {
       const materialized: any = lightItem(rawItem);
@@ -2699,8 +3269,6 @@ function summarizeLoroItem(
             entryId,
             effectiveItemId,
             pendingOutcomes,
-            rawEntryId,
-            rawItemId,
           );
       const input =
         role === 'user' && adjusted.value?.type === 'text'
@@ -2720,7 +3288,9 @@ function summarizeLoroItem(
         parentItemId,
         entryTiming,
         effectiveItemId,
-        detailKey,
+        detailEntryKey,
+        parentDetailKey,
+        false,
       );
       if (adjusted.overridden) return value;
     }
@@ -2742,24 +3312,22 @@ function summarizeLoroItem(
   }
 
   let rawItemId = identity;
-  const plain = rawItem as any;
+  const plainItem = lightItem(rawItem) as any;
   if (
-    plain?.type === 'tool_call' &&
-    typeof plain.toolCallId === 'string' &&
-    plain.toolCallId.length > 0
+    plainItem?.type === 'tool_call' &&
+    typeof plainItem.toolCallId === 'string' &&
+    plainItem.toolCallId.length > 0
   ) {
-    rawItemId = plain.toolCallId;
+    rawItemId = plainItem.toolCallId;
   }
   const effectiveItemId = projectedLocalId ?? rawItemId;
   const adjusted = parentItemId
-    ? { value: plain, overridden: false }
+    ? { value: plainItem, overridden: false }
     : applyPendingOverrideToItem(
-        plain,
+        plainItem,
         entryId,
         effectiveItemId,
         pendingOutcomes,
-        rawEntryId,
-        rawItemId,
       );
   const input =
     role === 'user' && adjusted.value?.type === 'text'
@@ -2779,7 +3347,9 @@ function summarizeLoroItem(
     parentItemId,
     entryTiming,
     effectiveItemId,
-    detailKey,
+    detailEntryKey,
+    parentDetailKey,
+    false,
   );
 }
 
@@ -2816,21 +3386,23 @@ function summarizeLoroEntry(
     );
   }
 
+  const entryIdentity = identityAt(history, entryIndex);
   const rawId = readScalar(container.get('id'));
-  const rawEntryId = String(rawId ?? identityAt(history, entryIndex));
+  const rawEntryId = String(rawId ?? entryIdentity);
   const id = resolvedEntryId ?? rawEntryId;
   const generation = index.generation;
   const version = index.containerVersionOf(container.id);
+  const entryDetailVersion = projection.detailVersions.get(entryIdentity) ?? 0;
   const steerKey = steerLink
     ? `|s:${steerLink.targetId}:${steerLink.mode}`
     : '';
-  const pendingKey =
-    entryPendingKey(id, pendingOutcomes, rawEntryId) + steerKey;
+  const pendingKey = entryPendingKey(id, pendingOutcomes) + steerKey;
   const cached = projection.loroEntries.get(container.id);
   if (
     cached &&
     cached.generation === generation &&
     cached.version === version &&
+    cached.entryDetailVersion === entryDetailVersion &&
     cached.pendingKey === pendingKey &&
     cached.value.id === id
   ) {
@@ -2906,7 +3478,7 @@ function summarizeLoroEntry(
           undefined,
           entryTiming,
           projectedItemId,
-          rawEntryId,
+          entryIdentity,
         ),
       );
     }
@@ -2938,7 +3510,7 @@ function summarizeLoroEntry(
           undefined,
           entryTiming,
           projectedItemId,
-          rawEntryId,
+          entryIdentity,
         ),
       );
     }
@@ -3038,7 +3610,9 @@ function summarizeLoroEntry(
               undefined,
               undefined,
               projectedItemId,
-              rawEntryId,
+              entryIdentity,
+              undefined,
+              false,
             ),
           );
         }
@@ -3114,7 +3688,7 @@ function summarizeLoroEntry(
     id,
     rev: bump(
       projection,
-      `entry/${id}`,
+      entryRevKey(id),
       finalItems.map((i) => `${i.itemId}:${i.rev}`).join(',') +
         `|${rawStatus}|${finished}|${deliveryKind ?? ''}|${paDelivery ?? ''}|${JSON.stringify(paReplyTo)}|${JSON.stringify(paReactions)}|${JSON.stringify(paWakeup)}|${JSON.stringify(fileDiffs)}|${JSON.stringify(modelInfo)}|${JSON.stringify(metadata)}|${JSON.stringify(author)}`,
     ),
@@ -3140,6 +3714,7 @@ function summarizeLoroEntry(
   projection.loroEntries.set(container.id, {
     generation,
     version,
+    entryDetailVersion,
     pendingKey,
     value,
   });
@@ -3529,7 +4104,7 @@ function project(
           ? { deliveryKind: 'continue' as const }
           : {}),
         finished: false,
-        rev: bump(projection, `queue/${queuedId}`, JSON.stringify(item)),
+        rev: bump(projection, queueRevKey(queuedId), JSON.stringify(item)),
         timestamp:
           typeof item.timestamp === 'string' ? item.timestamp : undefined,
         items: queuedItems,

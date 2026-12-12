@@ -29,25 +29,16 @@ enum PaTranscript {
     item.type == "tool_call" && item.permission?.pending == true
   }
 
-  private static func isValidResolvedPaSay(_ say: ChatPaSay) -> Bool {
-    // Authoritative `PaSayPayload` records are valid canonical PA speech turns even when `parts`
-    // is empty (suppressing internal draft text fallback, 1:1 with `@lody/shared` `resolvePaSayTimelineItems`).
-    if !say.isProvisional { return true }
-    if !say.parts.isEmpty { return true }
-    if let emoji = say.react?.emoji.trimmingCharacters(in: .whitespacesAndNewlines), !emoji.isEmpty {
-      return true
-    }
-    return say.end == true
-  }
-
   /// Deduplicates streaming provisional and authoritative persisted `lody_pa_say` items inside one assistant turn.
   /// Pending-permission `lody_pa_say` calls are excluded until approved so their approval card is never swallowed.
+  /// Any non-pending `item.paSay` resolved by Runtime (including empty-`parts` payloads whose `spokeId` matches
+  /// `provisionalPaSaySpokeId`) counts as a valid logical say so internal draft text stays folded (1:1 with desktop).
   static func resolveSayItems(from items: [ChatItem]) -> [ResolvedSay] {
     var authoritativeSpokeIds = Set<String>()
     var authoritativeItemIds = Set<String>()
     for item in items {
       if isPendingPermissionToolCall(item) { continue }
-      guard let say = item.paSay, isValidResolvedPaSay(say), !say.isProvisional else { continue }
+      guard let say = item.paSay, !say.isProvisional else { continue }
       authoritativeSpokeIds.insert(say.spokeId)
       authoritativeItemIds.insert(item.itemId)
     }
@@ -56,7 +47,7 @@ enum PaTranscript {
     var resolved: [ResolvedSay] = []
     for (itemIndex, item) in items.enumerated() {
       if isPendingPermissionToolCall(item) { continue }
-      guard let say = item.paSay, isValidResolvedPaSay(say) else { continue }
+      guard let say = item.paSay else { continue }
       if say.isProvisional {
         if authoritativeItemIds.contains(item.itemId) || authoritativeSpokeIds.contains(say.spokeId) {
           continue
@@ -234,12 +225,32 @@ enum PaTranscript {
     var containsTail: Bool
   }
 
+  /// Matches `@lody/shared` `isPaNativeAssistantItem` + desktop `PaAssistantTurnView`:
+  /// items that act as native timeline boundaries (splitting fallback text runs even when a
+  /// native block such as an empty `plan` emits zero visible rows).
+  private static func isFallbackBreakItem(_ item: ChatItem) -> Bool {
+    if isPendingPermissionToolCall(item) { return true }
+    if item.isPaSay == true { return false }
+    if item.isAttachment { return true }
+    if ["plan", "proposed_plan", "goal", "system_notice"].contains(item.type) {
+      return true
+    }
+    if item.operation != nil && !item.hidesFromTranscript { return true }
+    if !(item.paDelegationCards?.isEmpty ?? true) { return true }
+    if item.type == "tool_call" && (item.kind == "switch_mode" || item.permission?.kind == "ask_user_question") {
+      return true
+    }
+    if item.proposal != nil || item.isChatFailure { return true }
+    return false
+  }
+
   private static func isInlineSurfaceItem(_ item: ChatItem) -> Bool {
     if isPendingPermissionToolCall(item) { return true }
     if item.isPaSay == true { return false }
     if item.isAttachment { return true }
     if item.type == "proposed_plan" && !item.hidesFromTranscript { return true }
     if item.type == "plan" && !(item.entries ?? []).isEmpty { return true }
+    if item.type == "goal" { return true }
     if item.operation != nil && !item.hidesFromTranscript { return true }
     if !(item.paDelegationCards?.isEmpty ?? true) { return true }
     if item.type == "tool_call" && (item.kind == "switch_mode" || item.permission?.kind == "ask_user_question") {
@@ -279,7 +290,7 @@ enum PaTranscript {
         }
         continue
       }
-      if isInlineSurfaceItem(item) {
+      if isFallbackBreakItem(item) {
         if let open = currentGroup {
           groups.append(open)
           currentGroup = nil
@@ -327,19 +338,30 @@ enum PaTranscript {
       return Projection(rows: [], rawRowIds: [], duplicateRowIds: [], duplicateDiagnostics: [])
     }
 
-    // Choose a synthetic row-ID namespace guaranteed disjoint from every actual `entry.id`
-    // so `ChatTranscript` item rows (`"\(entry.id):\(item.itemId)"`) can never collide with
-    // PA-generated synthetic rows (`duration`, `changes`, `say`, `fallback`, `fold`), even when
-    // a tool call literally has `toolCallId == "duration"` or `"changes"`.
+    // Choose a synthetic row-ID namespace guaranteed disjoint from every actual `entry.id` and
+    // `item.itemId` so real `ChatTranscript` item rows (`"\(entry.id):\(item.itemId)"`) can never
+    // collide with PA-generated or derived rows (`duration`, `changes`, `say`, `fallback`, `fold`,
+    // `operation`, `paDelegationCards`, `proposed_plan`, derived `:image:` rows).
     var syntheticPrefix = "__pa__"
     var prefixSeq = 1
-    while visibleEntries.contains(where: { $0.id.hasPrefix(syntheticPrefix) }) {
+    while visibleEntries.contains(where: { entry in
+      entry.id.hasPrefix(syntheticPrefix)
+        || entry.items.contains(where: { $0.itemId.hasPrefix(syntheticPrefix) })
+    }) {
       syntheticPrefix = "__pa_\(prefixSeq)__"
       prefixSeq += 1
     }
     func syntheticRowId(_ entryId: String, kind: String, suffix: String = "") -> String {
       let base = "\(syntheticPrefix):\(entryId.utf8.count):\(entryId):\(kind)"
       return suffix.isEmpty ? base : "\(base):\(suffix)"
+    }
+    var realRowOwnerEntryById: [String: String] = [:]
+    func isolateCrossEntryRowId(_ row: ChatRow, entryId: String) -> ChatRow {
+      if let owner = realRowOwnerEntryById[row.id], owner != entryId {
+        return row.withID(syntheticRowId(entryId, kind: "item", suffix: "\(row.itemID.utf8.count):\(row.itemID):\(row.id)"))
+      }
+      realRowOwnerEntryById[row.id] = entryId
+      return row
     }
 
     // Pass 1: Gather non-human user IDs (including hidden turns), server reaction maps,
@@ -579,7 +601,7 @@ enum PaTranscript {
         let hasWorkItems = entry.items.contains { item in
           if isPendingPermissionToolCall(item) { return false }
           if sayItemIds.contains(item.itemId) || item.isPaSay == true { return false }
-          if isInlineSurfaceItem(item) { return false }
+          if isFallbackBreakItem(item) { return false }
           if item.type == "thought" { return true }
           if item.type == "tool_call" { return true }
           if !resolvedSays.isEmpty && item.type == "text" {
@@ -626,20 +648,24 @@ enum PaTranscript {
               now: now
             )
             for processRow in expandedRows {
-              units.append(TimelineUnit(sortTimeMs: workTimeMs, entryOrder: entryIndex, itemOrder: itemOrder, row: processRow))
+              let isolatedRow = processRow.id.hasPrefix(syntheticPrefix)
+                ? processRow
+                : isolateCrossEntryRowId(processRow, entryId: entry.id)
+              units.append(TimelineUnit(sortTimeMs: workTimeMs, entryOrder: entryIndex, itemOrder: itemOrder, row: isolatedRow))
               itemOrder += 1
             }
           }
         }
 
         // Helper to emit a single inline card / pending-permission / delegation / operation / plan item.
-        func emitInlineCardItem(_ item: ChatItem, at cardTimeMs: Double) {
+        func emitInlineCardItem(_ item: ChatItem, itemIndex: Int, at cardTimeMs: Double) {
           if isPendingPermissionToolCall(item) {
             var pendingItem = item
             pendingItem.operation = nil
             pendingItem.paDelegationCards = nil
             pendingItem.isPaSay = nil
             pendingItem.paSay = nil
+            pendingItem.activityKind = nil
             var cardEntry = entry
             cardEntry.items = [pendingItem]
             let cardRows = ChatTranscript(entries: [cardEntry])
@@ -649,15 +675,23 @@ enum PaTranscript {
                   && $0.kind != "changesHeader" && $0.kind != "changes"
               }
             for cardRow in cardRows {
-              units.append(TimelineUnit(sortTimeMs: cardTimeMs, entryOrder: entryIndex, itemOrder: itemOrder, row: cardRow))
+              let isolatedRow = isolateCrossEntryRowId(cardRow, entryId: entry.id)
+              units.append(TimelineUnit(sortTimeMs: cardTimeMs, entryOrder: entryIndex, itemOrder: itemOrder, row: isolatedRow))
               itemOrder += 1
             }
             return
           }
           if item.isPaSay == true { return }
           if let operation = item.operation {
-            for opRow in operation.rows(entryID: entry.id, itemID: item.itemId) {
-              units.append(TimelineUnit(sortTimeMs: cardTimeMs, entryOrder: entryIndex, itemOrder: itemOrder, row: opRow))
+            for (opIdx, opRow) in operation.rows(entryID: entry.id, itemID: item.itemId).enumerated() {
+              let isolatedRow = opRow.withID(
+                syntheticRowId(
+                  entry.id,
+                  kind: "op",
+                  suffix: "\(itemIndex):\(item.itemId.utf8.count):\(item.itemId):\(opIdx):\(opRow.id)"
+                )
+              )
+              units.append(TimelineUnit(sortTimeMs: cardTimeMs, entryOrder: entryIndex, itemOrder: itemOrder, row: isolatedRow))
               itemOrder += 1
             }
             return
@@ -688,8 +722,15 @@ enum PaTranscript {
               )
             }
             let presentation = ChatOperationPresentation(cards: createdCards + replyCards, notices: [])
-            for opRow in presentation.rows(entryID: entry.id, itemID: item.itemId) {
-              units.append(TimelineUnit(sortTimeMs: cardTimeMs, entryOrder: entryIndex, itemOrder: itemOrder, row: opRow))
+            for (opIdx, opRow) in presentation.rows(entryID: entry.id, itemID: item.itemId).enumerated() {
+              let isolatedRow = opRow.withID(
+                syntheticRowId(
+                  entry.id,
+                  kind: "deleg",
+                  suffix: "\(itemIndex):\(item.itemId.utf8.count):\(item.itemId):\(opIdx):\(opRow.id)"
+                )
+              )
+              units.append(TimelineUnit(sortTimeMs: cardTimeMs, entryOrder: entryIndex, itemOrder: itemOrder, row: isolatedRow))
               itemOrder += 1
             }
             return
@@ -703,11 +744,38 @@ enum PaTranscript {
                 $0.kind != "duration" && $0.kind != "meta"
                   && $0.kind != "changesHeader" && $0.kind != "changes"
               }
-            for var cardRow in cardRows {
+            for (cardIdx, var cardRow) in cardRows.enumerated() {
               if cardRow.kind == "proposed_plan", cardRow.planIsLatest, !pendingPlanSwitchItemId.isEmpty {
                 cardRow.planPermissionItemID = pendingPlanSwitchItemId
               }
-              units.append(TimelineUnit(sortTimeMs: cardTimeMs, entryOrder: entryIndex, itemOrder: itemOrder, row: cardRow))
+              let isolatedRow: ChatRow
+              if cardRow.kind == "proposed_plan" || cardRow.kind == "image" || cardRow.kind == "imageStack" {
+                var rekeyed = cardRow.withID(
+                  syntheticRowId(
+                    entry.id,
+                    kind: "surface",
+                    suffix: "\(itemIndex):\(item.itemId.utf8.count):\(item.itemId):\(cardIdx):\(cardRow.id)"
+                  )
+                )
+                if !rekeyed.stack.isEmpty {
+                  rekeyed.stack = rekeyed.stack.enumerated().map { stackIdx, preview in
+                    ChatImagePreviewItem(
+                      id: syntheticRowId(
+                        entry.id,
+                        kind: "surfaceimg",
+                        suffix: "\(itemIndex):\(item.itemId.utf8.count):\(item.itemId):\(stackIdx):\(preview.id)"
+                      ),
+                      image: preview.image,
+                      localURI: preview.localURI,
+                      remoteURL: preview.remoteURL
+                    )
+                  }
+                }
+                isolatedRow = rekeyed
+              } else {
+                isolatedRow = isolateCrossEntryRowId(cardRow, entryId: entry.id)
+              }
+              units.append(TimelineUnit(sortTimeMs: cardTimeMs, entryOrder: entryIndex, itemOrder: itemOrder, row: isolatedRow))
               itemOrder += 1
             }
           }
@@ -811,16 +879,7 @@ enum PaTranscript {
             let recTs = (item.recordedAtMs != nil && item.recordedAtMs!.isFinite && item.recordedAtMs! > 0)
               ? item.recordedAtMs!
               : nil
-            let candidateMs: Double
-            if let sayTs, let recTs {
-              candidateMs = min(sayTs, recTs)
-            } else if let sayTs {
-              candidateMs = sayTs
-            } else if let recTs {
-              candidateMs = recTs
-            } else {
-              candidateMs = monotonicMs
-            }
+            let candidateMs = sayTs ?? recTs ?? monotonicMs
             let sayTimeMs = max(candidateMs, monotonicMs)
             monotonicMs = sayTimeMs
             let sayInteractive = say.isInteractive
@@ -894,16 +953,18 @@ enum PaTranscript {
           if !isPendingPermissionToolCall(item) && item.isPaSay == true {
             continue
           }
-          if isInlineSurfaceItem(item) {
+          if isFallbackBreakItem(item) {
             flushOpenFallback()
-            let cardTimeMs: Double
-            if item.type == "tool_call", let recMs = item.recordedAtMs, recMs.isFinite, recMs > 0 {
-              cardTimeMs = max(recMs, monotonicMs)
-            } else {
-              cardTimeMs = monotonicMs
+            if isInlineSurfaceItem(item) {
+              let cardTimeMs: Double
+              if item.type == "tool_call", let recMs = item.recordedAtMs, recMs.isFinite, recMs > 0 {
+                cardTimeMs = max(recMs, monotonicMs)
+              } else {
+                cardTimeMs = monotonicMs
+              }
+              monotonicMs = cardTimeMs
+              emitInlineCardItem(item, itemIndex: itemIdx, at: cardTimeMs)
             }
-            monotonicMs = cardTimeMs
-            emitInlineCardItem(item, at: cardTimeMs)
             continue
           }
         }
@@ -941,31 +1002,48 @@ enum PaTranscript {
       return lhs.itemOrder < rhs.itemOrder
     }
 
-    // Pass 4: Deduplicate row IDs deterministically, record collision diagnostics, and compute Telegram consecutive bubble groups.
+    // Pass 4: Deduplicate row IDs deterministically (never dropping a pending-permission row in
+    // favor of a non-pending row), record collision diagnostics, and compute Telegram bubble groups.
     let rawRowIds = units.map(\.row.id)
     var seenRowIds = Set<String>()
     var keptRowsById: [String: ChatRow] = [:]
+    var keptRowIndexById: [String: Int] = [:]
     var duplicateRowIds: [String] = []
     var duplicateDiagnostics: [DuplicateDiagnostic] = []
     var rows: [ChatRow] = []
     rows.reserveCapacity(units.count)
     for unit in units {
       if seenRowIds.insert(unit.row.id).inserted {
+        keptRowIndexById[unit.row.id] = rows.count
         keptRowsById[unit.row.id] = unit.row
         rows.append(unit.row)
       } else {
         duplicateRowIds.append(unit.row.id)
         let kept = keptRowsById[unit.row.id]
-        let hasPending = (kept?.kind == "tool_call" && kept?.attention == true)
-          || (unit.row.kind == "tool_call" && unit.row.attention)
-        duplicateDiagnostics.append(DuplicateDiagnostic(
-          rowId: unit.row.id,
-          entryId: unit.row.entryID,
-          itemId: unit.row.itemID,
-          keptKind: kept?.kind ?? "unknown",
-          droppedKind: unit.row.kind,
-          hasPendingPermission: hasPending
-        ))
+        let keptIsPending = kept?.kind == "tool_call" && kept?.attention == true
+        let incomingIsPending = unit.row.kind == "tool_call" && unit.row.attention
+        let hasPending = keptIsPending || incomingIsPending
+        if incomingIsPending && !keptIsPending, let prevIdx = keptRowIndexById[unit.row.id] {
+          rows[prevIdx] = unit.row
+          keptRowsById[unit.row.id] = unit.row
+          duplicateDiagnostics.append(DuplicateDiagnostic(
+            rowId: unit.row.id,
+            entryId: unit.row.entryID,
+            itemId: unit.row.itemID,
+            keptKind: unit.row.kind,
+            droppedKind: kept?.kind ?? "unknown",
+            hasPendingPermission: true
+          ))
+        } else {
+          duplicateDiagnostics.append(DuplicateDiagnostic(
+            rowId: unit.row.id,
+            entryId: unit.row.entryID,
+            itemId: unit.row.itemID,
+            keptKind: kept?.kind ?? "unknown",
+            droppedKind: unit.row.kind,
+            hasPendingPermission: hasPending
+          ))
+        }
       }
     }
     assignBubbleGroupPositions(&rows)
@@ -1082,7 +1160,7 @@ enum PaTranscript {
       if isPendingPermissionToolCall(item) { return false }
       if excludingSayItemIds.contains(item.itemId) || item.isPaSay == true { return false }
       if !includeDraftText && item.type == "text" { return false }
-      if isInlineSurfaceItem(item) { return false }
+      if isFallbackBreakItem(item) { return false }
       return true
     }
     guard !filtered.items.isEmpty else { return [] }
@@ -1095,12 +1173,28 @@ enum PaTranscript {
     return ChatTranscript(entries: [filtered], expandedWork: [entry.id], expandedThoughts: innerExpandedThoughts)
       .rows(processEntryID: entry.id, processStartID: "__subagent__", now: now)
       .filter { $0.kind != "duration" && $0.kind != "meta" }
-      .map { source in
-        guard source.kind == "summary" else { return source }
-        var row = source
-        row.id = thoughtSummaryIdPrefix + source.id
-        row.disclosed = expandedThoughts.contains(row.id)
-        return row
+      .enumerated()
+      .map { rowIndex, source in
+        if source.kind == "summary" {
+          var row = source.withID(thoughtSummaryIdPrefix + source.id)
+          row.disclosed = expandedThoughts.contains(row.id)
+          return row
+        }
+        if source.kind == "image" || source.kind == "imageStack" {
+          var row = source.withID("\(thoughtSummaryIdPrefix)img:\(rowIndex):\(source.id)")
+          if !row.stack.isEmpty {
+            row.stack = row.stack.enumerated().map { stackIdx, preview in
+              ChatImagePreviewItem(
+                id: "\(thoughtSummaryIdPrefix)imgitem:\(rowIndex):\(stackIdx):\(preview.id)",
+                image: preview.image,
+                localURI: preview.localURI,
+                remoteURL: preview.remoteURL
+              )
+            }
+          }
+          return row
+        }
+        return source
       }
   }
 }

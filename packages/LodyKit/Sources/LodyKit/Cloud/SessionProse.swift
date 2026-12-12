@@ -22,11 +22,13 @@ enum SessionProse {
         $0["type"] as? String == "proposed_plan" && ["delta", "completed"].contains($0["status"] as? String ?? "")
           && !(($0["markdown"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       }
+      var usedItemIDs = Set(items.compactMap { $0["itemId"] as? String })
       return items.compactMap { item in
         if !separatePlan, item["type"] as? String == "tool_call", item["kind"] as? String == "switch_mode",
            let itemID = item["itemId"] as? String, let plan = item["plan"] as? String,
            !plan.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-          return Item(entryID: id, itemID: ChatCarriedPlan.itemID(itemID), text: text(plan.trimmingCharacters(in: .whitespacesAndNewlines), role: "assistant"))
+          let planItemID = ChatCarriedPlan.itemID(itemID, avoiding: &usedItemIDs)
+          return Item(entryID: id, itemID: planItemID, text: text(plan.trimmingCharacters(in: .whitespacesAndNewlines), role: "assistant"))
         }
         guard let type = item["type"] as? String, ["text", "thought", "proposed_plan"].contains(type),
           type != "proposed_plan" || ["delta", "completed"].contains(item["status"] as? String ?? ""),

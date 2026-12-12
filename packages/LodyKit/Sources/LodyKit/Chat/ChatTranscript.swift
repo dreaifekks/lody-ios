@@ -136,10 +136,11 @@ extension ChatEntry {
             entry.items.contains(where: { $0.carriedPlan != nil }),
             !entry.items.contains(where: { $0.type == "proposed_plan" && !$0.hidesFromTranscript }) else { return entry }
       var result = entry
+      var usedItemIDs = Set(entry.items.map(\.itemId))
       result.items = entry.items.flatMap { item -> [ChatItem] in
         guard let markdown = item.carriedPlan else { return [item] }
         var plan = item
-        plan.itemId = ChatCarriedPlan.itemID(item.itemId)
+        plan.itemId = ChatCarriedPlan.itemID(item.itemId, avoiding: &usedItemIDs)
         plan.type = "proposed_plan"
         plan.markdown = markdown
         plan.status = "completed"
@@ -315,9 +316,10 @@ struct ChatItem: Decodable {
   var references: [ChatTextReference]? = nil
   struct Permission: Decodable {
     /// Lenient: a malformed option must not fail the whole transcript decode.
-    struct Option: Decodable { let optionId: String?; let name: String? }
+    struct Option: Decodable { let optionId: String?; let name: String?; let kind: String? }
     let requestId: String
     let pending: Bool
+    var kind: String? = nil
     var options: [Option]? = nil
     /// The option a settled request was answered with (runtime `chosenOptionId`).
     var chosenOptionId: String? = nil
@@ -434,6 +436,7 @@ struct ChatItem: Decodable {
   var isImage: Bool { type == "image" || type == "image_group" }
   var isAttachment: Bool { isImage || type == "file" || type == "local_attachment" }
   var toolName: String? = nil
+  var objective: String? = nil
   var recordedAtMs: Double? = nil
   var isPaSay: Bool? = nil
   var paSay: ChatPaSay? = nil
@@ -691,6 +694,62 @@ struct ChatRow: Equatable {
   var paBubble: ChatPaBubbleData? = nil
   var paWakeup: ChatPaWakeup? = nil
   var paFoldMeta: ChatItem.NoticeMeta? = nil
+
+  func withID(_ newID: String) -> ChatRow {
+    var copy = ChatRow(id: newID, entryID: entryID, kind: kind, text: text)
+    copy.references = references
+    copy.errorMeta = errorMeta
+    copy.errorRetry = errorRetry
+    copy.errorSignIn = errorSignIn
+    copy.planIsLatest = planIsLatest
+    copy.planPermissionItemID = planPermissionItemID
+    copy.planDecision = planDecision
+    copy.symbol = symbol
+    copy.itemID = itemID
+    copy.processStartID = processStartID
+    copy.actionable = actionable
+    copy.running = running
+    copy.attention = attention
+    copy.streaming = streaming
+    copy.localImageURI = localImageURI
+    copy.image = image
+    copy.stack = stack
+    copy.file = file
+    copy.fileDiff = fileDiff
+    copy.fileDiffs = fileDiffs
+    copy.attachments = attachments
+    copy.uploadProgress = uploadProgress
+    copy.workDurationMs = workDurationMs
+    copy.imageAsset = imageAsset
+    copy.subagent = subagent
+    copy.operation = operation
+    copy.proposal = proposal
+    copy.proposalDecidable = proposalDecidable
+    copy.proposalState = proposalState
+    copy.proposalInspection = proposalInspection
+    copy.operationCurrent = operationCurrent
+    copy.operationPeers = operationPeers
+    copy.operationCLIType = operationCLIType
+    copy.operationAgentType = operationAgentType
+    copy.detail = detail
+    copy.treeChild = treeChild
+    copy.treeLast = treeLast
+    copy.treeDown = treeDown
+    copy.group = group
+    copy.disclosed = disclosed
+    copy.author = author
+    copy.authorImage = authorImage
+    copy.authorName = authorName
+    copy.authorTime = authorTime
+    copy.readState = readState
+    copy.agentAuthor = agentAuthor
+    copy.authorSourceNavigable = authorSourceNavigable
+    copy.authorSourceTitle = authorSourceTitle
+    copy.paBubble = paBubble
+    copy.paWakeup = paWakeup
+    copy.paFoldMeta = paFoldMeta
+    return copy
+  }
 }
 
 /// Formatting shared by user-turn headers and local sends.
@@ -1476,7 +1535,7 @@ struct ChatTranscript {
           }
         case "text": break
         case "thought": row.symbol = "brain"
-        case "tool_call" where item.isContextCompaction:
+        case "tool_call" where item.isContextCompaction && item.permission?.pending != true:
           // Web `ToolCallBlock` compaction status: live while pending, then its outcome.
           let compacting = item.status == "pending" || item.status == "in_progress"
           let key: String
@@ -1503,6 +1562,10 @@ struct ChatTranscript {
           row.actionable = item.hasDetail == true || item.permission?.pending == true
         case "plan":
           row.text = (item.entries ?? []).map { planPrefix($0.status) + $0.content }.joined(separator: "\n")
+        case "goal":
+          let goalText = (item.objective ?? item.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+          row.text = goalText.isEmpty ? String(localized: "native.chat.transcript.event", bundle: .lody) : goalText
+          row.symbol = "target"
         case "subagent_task":
           row = ChatTranscript.subagentRow(entry: entry, item: item)
         default:

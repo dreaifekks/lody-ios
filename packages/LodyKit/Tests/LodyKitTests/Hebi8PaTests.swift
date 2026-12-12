@@ -969,6 +969,19 @@ final class Hebi8PaTests: XCTestCase {
           "permission": ["pending": true, "requestId": "req-changes"],
         ]
       ),
+      (
+        "context_compaction",
+        "perm-compact",
+        [
+          "itemId": "perm-compact",
+          "type": "tool_call",
+          "toolName": "Compact",
+          "title": "Compact context",
+          "activityKind": "context_compaction",
+          "status": "pending",
+          "permission": ["pending": true, "requestId": "req-compact"],
+        ]
+      ),
     ]
 
     let config = ChatPaConfig(enabled: true, style: "telegram", displayName: "Hebi8")
@@ -1385,5 +1398,217 @@ final class Hebi8PaTests: XCTestCase {
     let planBubbles = planFbRows.compactMap(\.paBubble)
     XCTAssertEqual(planBubbles.map(\.targetId), ["a-plan-fb", "a-plan-fb-fallback-1", "a-plan-fb-fallback-2"])
     XCTAssertEqual(planBubbles.map(\.timestampMs), [1_765_447_230_000.0, 1_765_447_230_000.0, 1_765_447_235_000.0])
+  }
+
+  func testDerivedRowNamespaceIsolationAnsweredQuestionEmptyPlanGoalAndProvisionalSpokeIdEmptySay() throws {
+    // Covers G01 (`ChatItem.Permission.kind` decoding for settled `ask_user_question`),
+    // G04 (operation `:created`, delegation `:card:pa-deleg:...`, and carried `:plan` row-ID isolation from pending permission tool IDs),
+    // G15 (empty `plan` and `goal` native boundaries splitting fallback targetIds),
+    // and G16 (completed empty-parts `paSay` whose `spokeId` matches `provisionalPaSaySpokeId` suppressing draft fallback).
+    let collisionPayload: [[String: Any]] = [
+      [
+        "id": "a",
+        "role": "assistant",
+        "status": "completed",
+        "finished": true,
+        "timestamp": "2025-12-11T10:00:00.000Z",
+        "startedAt": 1_765_447_200_000.0,
+        "endedAt": 1_765_447_210_000.0,
+        "items": [
+          [
+            "itemId": "op1",
+            "type": "operation_completion",
+            "operation": [
+              "cards": [
+                [
+                  "id": "child-op",
+                  "kind": "created",
+                  "sessionId": "child-op",
+                  "label": "Created session",
+                  "status": "succeeded",
+                ],
+              ],
+              "notices": [[String: Any]](),
+            ],
+          ],
+          [
+            "itemId": "op1:created",
+            "type": "tool_call",
+            "toolName": "Bash",
+            "title": "echo op1-created",
+            "status": "pending",
+            "permission": ["pending": true, "requestId": "req-op1-created"],
+          ],
+          [
+            "itemId": "d",
+            "type": "tool_call",
+            "toolName": "lody_session_create",
+            "title": "lody_session_create",
+            "status": "completed",
+            "paDelegationCards": [
+              ["kind": "create", "sessionId": "child", "status": "succeeded", "title": "Spawned child"],
+            ],
+          ],
+          [
+            "itemId": "d:created",
+            "type": "tool_call",
+            "toolName": "Bash",
+            "title": "echo d-created",
+            "status": "pending",
+            "permission": ["pending": true, "requestId": "req-d-created"],
+          ],
+          [
+            "itemId": "d:card:pa-deleg:0:child",
+            "type": "tool_call",
+            "toolName": "Bash",
+            "title": "echo d-card",
+            "status": "pending",
+            "permission": ["pending": true, "requestId": "req-d-card"],
+          ],
+          [
+            "itemId": "c",
+            "type": "tool_call",
+            "kind": "switch_mode",
+            "title": "Exit plan mode",
+            "status": "completed",
+            "plan": "# Implementation Plan\n1. Ship safely",
+          ],
+          [
+            "itemId": "c:plan",
+            "type": "tool_call",
+            "toolName": "Bash",
+            "title": "echo c-plan",
+            "status": "pending",
+            "permission": ["pending": true, "requestId": "req-c-plan"],
+          ],
+        ],
+      ],
+    ]
+    let collisionData = try JSONSerialization.data(withJSONObject: collisionPayload)
+    let collisionJson = try XCTUnwrap(String(data: collisionData, encoding: .utf8))
+    let preparedEntries = try PreparedChatEntries.decode(collisionJson)
+    let config = ChatPaConfig(enabled: true, style: "telegram", displayName: "Hebi8")
+    let collisionProj = PaTranscript.project(entries: preparedEntries, config: config, now: 1_765_447_215_000.0)
+    XCTAssertTrue(collisionProj.duplicateRowIds.isEmpty, "Unexpected duplicates: \(collisionProj.duplicateRowIds)")
+    XCTAssertEqual(Set(collisionProj.rawRowIds).count, collisionProj.rawRowIds.count)
+
+    let visibleCollisionRows = ChatOperationPresentation.visible(collisionProj.rows, expanded: [], titles: [:])
+    XCTAssertEqual(Set(visibleCollisionRows.map(\.id)).count, visibleCollisionRows.count)
+    for expectedPermItemId in ["op1:created", "d:created", "d:card:pa-deleg:0:child", "c:plan"] {
+      let permRow = try XCTUnwrap(
+        visibleCollisionRows.first { $0.id == "a:\(expectedPermItemId)" },
+        "Missing pending permission row for \(expectedPermItemId)"
+      )
+      XCTAssertEqual(permRow.kind, "tool_call")
+      XCTAssertEqual(permRow.itemID, expectedPermItemId)
+      XCTAssertTrue(permRow.attention)
+      XCTAssertTrue(permRow.actionable)
+    }
+    XCTAssertEqual(visibleCollisionRows.filter { $0.kind == "operationCard" }.count, 2)
+    XCTAssertEqual(visibleCollisionRows.filter { $0.kind == "proposed_plan" }.count, 1)
+
+    // G01 + G15 + G16
+    let boundaryEntries = try decodeEntries([
+      [
+        "id": "a-empty-plan",
+        "role": "assistant",
+        "status": "completed",
+        "finished": true,
+        "timestamp": "2025-12-11T10:00:20.000Z",
+        "startedAt": 1_765_447_220_000.0,
+        "endedAt": 1_765_447_221_000.0,
+        "items": [
+          ["itemId": "ep-t1", "type": "text", "text": "A"],
+          ["itemId": "ep-plan", "type": "plan", "entries": [[String: Any]]()],
+          ["itemId": "ep-t2", "type": "text", "text": "B"],
+        ],
+      ],
+      [
+        "id": "a-goal-q",
+        "role": "assistant",
+        "status": "completed",
+        "finished": true,
+        "timestamp": "2025-12-11T10:00:30.000Z",
+        "startedAt": 1_765_447_230_000.0,
+        "endedAt": 1_765_447_232_000.0,
+        "items": [
+          ["itemId": "gq-t1", "type": "text", "text": "Before goal"],
+          ["itemId": "gq-goal", "type": "goal", "objective": "Ship Hebi8 PA v3", "status": "active"],
+          ["itemId": "gq-t2", "type": "text", "text": "Between goal and question"],
+          [
+            "itemId": "gq-q1",
+            "type": "tool_call",
+            "kind": "other",
+            "title": "Clarify deployment window",
+            "status": "completed",
+            "hasDetail": true,
+            "permission": [
+              "requestId": "req-q1",
+              "pending": false,
+              "kind": "ask_user_question",
+              "chosenOptionId": "opt-now",
+              "options": [
+                ["optionId": "opt-now", "name": "Deploy now", "kind": "allow_once"],
+              ],
+            ],
+          ],
+          ["itemId": "gq-t3", "type": "text", "text": "After question"],
+        ],
+      ],
+      [
+        "id": "a-prov-empty",
+        "role": "assistant",
+        "status": "completed",
+        "finished": true,
+        "timestamp": "2025-12-11T10:00:40.000Z",
+        "startedAt": 1_765_447_240_000.0,
+        "endedAt": 1_765_447_241_000.0,
+        "items": [
+          ["itemId": "draft-priv", "type": "text", "text": "private"],
+          [
+            "itemId": "c",
+            "type": "tool_call",
+            "toolName": "lody_pa_say",
+            "isPaSay": true,
+            "status": "completed",
+            "paSay": [
+              "spokeId": "say_c",
+              "parts": [String](),
+              "streaming": false,
+              "authoritative": false,
+              "interactive": true,
+              "timestampMs": 1_765_447_240_000.0,
+            ],
+          ],
+        ],
+      ],
+    ])
+
+    let boundaryProj = PaTranscript.project(entries: boundaryEntries, config: config, now: 1_765_447_245_000.0)
+    XCTAssertTrue(boundaryProj.duplicateRowIds.isEmpty)
+
+    let emptyPlanRows = boundaryProj.rows.filter { $0.entryID == "a-empty-plan" }
+    XCTAssertEqual(emptyPlanRows.map(\.kind), ["pa_bubble", "pa_bubble"])
+    XCTAssertEqual(emptyPlanRows.compactMap { $0.paBubble?.targetId }, ["a-empty-plan", "a-empty-plan-fallback-1"])
+    XCTAssertEqual(emptyPlanRows.map(\.text), ["A", "B"])
+
+    let goalQRows = boundaryProj.rows.filter { $0.entryID == "a-goal-q" }
+    XCTAssertEqual(goalQRows.map(\.kind), ["pa_bubble", "goal", "pa_bubble", "tool_call", "pa_bubble"])
+    XCTAssertEqual(goalQRows.first { $0.kind == "goal" }?.text, "Ship Hebi8 PA v3")
+    XCTAssertEqual(
+      goalQRows.compactMap { $0.paBubble?.targetId },
+      ["a-goal-q", "a-goal-q-fallback-1", "a-goal-q-fallback-2"]
+    )
+
+    XCTAssertFalse(boundaryProj.rows.contains { $0.entryID == "a-prov-empty" && $0.kind == "pa_bubble" })
+    XCTAssertEqual(boundaryProj.rows.filter { $0.entryID == "a-prov-empty" && $0.kind == "duration" }.count, 1)
+    let expandedProvEmpty = PaTranscript.project(
+      entries: boundaryEntries,
+      config: config,
+      expandedWork: ["a-prov-empty"],
+      now: 1_765_447_245_000.0
+    )
+    XCTAssertTrue(expandedProvEmpty.duplicateRowIds.isEmpty)
+    XCTAssertTrue(expandedProvEmpty.rows.contains { $0.id == "a-prov-empty:draft-priv" && $0.kind == "text" })
   }
 }

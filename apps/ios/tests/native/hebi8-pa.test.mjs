@@ -17,6 +17,8 @@ const bundle = await build({
         extractPaSayFromToolItem,
         reconcilePaSayToolItems,
         extractPaDelegationCardsFromToolItem,
+        normalizePaReplyTo,
+        normalizePaReactions,
         paSayPartTargetId,
         provisionalPaSaySpokeId,
         classifyPaUserTurn,
@@ -27,6 +29,7 @@ const bundle = await build({
         projectSession,
         projectSessionFull,
         itemRev,
+        subagentRun,
       } from './packages/cloud-runtime/src/runtime/project.ts';
       export {
         resolvePaRpcTargetMachineId,
@@ -66,6 +69,8 @@ const {
   splitOversizedPaSayParts,
   extractPaSayFromToolItem,
   reconcilePaSayToolItems,
+  normalizePaReplyTo,
+  normalizePaReactions,
   paSayPartTargetId,
   provisionalPaSaySpokeId,
   classifyPaUserTurn,
@@ -74,6 +79,7 @@ const {
   projectSession,
   projectSessionFull,
   itemRev,
+  subagentRun,
   resolvePaRpcTargetMachineId,
   registerPa,
   PaReplyTo,
@@ -2251,5 +2257,753 @@ test('R3 F07 + F09.2 + F10 + S01: structured large/escaped PA & delegation paylo
       ],
     }),
     { kind: 'system_wake', label: 'Agent 消息' },
+  );
+});
+
+test('R3 G03 + G06 + G08: reject/cancelled/failed permission suppression, delegation dedup, strict pendingOutcomes scoping, and mixed Loro container approval routing', async () => {
+  const fixture = await openTestSession({
+    resolveTarget: () => ({ backend: 'loro', machineId: 'mac-mini' }),
+    seedServer(doc) {
+      const history = doc.getList('history');
+
+      // Entry 0 (`a`): duplicate raw toolCallId `c` (say -> reject_once), `d` (delegation -> allow_once),
+      // `c-cancel` (withdrawn/cancelled), and `c-fail` (streaming provisional followed by failed copy).
+      const e0 = history.pushContainer(new LoroMap());
+      e0.set('id', 'a');
+      e0.set('role', 'assistant');
+      e0.set('status', 'streaming');
+      e0.set('finished', false);
+      e0.set('timestamp', '2025-12-11T10:00:00.000Z');
+      const items0 = e0.setContainer('items', new LoroList());
+
+      const cStream = items0.pushContainer(new LoroMap());
+      cStream.set('type', 'tool_call');
+      cStream.set('toolCallId', 'c');
+      cStream.set('toolName', 'lody_pa_say');
+      cStream.set('status', 'in_progress');
+      cStream.set('rawInput', { parts: ['initial'] });
+
+      const cPerm = items0.pushContainer(new LoroMap());
+      cPerm.set('type', 'tool_call');
+      cPerm.set('toolCallId', 'c');
+      cPerm.set('toolName', 'lody_pa_say');
+      cPerm.set('status', 'pending');
+      cPerm.set('rawInput', { parts: ['unapproved'] });
+      cPerm.set('permissionRequest', {
+        requestId: 'req-reject',
+        options: [
+          { optionId: 'yes', name: 'Allow', kind: 'allow_once' },
+          { optionId: 'no', name: 'Reject', kind: 'reject_once' },
+        ],
+      });
+
+      const dStream = items0.pushContainer(new LoroMap());
+      dStream.set('type', 'tool_call');
+      dStream.set('toolCallId', 'd');
+      dStream.set('toolName', 'lody_session_chat');
+      dStream.set('status', 'in_progress');
+      dStream.set('rawInput', { sessionId: 'child-1', prompt: 'Check logs' });
+
+      const dPerm = items0.pushContainer(new LoroMap());
+      dPerm.set('type', 'tool_call');
+      dPerm.set('toolCallId', 'd');
+      dPerm.set('toolName', 'lody_session_chat');
+      dPerm.set('status', 'completed');
+      dPerm.set('rawInput', { sessionId: 'child-1', prompt: 'Check logs' });
+      dPerm.set('rawOutput', { sessionId: 'child-1', reply: 'All green' });
+      dPerm.set('permissionRequest', {
+        requestId: 'req-deleg',
+        options: [
+          { optionId: 'yes', name: 'Allow', kind: 'allow_once' },
+          { optionId: 'no', name: 'Reject', kind: 'reject_once' },
+        ],
+      });
+
+      const cCancelled = items0.pushContainer(new LoroMap());
+      cCancelled.set('type', 'tool_call');
+      cCancelled.set('toolCallId', 'c-cancel');
+      cCancelled.set('toolName', 'lody_pa_say');
+      cCancelled.set('status', 'completed');
+      cCancelled.set('rawInput', { parts: ['cancelled speech'] });
+      cCancelled.set('permissionRequest', {
+        requestId: 'req-cancelled',
+        options: [{ optionId: 'yes', name: 'Allow', kind: 'allow_once' }],
+        outcome: { outcome: 'cancelled' },
+      });
+
+      const cFail0 = items0.pushContainer(new LoroMap());
+      cFail0.set('type', 'tool_call');
+      cFail0.set('toolCallId', 'c-fail');
+      cFail0.set('toolName', 'lody_pa_say');
+      cFail0.set('status', 'in_progress');
+      cFail0.set('rawInput', { parts: ['initial before fail'] });
+
+      const cFail1 = items0.pushContainer(new LoroMap());
+      cFail1.set('type', 'tool_call');
+      cFail1.set('toolCallId', 'c-fail');
+      cFail1.set('toolName', 'lody_pa_say');
+      cFail1.set('status', 'failed');
+
+      // Entry 1 (`a#1`): plain JS objects inside LoroList (`G08` form 1)
+      const e1 = history.pushContainer(new LoroMap());
+      e1.set('id', 'a');
+      e1.set('role', 'assistant');
+      e1.set('status', 'streaming');
+      e1.set('finished', false);
+      e1.set('timestamp', '2025-12-11T10:00:05.000Z');
+      const items1 = e1.setContainer('items', new LoroList());
+      items1.push({
+        type: 'tool_call',
+        toolCallId: 'c',
+        toolName: 'Bash',
+        status: 'in_progress',
+      });
+      items1.push({
+        type: 'tool_call',
+        toolCallId: 'c',
+        toolName: 'Bash',
+        status: 'pending',
+        rawInput: { cmd: 'plain-list-obj' },
+        permissionRequest: {
+          requestId: 'req-plain-list',
+          options: [{ optionId: 'yes', name: 'Allow', kind: 'allow_once' }],
+        },
+      });
+
+      // Entry 2 (`a#2`): plain JS `items` array inside LoroMap (`G08` form 2)
+      const e2 = history.pushContainer(new LoroMap());
+      e2.set('id', 'a');
+      e2.set('role', 'assistant');
+      e2.set('status', 'streaming');
+      e2.set('finished', false);
+      e2.set('timestamp', '2025-12-11T10:00:10.000Z');
+      e2.set('items', [
+        {
+          type: 'tool_call',
+          toolCallId: 'c',
+          toolName: 'Bash',
+          status: 'in_progress',
+        },
+        {
+          type: 'tool_call',
+          toolCallId: 'c',
+          toolName: 'Bash',
+          status: 'pending',
+          rawInput: { cmd: 'plain-array' },
+          permissionRequest: {
+            requestId: 'req-plain-array',
+            options: [{ optionId: 'yes', name: 'Allow', kind: 'allow_once' }],
+          },
+        },
+      ]);
+    },
+  });
+
+  try {
+    const initial = fixture.events.at(-1);
+    assert.ok(initial);
+    const e0Before = initial.entries.find((e) => e.id === 'a');
+    assert.ok(e0Before);
+    // Before approval: 0 paSay and 0 paDelegationCards across all blocked/cancelled/failed items
+    for (const item of e0Before.items) {
+      assert.equal(item.paSay, undefined, `Unexpected paSay on ${item.itemId}`);
+      assert.equal(
+        item.paDelegationCards,
+        undefined,
+        `Unexpected paDelegationCards on ${item.itemId}`,
+      );
+    }
+
+    // Reject `c` via `reject_once` (`no`) and approve `d` via `allow_once` (`yes`)
+    const cPermItem = e0Before.items.find(
+      (i) => i.permission?.requestId === 'req-reject',
+    );
+    const dPermItem = e0Before.items.find(
+      (i) => i.permission?.requestId === 'req-deleg',
+    );
+    assert.ok(cPermItem && dPermItem);
+
+    const waitReject = fixture.nextEmit();
+    const rejectRes = await fixture.runtime.respondPermission({
+      sessionId: 's1',
+      entryId: 'a',
+      itemId: cPermItem.itemId,
+      requestId: 'req-reject',
+      optionId: 'no',
+    });
+    assert.equal(rejectRes.state, 'accepted');
+    await waitReject;
+
+    const waitAllow = fixture.nextEmit();
+    const allowDelegRes = await fixture.runtime.respondPermission({
+      sessionId: 's1',
+      entryId: 'a',
+      itemId: dPermItem.itemId,
+      requestId: 'req-deleg',
+      optionId: 'yes',
+    });
+    assert.equal(allowDelegRes.state, 'accepted');
+    await waitAllow;
+
+    const afterDecisions = fixture.events.at(-1);
+    const e0After = afterDecisions.entries.find((e) => e.id === 'a');
+    assert.ok(e0After);
+    // G03: Rejected `c` STILL emits 0 paSay across ALL physical copies!
+    for (const item of e0After.items.filter(
+      (i) => i.itemId === 'c' || i.itemId.startsWith('c#'),
+    )) {
+      assert.equal(item.paSay, undefined);
+    }
+    // G03: Approved duplicate `d` emits exactly 1 merged delegation card across both physical copies!
+    const allDelegCards = e0After.items.flatMap(
+      (i) => i.paDelegationCards ?? [],
+    );
+    assert.equal(allDelegCards.length, 1);
+    assert.equal(allDelegCards[0].sessionId, 'child-1');
+    assert.equal(allDelegCards[0].detail, 'All green');
+
+    // G08: Both mixed Loro storage forms (`a#1` plain object in LoroList & `a#2` plain array in LoroMap)
+    // support `itemDetail` and `respondPermission` without returning `item_not_found` or `stale`.
+    for (const [entryId, reqId] of [
+      ['a#1', 'req-plain-list'],
+      ['a#2', 'req-plain-array'],
+    ]) {
+      const targetEntry = afterDecisions.entries.find((e) => e.id === entryId);
+      assert.ok(targetEntry);
+      const targetPerm = targetEntry.items.find(
+        (i) => i.permission?.requestId === reqId,
+      );
+      assert.ok(targetPerm && targetPerm.permission?.pending === true);
+      const det = await fixture.runtime.itemDetail({
+        sessionId: 's1',
+        entryId,
+        itemId: targetPerm.itemId,
+      });
+      assert.equal(det.itemId, targetPerm.itemId);
+      assert.equal(det.rev, targetPerm.rev);
+      const waitMixed = fixture.nextEmit();
+      const ans = await fixture.runtime.respondPermission({
+        sessionId: 's1',
+        entryId,
+        itemId: targetPerm.itemId,
+        requestId: reqId,
+        optionId: 'yes',
+      });
+      assert.equal(ans.state, 'accepted');
+      await waitMixed;
+      const settledMixed = fixture.events
+        .at(-1)
+        .entries.find((e) => e.id === entryId);
+      const settledPerm = settledMixed.items.find(
+        (i) => i.permission?.requestId === reqId,
+      );
+      assert.equal(settledPerm?.permission?.pending, false);
+    }
+  } finally {
+    await fixture.close();
+  }
+
+  // G06: `pendingOutcomes` targeting `a/c/req` must NEVER pollute `a#1/c/req` or `a/c#<dup>/req`.
+  const docG06 = new LoroDoc();
+  const h06 = docG06.getList('history');
+  for (let idx = 0; idx < 2; idx += 1) {
+    const entry = h06.pushContainer(new LoroMap());
+    entry.set('id', 'a');
+    entry.set('role', 'assistant');
+    entry.set('status', 'completed');
+    entry.set('finished', true);
+    const list = entry.setContainer('items', new LoroList());
+    for (let k = 0; k < 2; k += 1) {
+      const tc = list.pushContainer(new LoroMap());
+      tc.set('type', 'tool_call');
+      tc.set('toolCallId', 'c');
+      tc.set('toolName', 'Bash');
+      tc.set('status', 'completed');
+      tc.set('permissionRequest', {
+        requestId: 'req',
+        options: [{ optionId: 'yes', name: 'Allow', kind: 'allow_once' }],
+        outcome: { outcome: 'selected', optionId: 'yes' },
+      });
+    }
+  }
+  docG06.commit();
+  const pendingMap = new Map([
+    ['a/c/req', { outcome: 'selected', optionId: 'yes' }],
+  ]);
+  const inc06 = projectSession(docG06, 'live', undefined, pendingMap);
+  const full06 = projectSessionFull(docG06, 'live', undefined, pendingMap);
+  assert.deepEqual(inc06.entries, full06.entries);
+  assert.equal(inc06.entries[0].items[0].permission?.pending, true);
+  assert.equal(inc06.entries[0].items[1].permission?.pending, false);
+  assert.equal(inc06.entries[1].items[0].permission?.pending, false);
+  assert.equal(inc06.entries[1].items[1].permission?.pending, false);
+});
+
+test('R3 G05 + G07 + G09: post-projection duplicate entry append + subagentRun stability, slash ID isolation, and Roost rawOutput-only detail rev bump', () => {
+  // G05: Project `a` FIRST, THEN append duplicate raw entry `a` (`a#1`), plus `subagent_task` runs.
+  const doc = new LoroDoc();
+  const history = doc.getList('history');
+
+  const makeEntryWithToolAndRun = (bodyLabel) => {
+    const entry = history.pushContainer(new LoroMap());
+    entry.set('id', 'a');
+    entry.set('role', 'assistant');
+    entry.set('status', 'completed');
+    entry.set('finished', true);
+    const items = entry.setContainer('items', new LoroList());
+
+    const tc = items.pushContainer(new LoroMap());
+    tc.set('type', 'tool_call');
+    tc.set('toolCallId', 'c');
+    tc.set('toolName', 'Read');
+    tc.set('status', 'completed');
+    tc.set('rawOutput', { body: bodyLabel });
+
+    const sub = items.pushContainer(new LoroMap());
+    sub.set('type', 'subagent_task');
+    sub.set('taskId', `task-${bodyLabel}`);
+    sub.set('status', 'completed');
+    const run = sub.setContainer('run', new LoroMap());
+    run.set('sessionId', `sub-${bodyLabel}`);
+    run.set('snapshot', { state: 'completed' });
+    const runItems = run.setContainer('items', new LoroList());
+    const childTc = runItems.pushContainer(new LoroMap());
+    childTc.set('type', 'tool_call');
+    childTc.set('toolCallId', 'c');
+    childTc.set('toolName', 'Read');
+    childTc.set('status', 'completed');
+    childTc.set('rawOutput', { childBody: bodyLabel });
+    return { entry, items, tc, sub, childTc };
+  };
+
+  const first = makeEntryWithToolAndRun('first');
+  doc.commit();
+
+  const p1 = projectSession(doc, 'live');
+  const f1 = projectSessionFull(doc, 'live');
+  assert.deepEqual(p1.entries, f1.entries);
+  assert.equal(p1.entries[0].items[0].rev, 1);
+  assert.equal(itemRev(doc, 'a', 'c'), 1);
+
+  // Now append second entry with raw ID 'a' -> becomes 'a#1'
+  const second = makeEntryWithToolAndRun('second');
+  doc.commit();
+
+  const p2 = projectSession(doc, 'live');
+  const f2 = projectSessionFull(doc, 'live');
+  assert.deepEqual(p2.entries, f2.entries);
+  assert.equal(p2.entries[0].items[0].rev, 1);
+  assert.equal(f2.entries[0].items[0].rev, 1);
+  assert.equal(itemRev(doc, 'a', 'c'), 1);
+  assert.equal(p2.entries[1].items[0].rev, 1);
+  assert.equal(itemRev(doc, 'a#1', 'c'), 1);
+
+  // Calling `subagentRun` and `projectSessionFull` repeatedly without edits must NEVER advance revs!
+  const subId0 = p2.entries[0].items[1].itemId;
+  const subId1 = p2.entries[1].items[1].itemId;
+  const subRev0Before = itemRev(doc, 'a', subId0);
+  const subRev1Before = itemRev(doc, 'a#1', subId1);
+  const run0Read1 = subagentRun(doc, 'a', subId0, first.sub);
+  const run1Read1 = subagentRun(doc, 'a#1', subId1, second.sub);
+  assert.equal(itemRev(doc, 'a', subId0), subRev0Before);
+  assert.equal(itemRev(doc, 'a#1', subId1), subRev1Before);
+  const p2Repeat = projectSession(doc, 'live');
+  const f2Repeat = projectSessionFull(doc, 'live');
+  assert.deepEqual(p2Repeat.entries, f2Repeat.entries);
+  assert.deepEqual(p2Repeat.entries, p2.entries);
+  const run0Read2 = subagentRun(doc, 'a', subId0, first.sub);
+  const run1Read2 = subagentRun(doc, 'a#1', subId1, second.sub);
+  assert.deepEqual(run0Read2, run0Read1);
+  assert.deepEqual(run1Read2, run1Read1);
+
+  // Mutating `second.childTc` rawOutput bumps ONLY `a#1`'s subagent run, leaving `a` at rev 1
+  second.childTc.set('rawOutput', { childBody: 'second-updated' });
+  doc.commit();
+  const p3 = projectSession(doc, 'live');
+  const f3 = projectSessionFull(doc, 'live');
+  assert.deepEqual(p3.entries, f3.entries);
+  assert.equal(p3.entries[0].items[0].rev, 1);
+  assert.equal(p3.entries[0].items[1].rev, subRev0Before);
+  assert.equal(p3.entries[1].items[1].rev, subRev1Before + 1);
+  assert.equal(itemRev(doc, 'a#1', subId1), subRev1Before + 1);
+
+  // G07: `(entryId: 'a', itemId: 'b/c')` vs `(entryId: 'a/b', itemId: 'c')` never collide in `revs` / `finalizedItems`
+  const slashDoc = new LoroDoc();
+  const slashHist = slashDoc.getList('history');
+  for (const [eId, tcId, outVal] of [
+    ['a', 'b/c', 'one'],
+    ['a/b', 'c', 'two'],
+  ]) {
+    const e = slashHist.pushContainer(new LoroMap());
+    e.set('id', eId);
+    e.set('role', 'assistant');
+    e.set('status', 'completed');
+    e.set('finished', true);
+    const list = e.setContainer('items', new LoroList());
+    const tc = list.pushContainer(new LoroMap());
+    tc.set('type', 'tool_call');
+    tc.set('toolCallId', tcId);
+    tc.set('toolName', 'Read');
+    tc.set('status', 'completed');
+    tc.set('rawOutput', { outVal });
+  }
+  slashDoc.commit();
+  const slashInc = projectSession(slashDoc, 'live');
+  const slashFull = projectSessionFull(slashDoc, 'live');
+  assert.deepEqual(slashInc.entries, slashFull.entries);
+  assert.equal(slashInc.entries[0].items[0].rev, 1);
+  assert.equal(slashInc.entries[1].items[0].rev, 1);
+  assert.equal(itemRev(slashDoc, 'a', 'b/c'), 1);
+  assert.equal(itemRev(slashDoc, 'a/b', 'c'), 1);
+
+  // G09: Roost (`historyOverride`) `rawOutput`-only streaming update increments item.rev, entry.rev, and itemRev
+  // while keeping untouched sibling items strictly reference-equal (`===`).
+  const roostDoc = new LoroDoc();
+  const roostTurnV1 = [
+    {
+      id: 'r-turn-1',
+      role: 'assistant',
+      status: 'streaming',
+      finished: false,
+      timestamp: '2025-12-11T10:00:00.000Z',
+      items: [
+        {
+          type: 'tool_call',
+          toolCallId: 'read',
+          toolName: 'Read',
+          status: 'in_progress',
+          rawOutput: { body: 'first' },
+        },
+        {
+          type: 'tool_call',
+          toolCallId: 'untouched',
+          toolName: 'Read',
+          status: 'completed',
+          rawOutput: { body: 'stable' },
+        },
+      ],
+    },
+  ];
+  const r1 = projectSession(
+    roostDoc,
+    'live',
+    undefined,
+    undefined,
+    undefined,
+    roostTurnV1,
+  );
+  assert.equal(r1.entries[0].rev, 1);
+  assert.equal(r1.entries[0].items[0].rev, 1);
+  assert.equal(r1.entries[0].items[1].rev, 1);
+  assert.equal(itemRev(roostDoc, 'r-turn-1', 'read'), 1);
+
+  const roostTurnV2 = [
+    {
+      ...roostTurnV1[0],
+      items: [
+        {
+          ...roostTurnV1[0].items[0],
+          rawOutput: { body: 'first-update' },
+        },
+        roostTurnV1[0].items[1],
+      ],
+    },
+  ];
+  const r2 = projectSession(
+    roostDoc,
+    'live',
+    undefined,
+    undefined,
+    undefined,
+    roostTurnV2,
+  );
+  const r2Full = projectSessionFull(
+    roostDoc,
+    'live',
+    undefined,
+    undefined,
+    undefined,
+    roostTurnV2,
+  );
+  assert.deepEqual(r2.entries, r2Full.entries);
+  assert.equal(r2.entries[0].rev, 2);
+  assert.equal(r2.entries[0].items[0].rev, 2);
+  assert.equal(itemRev(roostDoc, 'r-turn-1', 'read'), 2);
+  assert.strictEqual(r2.entries[0].items[1], r1.entries[0].items[1]);
+  assert.equal(r2.entries[0].items[1].rev, 1);
+});
+
+test('R3 G10 + G11 + G12 + G13 + G14 + G15: multi-record timestamp attribution, Unicode code-point limits, unbounded rawInput & 65-layer wrappers, delegation fidelity, conflicting Codex envelopes, and goal summary', () => {
+  const baseIso = '2025-12-11T10:00:00.000Z';
+  const baseMs = Date.parse(baseIso);
+  const doc = new LoroDoc();
+  const history = doc.getList('history');
+
+  // G10 Variant 1: provisional `c` (no timestamp) + authoritative `c` (`recordedAtMs: +1s`, `paSayTimestamp: +5s`) -> `+5s`
+  const eVar1 = history.pushContainer(new LoroMap());
+  eVar1.set('id', 'a-g10-1');
+  eVar1.set('role', 'assistant');
+  eVar1.set('status', 'completed');
+  eVar1.set('finished', true);
+  eVar1.set('timestamp', baseIso);
+  const itemsVar1 = eVar1.setContainer('items', new LoroList());
+  const v1a = itemsVar1.pushContainer(new LoroMap());
+  v1a.set('type', 'tool_call');
+  v1a.set('toolCallId', 'c');
+  v1a.set('toolName', 'lody_pa_say');
+  v1a.set('status', 'in_progress');
+  v1a.set('rawInput', { parts: ['hello'] });
+  const v1b = itemsVar1.pushContainer(new LoroMap());
+  v1b.set('type', 'tool_call');
+  v1b.set('toolCallId', 'c');
+  v1b.set('toolName', 'lody_pa_say');
+  v1b.set('status', 'completed');
+  v1b.set('recordedAtMs', baseMs + 1_000);
+  v1b.set('_meta', {
+    lody: {
+      paSayTimestamp: '2025-12-11T10:00:05.000Z',
+      paSay: { spokeId: 's_v1', parts: ['hello'] },
+    },
+  });
+
+  // G10 Variant 2: provisional `c` (no timestamp) + synthetic `pa_say_s_v2` (`recordedAtMs: +1s`, `paSayTimestamp: +5s`) -> `+5s`
+  const eVar2 = history.pushContainer(new LoroMap());
+  eVar2.set('id', 'a-g10-2');
+  eVar2.set('role', 'assistant');
+  eVar2.set('status', 'completed');
+  eVar2.set('finished', true);
+  eVar2.set('timestamp', baseIso);
+  const itemsVar2 = eVar2.setContainer('items', new LoroList());
+  const v2a = itemsVar2.pushContainer(new LoroMap());
+  v2a.set('type', 'tool_call');
+  v2a.set('toolCallId', 'c');
+  v2a.set('toolName', 'lody_pa_say');
+  v2a.set('status', 'in_progress');
+  v2a.set('rawInput', { parts: ['hello'] });
+  const v2b = itemsVar2.pushContainer(new LoroMap());
+  v2b.set('type', 'tool_call');
+  v2b.set('toolCallId', 'pa_say_s_v2');
+  v2b.set('toolName', 'lody_pa_say');
+  v2b.set('status', 'completed');
+  v2b.set('recordedAtMs', baseMs + 1_000);
+  v2b.set('_meta', {
+    lody: {
+      paSayTimestamp: '2025-12-11T10:00:05.000Z',
+      paSay: { spokeId: 's_v2', parts: ['hello'] },
+    },
+  });
+
+  // G10 Variant 3: provisional `c` (no timestamp) + duplicate `c` (`recordedAtMs: +5s`, NO authoritative timestamp) -> round baseline `baseMs`
+  const eVar3 = history.pushContainer(new LoroMap());
+  eVar3.set('id', 'a-g10-3');
+  eVar3.set('role', 'assistant');
+  eVar3.set('status', 'completed');
+  eVar3.set('finished', true);
+  eVar3.set('timestamp', baseIso);
+  const itemsVar3 = eVar3.setContainer('items', new LoroList());
+  const v3a = itemsVar3.pushContainer(new LoroMap());
+  v3a.set('type', 'tool_call');
+  v3a.set('toolCallId', 'c');
+  v3a.set('toolName', 'lody_pa_say');
+  v3a.set('status', 'in_progress');
+  v3a.set('rawInput', { parts: ['hello'] });
+  const v3b = itemsVar3.pushContainer(new LoroMap());
+  v3b.set('type', 'tool_call');
+  v3b.set('toolCallId', 'c');
+  v3b.set('toolName', 'lody_pa_say');
+  v3b.set('status', 'completed');
+  v3b.set('recordedAtMs', baseMs + 5_000);
+  v3b.set('rawInput', { parts: ['hello'] });
+
+  // G11 + G12 + G13 + G14 + G15 combined entry
+  const eEdge = history.pushContainer(new LoroMap());
+  eEdge.set('id', 'a-edges');
+  eEdge.set('role', 'assistant');
+  eEdge.set('status', 'completed');
+  eEdge.set('finished', true);
+  eEdge.set('timestamp', baseIso);
+  const edgeItems = eEdge.setContainer('items', new LoroList());
+
+  // G11 A1: 65,536 Unicode code points (`'x'.repeat(65535) + '🙂'`, UTF-16 length 65,537)
+  const emojiBoundaryPart = `${'x'.repeat(65_535)}🙂`;
+  const g11A1 = edgeItems.pushContainer(new LoroMap());
+  g11A1.set('type', 'tool_call');
+  g11A1.set('toolCallId', 'c-g11-a1');
+  g11A1.set('toolName', 'lody_pa_say');
+  g11A1.set('status', 'completed');
+  g11A1.set('_meta', {
+    lody: {
+      paSay: { spokeId: 's_g11_a1', parts: [emojiBoundaryPart] },
+    },
+  });
+
+  // G11 A2: 32,769 emojis (`'🙂'.repeat(32769)`, UTF-16 length 65,538, <= 65,536 code points)
+  const manyEmojisPart = '🙂'.repeat(32_769);
+  const g11A2 = edgeItems.pushContainer(new LoroMap());
+  g11A2.set('type', 'tool_call');
+  g11A2.set('toolCallId', 'c-g11-a2');
+  g11A2.set('toolName', 'lody_pa_say');
+  g11A2.set('status', 'completed');
+  g11A2.set('rawOutput', {
+    spokeId: 's_g11_a2',
+    parts: [manyEmojisPart],
+  });
+
+  // G12: 70,000-char single part & 34 parts in historical `rawInput`, plus 65-layer parsed `arguments` wrapper
+  const g12Long = edgeItems.pushContainer(new LoroMap());
+  g12Long.set('type', 'tool_call');
+  g12Long.set('toolCallId', 'c-g12-70k');
+  g12Long.set('toolName', 'lody_pa_say');
+  g12Long.set('status', 'completed');
+  g12Long.set('rawInput', { parts: ['a'.repeat(70_000)] });
+
+  const g12ManyParts = edgeItems.pushContainer(new LoroMap());
+  g12ManyParts.set('type', 'tool_call');
+  g12ManyParts.set('toolCallId', 'c-g12-34');
+  g12ManyParts.set('toolName', 'lody_pa_say');
+  g12ManyParts.set('status', 'completed');
+  g12ManyParts.set('rawInput', {
+    parts: Array.from({ length: 34 }, (_, idx) => `p-${idx}`),
+  });
+
+  let deepWrapped = { parts: ['hi-65'] };
+  for (let d = 0; d < 65; d += 1) {
+    deepWrapped = { arguments: deepWrapped };
+  }
+  const g12Deep = edgeItems.pushContainer(new LoroMap());
+  g12Deep.set('type', 'tool_call');
+  g12Deep.set('toolCallId', 'c-g12-deep');
+  g12Deep.set('toolName', 'lody_pa_say');
+  g12Deep.set('status', 'completed');
+  g12Deep.set('rawInput', deepWrapped);
+
+  // G13: 65 delegation items, 1,100-char title, and untrimmed `status: ' failed '` on completed tool
+  const longDelegTitle = 'T'.repeat(1_100);
+  const g13Deleg = edgeItems.pushContainer(new LoroMap());
+  g13Deleg.set('type', 'tool_call');
+  g13Deleg.set('toolCallId', 'd-g13');
+  g13Deleg.set('toolName', 'lody_session_create');
+  g13Deleg.set('status', 'completed');
+  g13Deleg.set('rawOutput', {
+    items: Array.from({ length: 65 }, (_, idx) => ({
+      sessionId: `child-${idx}`,
+      title: idx === 0 ? longDelegTitle : `Worker ${idx}`,
+      status: idx === 0 ? ' failed ' : 'succeeded',
+    })),
+  });
+
+  // G14 A: foreign server Codex envelope with conflicting `toolName: 'lody_pa_say'`
+  const g14Foreign = edgeItems.pushContainer(new LoroMap());
+  g14Foreign.set('type', 'tool_call');
+  g14Foreign.set('toolCallId', 'c-g14-foreign');
+  g14Foreign.set('toolName', 'lody_pa_say');
+  g14Foreign.set('status', 'completed');
+  g14Foreign.set('rawInput', {
+    server: 'other',
+    tool: 'lody_pa_say',
+    arguments: { parts: ['wrong'] },
+  });
+
+  // G14 B: `kind: 'switch_mode'` combined with `toolName: 'lody_pa_say'`
+  const g14Switch = edgeItems.pushContainer(new LoroMap());
+  g14Switch.set('type', 'tool_call');
+  g14Switch.set('toolCallId', 'c-g14-switch');
+  g14Switch.set('kind', 'switch_mode');
+  g14Switch.set('toolName', 'lody_pa_say');
+  g14Switch.set('status', 'completed');
+  g14Switch.set('rawInput', { parts: ['ok-switch'] });
+
+  // G15: `goal` item retains objective/title/status
+  const g15Goal = edgeItems.pushContainer(new LoroMap());
+  g15Goal.set('type', 'goal');
+  g15Goal.set('threadId', 'thread-1');
+  g15Goal.set('objective', 'do it');
+  g15Goal.set('status', 'active');
+
+  doc.commit();
+
+  const inc = projectSession(doc, 'live');
+  const full = projectSessionFull(doc, 'live');
+  assert.deepEqual(inc.entries, full.entries);
+
+  // Verify G10 timestamps match desktop `collectPaAssistantTimelineUnits`
+  assert.equal(inc.entries[0].items[0].paSay?.timestampMs, baseMs + 5_000);
+  assert.equal(inc.entries[1].items[0].paSay?.timestampMs, baseMs + 5_000);
+  assert.equal(inc.entries[2].items[0].paSay?.timestampMs, baseMs);
+
+  const projectedEdge = inc.entries[3].items;
+  // G11 A1 & A2
+  assert.equal(projectedEdge[0].paSay?.parts[0], emojiBoundaryPart);
+  assert.equal(projectedEdge[0].paSay?.parts[0].isWellFormed(), true);
+  assert.equal(projectedEdge[1].paSay?.parts[0], manyEmojisPart);
+  assert.equal(projectedEdge[1].paSay?.parts[0].isWellFormed(), true);
+
+  // G12
+  assert.equal(projectedEdge[2].paSay?.parts[0].length, 70_000);
+  assert.equal(projectedEdge[3].paSay?.parts.length, 34);
+  assert.deepEqual(projectedEdge[4].paSay?.parts, ['hi-65']);
+
+  // G13
+  assert.equal(projectedEdge[5].paDelegationCards?.length, 65);
+  assert.equal(projectedEdge[5].paDelegationCards?.[0]?.title, longDelegTitle);
+  assert.equal(projectedEdge[5].paDelegationCards?.[0]?.status, 'succeeded');
+  assert.equal(projectedEdge[5].paDelegationCards?.[64]?.sessionId, 'child-64');
+
+  // G14 A & B
+  assert.equal(projectedEdge[6].isPaSay, undefined);
+  assert.equal(projectedEdge[6].paSay, undefined);
+  assert.equal(projectedEdge[6].rev, 1);
+  assert.equal(itemRev(doc, 'a-edges', 'c-g14-foreign'), 1);
+  assert.equal(projectedEdge[7].isPaSay, true);
+  assert.deepEqual(projectedEdge[7].paSay?.parts, ['ok-switch']);
+
+  // G15
+  assert.equal(projectedEdge[8].type, 'goal');
+  assert.equal(projectedEdge[8].objective, 'do it');
+  assert.equal(projectedEdge[8].title, 'do it');
+  assert.equal(projectedEdge[8].status, 'active');
+
+  // G11 C & D: quote Unicode code-point slicing, 17-emoji reaction, and 129-emoji human author name
+  const emojiQuote = `${'x'.repeat(999)}🙂`;
+  const replyNormalized = normalizePaReplyTo({
+    targetId: 'u-1',
+    from: 'user',
+    quote: emojiQuote,
+  });
+  assert.equal(replyNormalized?.quote, emojiQuote);
+  assert.equal(replyNormalized?.quote.isWellFormed(), true);
+
+  const emoji17 = '🙂'.repeat(17);
+  assert.deepEqual(normalizePaReactions({ 'u-1': [emoji17] }), {
+    'u-1': [emoji17],
+  });
+
+  const humanAuthor129 = {
+    v: 1,
+    kind: 'human',
+    userId: 'user-emoji',
+    name: '🙂'.repeat(129),
+  };
+  assert.equal(
+    classifyPaUserWakeup({
+      id: 'u-human-emoji',
+      role: 'user',
+      author: humanAuthor129,
+      items: [
+        { type: 'text', text: '[Lody] This message was sent by another agent' },
+      ],
+    }),
+    null,
+  );
+  assert.deepEqual(
+    classifyPaUserTurn({
+      id: 'u-human-emoji',
+      role: 'user',
+      author: humanAuthor129,
+      items: [
+        { type: 'text', text: '[Lody] This message was sent by another agent' },
+      ],
+    }),
+    { kind: 'human' },
   );
 });

@@ -108,6 +108,65 @@ export type PaUserWakeupSummary =
 
 export type LanHubHostingKind = 'hub_only' | 'hub_and_agent';
 
+const HIGH_SURROGATE_RE = /[\ud800-\udbff]/;
+
+export function codePointLength(str: string): number {
+  const units = str.length;
+  if (!HIGH_SURROGATE_RE.test(str)) return units;
+  let count = units;
+  for (let i = 0; i < units - 1; i += 1) {
+    if (
+      (str.charCodeAt(i) & 0xfc00) === 0xd800 &&
+      (str.charCodeAt(i + 1) & 0xfc00) === 0xdc00
+    ) {
+      count -= 1;
+      i += 1;
+    }
+  }
+  return count;
+}
+
+export function isCodePointLengthAtMost(str: string, max: number): boolean {
+  const units = str.length;
+  if (units <= max) return true;
+  if (units > max * 2) return false;
+  if (!HIGH_SURROGATE_RE.test(str)) return false;
+  let count = 0;
+  for (let i = 0; i < units; i += 1) {
+    count += 1;
+    if (count > max) return false;
+    if (
+      i + 1 < units &&
+      (str.charCodeAt(i) & 0xfc00) === 0xd800 &&
+      (str.charCodeAt(i + 1) & 0xfc00) === 0xdc00
+    ) {
+      i += 1;
+    }
+  }
+  return true;
+}
+
+export function sliceCodePoints(str: string, maxCodePoints: number): string {
+  if (maxCodePoints <= 0) return '';
+  const units = str.length;
+  if (units <= maxCodePoints) return str;
+  let count = 0;
+  let i = 0;
+  while (i < units && count < maxCodePoints) {
+    if (
+      i + 1 < units &&
+      (str.charCodeAt(i) & 0xfc00) === 0xd800 &&
+      (str.charCodeAt(i + 1) & 0xfc00) === 0xdc00
+    ) {
+      i += 2;
+    } else {
+      i += 1;
+    }
+    count += 1;
+  }
+  return i >= units ? str : str.slice(0, i);
+}
+
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return undefined;
@@ -135,7 +194,13 @@ export function normalizePaQuickReactions(value: unknown): string[] {
   for (const item of value) {
     if (typeof item !== 'string') continue;
     const trimmed = item.trim();
-    if (!trimmed || trimmed.length > 16 || deduped.includes(trimmed)) continue;
+    if (
+      !trimmed ||
+      !isCodePointLengthAtMost(trimmed, 16) ||
+      deduped.includes(trimmed)
+    ) {
+      continue;
+    }
     deduped.push(trimmed);
     if (deduped.length >= 12) break;
   }
@@ -161,9 +226,9 @@ export function normalizeWorkspaceHebi8PaSetting(
   const hostMachineId = nonEmptyString(record.hostMachineId);
   if (
     !paSessionId ||
-    paSessionId.length > 256 ||
+    !isCodePointLengthAtMost(paSessionId, 256) ||
     !hostMachineId ||
-    hostMachineId.length > 256
+    !isCodePointLengthAtMost(hostMachineId, 256)
   ) {
     return null;
   }
@@ -193,11 +258,13 @@ export function normalizeWorkspaceHebi8PaSetting(
 
   const rawDisplayName = nonEmptyString(record.displayName);
   const displayName = rawDisplayName
-    ? rawDisplayName.slice(0, 48)
+    ? sliceCodePoints(rawDisplayName, 48)
     : HEBI8_PA_TITLE;
 
   const avatar =
-    typeof record.avatar === 'string' ? record.avatar.trim().slice(0, 512) : '';
+    typeof record.avatar === 'string'
+      ? sliceCodePoints(record.avatar.trim(), 512)
+      : '';
 
   let reactionWakeMode: PaReactionWakeMode = 'silent';
   if (
@@ -330,7 +397,7 @@ export function normalizePaReplyTo(value: unknown): PaReplyTo | undefined {
   const record = asRecord(value);
   if (!record) return undefined;
   const targetId = nonEmptyString(record.targetId);
-  if (!targetId || targetId.length > 256) return undefined;
+  if (!targetId || !isCodePointLengthAtMost(targetId, 256)) return undefined;
   const rawFrom = record.from ?? record.role;
   let from: PaReplyTo['from'] | undefined;
   if (rawFrom === 'pa' || rawFrom === 'assistant') {
@@ -342,12 +409,14 @@ export function normalizePaReplyTo(value: unknown): PaReplyTo | undefined {
   }
   if (!from) return undefined;
   const quote =
-    typeof record.quote === 'string' ? record.quote.slice(0, 1_000) : '';
+    typeof record.quote === 'string'
+      ? sliceCodePoints(record.quote, 1_000)
+      : '';
   const linkedSessionId = nonEmptyString(record.linkedSessionId);
   return {
     targetId,
     from,
-    ...(linkedSessionId && linkedSessionId.length <= 256
+    ...(linkedSessionId && isCodePointLengthAtMost(linkedSessionId, 256)
       ? { linkedSessionId }
       : {}),
     quote,
@@ -363,14 +432,24 @@ export function normalizePaReactions(
   let count = 0;
   for (const [rawTarget, rawEmojis] of Object.entries(record)) {
     const targetId = rawTarget.trim();
-    if (!targetId || targetId.length > 256 || !Array.isArray(rawEmojis)) {
+    if (
+      !targetId ||
+      !isCodePointLengthAtMost(targetId, 256) ||
+      !Array.isArray(rawEmojis)
+    ) {
       continue;
     }
     const emojis: string[] = [];
     for (const rawEmoji of rawEmojis) {
       if (typeof rawEmoji !== 'string') continue;
       const emoji = rawEmoji.trim();
-      if (!emoji || emoji.length > 32 || emojis.includes(emoji)) continue;
+      if (
+        !emoji ||
+        !isCodePointLengthAtMost(emoji, 32) ||
+        emojis.includes(emoji)
+      ) {
+        continue;
+      }
       emojis.push(emoji);
       if (emojis.length >= 24) break;
     }
@@ -1101,39 +1180,9 @@ function scanStreamingPaSayJsonAt(
   };
 }
 
-function parseStreamingPaSayObjectAt(
-  rawInput: unknown,
-  seenObjects: Set<object>,
+function extractDirectPaSayPayloadFromRecord(
+  record: Record<string, unknown>,
 ): ParsedStreamingPaSayInput | null {
-  if (typeof rawInput === 'string') {
-    return scanStreamingPaSayJsonAt(rawInput, 0, 0).parsed;
-  }
-  const record = asRecord(rawInput);
-  if (!record) return null;
-  if (seenObjects.has(record) || seenObjects.size >= 64) return null;
-  seenObjects.add(record);
-
-  if (isCodexEnvelope(record)) {
-    const wrapped =
-      record.arguments ?? (record as Record<string, unknown>).argumentsJson;
-    return wrapped !== undefined
-      ? parseStreamingPaSayObjectAt(wrapped, seenObjects)
-      : null;
-  }
-
-  if (typeof record.argumentsJson === 'string') {
-    const parsed = parseStreamingPaSayObjectAt(
-      record.argumentsJson,
-      seenObjects,
-    );
-    if (parsed) return parsed;
-  }
-
-  if (typeof record.arguments === 'string' || asRecord(record.arguments)) {
-    const parsed = parseStreamingPaSayObjectAt(record.arguments, seenObjects);
-    if (parsed) return parsed;
-  }
-
   const parts = Array.isArray(record.parts)
     ? record.parts
         .filter((part): part is string => typeof part === 'string')
@@ -1143,7 +1192,6 @@ function parseStreamingPaSayObjectAt(
   const replyTo = nonEmptyString(record.replyTo);
   const react = nonEmptyString(record.react);
   const end = record.end === true ? true : undefined;
-
   if (parts.length === 0 && !react && !end) return null;
   return {
     parts,
@@ -1154,15 +1202,62 @@ function parseStreamingPaSayObjectAt(
 }
 
 /**
- * Linear-time incremental parser for streaming `lody_pa_say` `rawInput`
+ * Linear-time iterative parser for streaming `lody_pa_say` `rawInput`
  * (1:1 with `@lody/shared` `parseStreamingPaSayInput`):
  * supports incomplete JSON strings, Codex `{ server, tool, arguments }` envelopes
- * (while isolating `toolSummary`), `argumentsJson` wrappers, and parsed objects.
+ * (while isolating `toolSummary`), arbitrarily deep `arguments` / `argumentsJson`
+ * object wrappers with ancestor cycle detection, and parsed objects.
  */
 export function parseStreamingPaSayInput(
   rawInput: unknown,
 ): ParsedStreamingPaSayInput | null {
-  return parseStreamingPaSayObjectAt(rawInput, new Set());
+  type StackFrame =
+    | { kind: 'visit'; value: unknown }
+    | { kind: 'eval_direct'; record: Record<string, unknown> }
+    | { kind: 'exit'; record: object };
+  const activeAncestors = new Set<object>();
+  const stack: StackFrame[] = [{ kind: 'visit', value: rawInput }];
+  while (stack.length > 0) {
+    const frame = stack.pop()!;
+    if (frame.kind === 'exit') {
+      activeAncestors.delete(frame.record);
+      continue;
+    }
+    if (frame.kind === 'eval_direct') {
+      const direct = extractDirectPaSayPayloadFromRecord(frame.record);
+      if (direct) return direct;
+      continue;
+    }
+    const current = frame.value;
+    if (typeof current === 'string') {
+      const parsed = scanStreamingPaSayJsonAt(current, 0, 0).parsed;
+      if (parsed) return parsed;
+      continue;
+    }
+    const record = asRecord(current);
+    if (!record) continue;
+    if (activeAncestors.has(record)) continue;
+    activeAncestors.add(record);
+    stack.push({ kind: 'exit', record });
+
+    if (isCodexEnvelope(record)) {
+      const wrapped =
+        record.arguments ?? (record as Record<string, unknown>).argumentsJson;
+      if (wrapped !== undefined) {
+        stack.push({ kind: 'visit', value: wrapped });
+      }
+      continue;
+    }
+
+    stack.push({ kind: 'eval_direct', record });
+    if (typeof record.arguments === 'string' || asRecord(record.arguments)) {
+      stack.push({ kind: 'visit', value: record.arguments });
+    }
+    if (typeof record.argumentsJson === 'string') {
+      stack.push({ kind: 'visit', value: record.argumentsJson });
+    }
+  }
+  return null;
 }
 
 export function parseStreamingPaSayParts(rawInput: unknown): string[] {
@@ -1172,7 +1267,7 @@ export function parseStreamingPaSayParts(rawInput: unknown): string[] {
 function parseIsoStringTimestampMs(value: unknown): number | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
-  if (!trimmed || trimmed.length > 64) return undefined;
+  if (!trimmed || !isCodePointLengthAtMost(trimmed, 64)) return undefined;
   const parsed = Date.parse(trimmed);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 }
@@ -1211,25 +1306,27 @@ function parseAuthoritativePaSayPayload(
   if (!payload) return null;
   if (typeof payload.spokeId !== 'string') return null;
   const spokeId = payload.spokeId.trim();
-  if (!spokeId || spokeId.length > 128) return null;
+  if (!spokeId || !isCodePointLengthAtMost(spokeId, 128)) return null;
   if (!Array.isArray(payload.parts) || payload.parts.length > 32) return null;
   const parts: string[] = [];
   for (const part of payload.parts) {
-    if (typeof part !== 'string' || part.length > 64 * 1024) return null;
+    if (typeof part !== 'string' || !isCodePointLengthAtMost(part, 64 * 1024)) {
+      return null;
+    }
     parts.push(part);
   }
   let replyTo: string | undefined;
   if (payload.replyTo !== undefined) {
     if (typeof payload.replyTo !== 'string') return null;
     const trimmed = payload.replyTo.trim();
-    if (!trimmed || trimmed.length > 256) return null;
+    if (!trimmed || !isCodePointLengthAtMost(trimmed, 256)) return null;
     replyTo = trimmed;
   }
   let react: string | undefined;
   if (payload.react !== undefined) {
     if (typeof payload.react !== 'string') return null;
     const trimmed = payload.react.trim();
-    if (!trimmed || trimmed.length > 32) return null;
+    if (!trimmed || !isCodePointLengthAtMost(trimmed, 32)) return null;
     react = trimmed;
   }
   let end: boolean | undefined;
@@ -1241,7 +1338,7 @@ function parseAuthoritativePaSayPayload(
     payload.timestamp !== undefined &&
     (typeof payload.timestamp !== 'string' ||
       payload.timestamp.length < 1 ||
-      payload.timestamp.length > 64)
+      !isCodePointLengthAtMost(payload.timestamp, 64))
   ) {
     return null;
   }
@@ -1312,6 +1409,7 @@ export function extractPaSayFromToolItem(
     content?: unknown;
   },
   fallbackTimestampMs: number,
+  options?: { includeRecordedAt?: boolean },
 ): PaSaySummary | null {
   if (item.status === 'failed') return null;
   let toolCallId = 'fallback';
@@ -1324,9 +1422,12 @@ export function extractPaSayFromToolItem(
   const streaming = !isCompleted;
   const isSynthetic = toolCallId.startsWith('pa_say_');
   const provisionalId = provisionalPaSaySpokeId(toolCallId);
+  const includeRecordedAt = options?.includeRecordedAt !== false;
 
   const metaLody = asRecord(asRecord(item._meta)?.lody);
-  const recordedAtMs = parseRecordedAtMs(item.recordedAtMs);
+  const recordedAtMs = includeRecordedAt
+    ? parseRecordedAtMs(item.recordedAtMs)
+    : undefined;
   const fromMeta = parseAuthoritativePaSayMeta(item._meta);
   const siblingPayloadTimestampMs =
     fromMeta?.timestampMs ??
@@ -1614,6 +1715,7 @@ export type ReconcilablePaSayToolItem = {
   readonly paSay?: PaSaySummary;
   readonly recordedAtMs?: number;
   readonly permissionPending?: boolean;
+  readonly permissionBlocked?: boolean;
 };
 
 export type ReconciledPaSayResult = {
@@ -1623,19 +1725,9 @@ export type ReconciledPaSayResult = {
 
 /**
  * Reconciles `isPaSay` tool items within an assistant turn against duplicate raw `toolCallId`s,
- * pending permission approvals, synthetic `pa_say_*` items, and duplicate `spokeId`s
- * (1:1 with `@lody/shared` `resolvePaSayTimelineItems`):
- * - Suppresses `paSay` across all physical copies sharing a `rawToolCallId` while any copy has
- *   `permissionPending === true` so unapproved speech never leaks before user approval.
- * - Merges non-empty records sharing the same raw `toolCallId` (preserving first non-empty `itemId`,
- *   earlier real timestamp across non-empty records, and preferring authoritative payloads) without
- *   polluting authoritative records from preceding empty in-progress records of the same `toolCallId`.
- * - Upgrades a matched non-synthetic provisional/empty `tool_call` in place to the authoritative
- *   `PaSaySummary` while preserving its stable `itemId`, earlier real `timestampMs`, and earliest
- *   logical `itemIndex` (`Math.min(auth.itemIndex, matched.itemIndex)`).
- * - Clears `paSay` on consumed synthetic/duplicate items (and defers ambiguous concurrent
- *   in-progress prefix synthetics until disambiguated) so double-display never occurs.
- * Returns `null` when no overrides are needed.
+ * blocked permission approvals (`pending` / `rejected` / `withdrawn`), failed secondary copies,
+ * synthetic `pa_say_*` items, and duplicate `spokeId`s (1:1 with `@lody/shared`
+ * `resolvePaSayTimelineItems` + desktop `collectPaAssistantTimelineUnits` timestamp attribution).
  */
 export function reconcilePaSayToolItems(
   items: readonly ReconcilablePaSayToolItem[],
@@ -1650,49 +1742,26 @@ export function reconcilePaSayToolItems(
     interactive: boolean;
     synthetic: boolean;
     isInProgress: boolean;
-    realFirstSeenMs?: number;
+    payloadTimestampMs?: number;
+    recordedAtMs?: number;
+    suppressedByFailure?: boolean;
   };
   type EmptyInProgressEntry = {
     itemIndex: number;
     itemId: string;
     rawId: string;
-    realFirstSeenMs?: number;
+    recordedAtMs?: number;
   };
 
-  const pendingRawIds = new Set<string>();
+  const blockedRawIds = new Set<string>();
+  let hasAnyPaSay = false;
   for (const item of items) {
-    if (item.permissionPending === true) {
-      pendingRawIds.add(item.rawToolCallId ?? item.itemId);
+    if (item.isPaSay) hasAnyPaSay = true;
+    if (item.permissionBlocked === true || item.permissionPending === true) {
+      blockedRawIds.add(item.rawToolCallId ?? item.itemId);
     }
   }
-
-  let needsReconcile = pendingRawIds.size > 0;
-  if (!needsReconcile) {
-    const seenSpokeCheck = new Set<string>();
-    const seenRawIdCheck = new Set<string>();
-    for (const item of items) {
-      if (!item.isPaSay) continue;
-      const rawId = item.rawToolCallId ?? item.itemId;
-      if (seenRawIdCheck.has(rawId)) {
-        needsReconcile = true;
-        break;
-      }
-      seenRawIdCheck.add(rawId);
-      if (item.status === 'failed') continue;
-      if (rawId.startsWith('pa_say_')) {
-        needsReconcile = true;
-        break;
-      }
-      if (item.paSay) {
-        if (seenSpokeCheck.has(item.paSay.spokeId)) {
-          needsReconcile = true;
-          break;
-        }
-        seenSpokeCheck.add(item.paSay.spokeId);
-      }
-    }
-  }
-  if (!needsReconcile) return null;
+  if (!hasAnyPaSay && blockedRawIds.size === 0) return null;
 
   const extracted: ExtractedEntry[] = [];
   const seenRawIds = new Map<string, number>();
@@ -1704,7 +1773,7 @@ export function reconcilePaSayToolItems(
     const item = items[itemIndex]!;
     if (!item.isPaSay) continue;
     const rawId = item.rawToolCallId ?? item.itemId;
-    if (pendingRawIds.has(rawId)) {
+    if (blockedRawIds.has(rawId)) {
       emptyInProgressByRawId.delete(rawId);
       if (item.paSay !== undefined) {
         suppressedIndices.add(itemIndex);
@@ -1713,6 +1782,18 @@ export function reconcilePaSayToolItems(
     }
     if (item.status === 'failed') {
       emptyInProgressByRawId.delete(rawId);
+      const prevIdx = seenRawIds.get(rawId);
+      if (prevIdx !== undefined) {
+        const prev = extracted[prevIdx]!;
+        if (!prev.authoritative) {
+          prev.suppressedByFailure = true;
+          suppressedIndices.add(prev.itemIndex);
+          seenRawIds.delete(rawId);
+        }
+      }
+      if (item.paSay !== undefined) {
+        suppressedIndices.add(itemIndex);
+      }
       continue;
     }
     const isSynthetic = rawId.startsWith('pa_say_');
@@ -1726,8 +1807,8 @@ export function reconcilePaSayToolItems(
             itemIndex: prevEmpty ? prevEmpty.itemIndex : itemIndex,
             itemId: prevEmpty ? prevEmpty.itemId : item.itemId,
             rawId,
-            realFirstSeenMs: pickEarlierPaSayTimestampMs(
-              prevEmpty?.realFirstSeenMs,
+            recordedAtMs: pickEarlierPaSayTimestampMs(
+              prevEmpty?.recordedAtMs,
               recordedMs,
             ),
           });
@@ -1738,10 +1819,8 @@ export function reconcilePaSayToolItems(
       continue;
     }
     emptyInProgressByRawId.delete(rawId);
-    const realTs = pickEarlierPaSayTimestampMs(
-      recordedMs,
-      item.paSay.timestampMs,
-    );
+    const payloadTs =
+      item.paSay.timestampMs > 0 ? item.paSay.timestampMs : undefined;
     const authoritative = item.paSay.authoritative === true;
     const interactive =
       item.paSay.interactive ?? (authoritative || !isInProgress);
@@ -1751,24 +1830,28 @@ export function reconcilePaSayToolItems(
       itemId: item.itemId,
       rawId,
       say:
-        (realTs ?? 0) !== item.paSay.timestampMs ||
         interactive !== item.paSay.interactive
-          ? { ...item.paSay, timestampMs: realTs ?? 0, interactive }
+          ? { ...item.paSay, interactive }
           : item.paSay,
       authoritative,
       interactive,
       synthetic: isSynthetic,
       isInProgress,
-      realFirstSeenMs: realTs,
+      payloadTimestampMs: payloadTs,
+      recordedAtMs: recordedMs,
     };
     const existingRawIdx = seenRawIds.get(rawId);
     if (existingRawIdx !== undefined) {
       const prev = extracted[existingRawIdx]!;
       const preferNext = entry.authoritative || !prev.authoritative;
       const chosen = preferNext ? entry : prev;
-      const mergedRealTs = pickEarlierPaSayTimestampMs(
-        prev.realFirstSeenMs,
-        entry.realFirstSeenMs,
+      const mergedPayloadTs = pickEarlierPaSayTimestampMs(
+        prev.payloadTimestampMs,
+        entry.payloadTimestampMs,
+      );
+      const mergedRecordedMs = pickEarlierPaSayTimestampMs(
+        prev.recordedAtMs,
+        entry.recordedAtMs,
       );
       const mergedInteractive = prev.interactive || entry.interactive;
       suppressedIndices.add(entry.itemIndex);
@@ -1778,11 +1861,12 @@ export function reconcilePaSayToolItems(
         logicalOrderIndex: prev.logicalOrderIndex,
         itemId: prev.itemId,
         interactive: mergedInteractive,
-        realFirstSeenMs: mergedRealTs,
+        payloadTimestampMs: mergedPayloadTs,
+        recordedAtMs: mergedRecordedMs,
         say: {
           ...chosen.say,
           interactive: mergedInteractive,
-          timestampMs: mergedRealTs ?? 0,
+          timestampMs: mergedPayloadTs ?? 0,
         },
       };
     } else {
@@ -1794,6 +1878,7 @@ export function reconcilePaSayToolItems(
   const bySpokeId: ExtractedEntry[] = [];
   const spokeIdIndex = new Map<string, number>();
   for (const entry of extracted) {
+    if (entry.suppressedByFailure) continue;
     const existingIdx = spokeIdIndex.get(entry.say.spokeId);
     if (existingIdx === undefined) {
       spokeIdIndex.set(entry.say.spokeId, bySpokeId.length);
@@ -1808,9 +1893,13 @@ export function reconcilePaSayToolItems(
         prev.synthetic);
     const chosen = preferNext ? entry : prev;
     const other = preferNext ? prev : entry;
-    const mergedRealTs = pickEarlierPaSayTimestampMs(
-      prev.realFirstSeenMs,
-      entry.realFirstSeenMs,
+    const mergedPayloadTs = pickEarlierPaSayTimestampMs(
+      chosen.payloadTimestampMs,
+      other.payloadTimestampMs,
+    );
+    const mergedRecordedMs = pickEarlierPaSayTimestampMs(
+      prev.recordedAtMs,
+      entry.recordedAtMs,
     );
     const mergedInteractive = prev.interactive || entry.interactive;
     const logicalOrderIndex = Math.min(
@@ -1834,11 +1923,12 @@ export function reconcilePaSayToolItems(
       logicalOrderIndex,
       itemId: items[targetItemIndex]!.itemId,
       interactive: mergedInteractive,
-      realFirstSeenMs: mergedRealTs,
+      payloadTimestampMs: mergedPayloadTs,
+      recordedAtMs: mergedRecordedMs,
       say: {
         ...chosen.say,
         interactive: mergedInteractive,
-        timestampMs: mergedRealTs ?? 0,
+        timestampMs: mergedPayloadTs ?? 0,
       },
     };
   }
@@ -1853,14 +1943,28 @@ export function reconcilePaSayToolItems(
     overrides.set(idx, undefined);
   }
 
+  const resolveSlotTimestampMs = (
+    payloadTs: number | undefined,
+    logicalSlotIndex: number,
+  ): number => {
+    const slotRecordedMs = parseRecordedAtMs(
+      items[logicalSlotIndex]?.recordedAtMs,
+    );
+    return pickEarlierPaSayTimestampMs(payloadTs, slotRecordedMs) ?? 0;
+  };
+
   const applySyntheticMatch = (authIdx: number, matchIdx: number) => {
     const auth = bySpokeId[authIdx]!;
     const matched = bySpokeId[matchIdx]!;
     matchedSynthetics.add(authIdx);
     consumedProvisionals.add(matchIdx);
-    const mergedRealTs = pickEarlierPaSayTimestampMs(
-      matched.realFirstSeenMs,
-      auth.realFirstSeenMs,
+    const provisionalTs = pickEarlierPaSayTimestampMs(
+      matched.payloadTimestampMs,
+      matched.recordedAtMs,
+    );
+    const mergedPayloadTs = pickEarlierPaSayTimestampMs(
+      provisionalTs,
+      auth.payloadTimestampMs,
     );
     const logicalOrderIndex = Math.min(
       auth.logicalOrderIndex,
@@ -1871,7 +1975,7 @@ export function reconcilePaSayToolItems(
     }
     overrides.set(matched.itemIndex, {
       ...auth.say,
-      timestampMs: mergedRealTs ?? 0,
+      timestampMs: resolveSlotTimestampMs(mergedPayloadTs, logicalOrderIndex),
       streaming: false,
       authoritative: true,
       interactive: true,
@@ -1884,9 +1988,9 @@ export function reconcilePaSayToolItems(
     const empty = emptyInProgressList[emptyIdx]!;
     matchedSynthetics.add(authIdx);
     consumedEmptyIndices.add(emptyIdx);
-    const mergedRealTs = pickEarlierPaSayTimestampMs(
-      empty.realFirstSeenMs,
-      auth.realFirstSeenMs,
+    const mergedPayloadTs = pickEarlierPaSayTimestampMs(
+      empty.recordedAtMs,
+      auth.payloadTimestampMs,
     );
     const logicalOrderIndex = Math.min(auth.logicalOrderIndex, empty.itemIndex);
     if (logicalOrderIndex !== empty.itemIndex) {
@@ -1894,7 +1998,7 @@ export function reconcilePaSayToolItems(
     }
     overrides.set(empty.itemIndex, {
       ...auth.say,
-      timestampMs: mergedRealTs ?? 0,
+      timestampMs: resolveSlotTimestampMs(mergedPayloadTs, logicalOrderIndex),
       streaming: false,
       authoritative: true,
       interactive: true,
@@ -2020,11 +2124,18 @@ export function reconcilePaSayToolItems(
   for (let idx = 0; idx < bySpokeId.length; idx += 1) {
     if (consumedProvisionals.has(idx) || deferredSynthetics.has(idx)) continue;
     const entry = bySpokeId[idx]!;
-    if (
-      !overrides.has(entry.itemIndex) &&
-      entry.say !== items[entry.itemIndex]!.paSay
-    ) {
-      overrides.set(entry.itemIndex, entry.say);
+    if (!overrides.has(entry.itemIndex)) {
+      const resolvedTs = resolveSlotTimestampMs(
+        entry.payloadTimestampMs,
+        entry.logicalOrderIndex,
+      );
+      const nextSay =
+        resolvedTs !== entry.say.timestampMs
+          ? { ...entry.say, timestampMs: resolvedTs }
+          : entry.say;
+      if (nextSay !== items[entry.itemIndex]!.paSay) {
+        overrides.set(entry.itemIndex, nextSay);
+      }
     }
   }
 
@@ -2072,12 +2183,22 @@ export function extractPaDelegationCardsFromToolItem(item: {
     inputRecord = parseJsonObjectString(item.rawInput);
   }
   const inputOperationId = pickNonEmptyString(inputRecord?.operationId);
-  const fallbackTitle = pickNonEmptyString(
+  const rawFallbackTitle = pickNonEmptyString(
     inputRecord?.title,
     inputRecord?.sessionTitle,
     inputRecord?.prompt,
     inputRecord?.task,
-  )?.slice(0, 120);
+  );
+  let fallbackTitle: string | undefined;
+  if (rawFallbackTitle) {
+    const sliced = rawFallbackTitle.slice(0, 120);
+    fallbackTitle =
+      sliced.length === 120 &&
+      rawFallbackTitle.length > 120 &&
+      (sliced.charCodeAt(119) & 0xfc00) === 0xd800
+        ? sliced.slice(0, 119)
+        : sliced;
+  }
 
   const outputRecords: Record<string, unknown>[] = [];
   const rawOut =
@@ -2135,7 +2256,8 @@ export function extractPaDelegationCardsFromToolItem(item: {
       derivedStatus = 'running';
     }
     const title = pickNonEmptyString(titleRaw, fallbackTitle);
-    const detail = pickNonEmptyString(detailRaw)?.slice(0, 240);
+    const rawDetail = pickNonEmptyString(detailRaw);
+    const detail = rawDetail ? sliceCodePoints(rawDetail, 240) : undefined;
     cards.push({
       kind,
       sessionId,
@@ -2277,7 +2399,7 @@ function extractPaUserTurnPlainText(entry: PaUserTurnLike): string {
 function extractSourceSessionTitle(text: string): string | undefined {
   const match = text.match(PA_SOURCE_SESSION_TITLE_RE);
   const title = match?.[1]?.trim();
-  return title ? title.slice(0, 48) : undefined;
+  return title ? sliceCodePoints(title, 48) : undefined;
 }
 
 type ParsedPaMessageAuthor =
@@ -2289,11 +2411,9 @@ function isBoundedNonEmptyString(
   value: unknown,
   maxLen = 256,
 ): value is string {
-  return (
-    typeof value === 'string' &&
-    value.trim().length >= 1 &&
-    value.trim().length <= maxLen
-  );
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return trimmed.length >= 1 && isCodePointLengthAtMost(trimmed, maxLen);
 }
 
 function readPaMessageAuthor(raw: unknown): ParsedPaMessageAuthor | undefined {
@@ -2369,7 +2489,7 @@ function readPaMessageAuthor(raw: unknown): ParsedPaMessageAuthor | undefined {
         role.revision < 0 ||
         !isBoundedNonEmptyString(role.name) ||
         typeof role.emoji !== 'string' ||
-        role.emoji.length > 64 ||
+        !isCodePointLengthAtMost(role.emoji, 64) ||
         (role.instanceId !== undefined &&
           !isBoundedNonEmptyString(role.instanceId)) ||
         (role.instanceLabel !== undefined &&

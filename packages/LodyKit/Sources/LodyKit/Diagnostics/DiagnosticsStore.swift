@@ -274,7 +274,7 @@ final class DiagnosticsStore: @unchecked Sendable {
   private static func metadata(_ fields: [String: String]) -> [String: String] {
     fields.filter { key, value in
       switch key {
-      case "activity", "native", "session", "serverErrorFingerprint":
+      case "activity", "native", "session", "serverErrorFingerprint", "entry", "item":
         return value.count == 16 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
       case "message", "attempt", "oneSignalApp", "requestId": return UUID(uuidString: value) != nil
       case "stage":
@@ -296,8 +296,11 @@ final class DiagnosticsStore: @unchecked Sendable {
       case "networkCode": return Int(value) != nil
       case "serverCode": return Self.attachmentServerCode(value) == value
       case "hasToken", "enabled", "identified", "authorized", "current", "configured", "registered", "accepted",
-           "hasView", "contractReady", "handshakeDeferred":
+           "hasView", "contractReady", "handshakeDeferred", "pendingPermission":
         return value == "true" || value == "false"
+      case "keptKind", "droppedKind":
+        return (1...32).contains(value.utf8.count)
+          && value.utf8.allSatisfy { (97...122).contains($0) || (65...90).contains($0) || (48...57).contains($0) || $0 == 95 }
       case "active", "unread", "serverUpdatedAt", "staleDate", "appState", "observed", "activities", "code", "count", "sessions", "link",
            "ageMs", "attempts", "generation":
         return value.count <= 32 && Double(value)?.isFinite == true

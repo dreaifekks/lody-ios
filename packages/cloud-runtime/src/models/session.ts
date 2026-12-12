@@ -85,6 +85,14 @@ export type ItemSummary =
   | {
       itemId: string;
       rev: number;
+      type: 'goal';
+      objective?: string;
+      title?: string;
+      status?: string;
+    }
+  | {
+      itemId: string;
+      rev: number;
       type: 'subagent_task';
       taskId: string;
       status: string;
