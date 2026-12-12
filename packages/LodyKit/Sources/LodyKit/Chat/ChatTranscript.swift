@@ -339,11 +339,12 @@ struct ChatOperationPresentation: Decodable {
       var row = source
       let expandKey = expandKeyForRow[row.id] ?? (row.entryID + ":" + row.itemID)
       let runKey = runGroupForRow[row.id] ?? expandKey
-      if row.kind == "operationHeader" { row.disclosed = expanded.contains(expandKey) }
+      let isSegmentExpanded = expanded.contains(runKey) || expanded.contains(expandKey)
+      if row.kind == "operationHeader" { row.disclosed = isSegmentExpanded }
       if let card = row.operation {
         if card.kind == "created" {
           counts[runKey, default: 0] += 1
-          if counts[runKey, default: 0] > 5 && !expanded.contains(expandKey) { return nil }
+          if counts[runKey, default: 0] > 5 && !isSegmentExpanded { return nil }
         }
         row.text = titles[card.sessionId]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if row.text.isEmpty { row.text = card.label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
@@ -489,16 +490,66 @@ struct ChatItem: Decodable {
 }
 
 struct ChatPaReplyTo: Codable, Equatable, Sendable {
+  static let maxPreviewQuoteCharacters = 140
+  static let maxWireQuoteUTF16Units = 1_000
+
   let targetId: String
   let from: String
   var linkedSessionId: String? = nil
   let quote: String
 
+  static func clampWireQuote(
+    _ text: String,
+    maxCharacters: Int? = nil,
+    maxUTF16Units: Int = maxWireQuoteUTF16Units
+  ) -> String {
+    guard maxUTF16Units > 0 else { return "" }
+    let charFits = maxCharacters.map { text.count <= $0 } ?? true
+    if charFits && text.utf16.count <= maxUTF16Units {
+      return text
+    }
+    let ellipsis = "..."
+    if maxUTF16Units <= ellipsis.utf16.count {
+      var tiny = ""
+      var usedUTF16 = 0
+      for scalar in text.unicodeScalars {
+        let w = scalar.utf16.count
+        if usedUTF16 + w > maxUTF16Units { break }
+        tiny.unicodeScalars.append(scalar)
+        usedUTF16 += w
+      }
+      return tiny
+    }
+    let utf16Budget = maxUTF16Units - ellipsis.utf16.count
+    let charBudget = maxCharacters.map { max(0, $0 - 1) } ?? Int.max
+    var out = ""
+    var usedChars = 0
+    var usedUTF16 = 0
+    for ch in text {
+      let chUTF16 = ch.utf16.count
+      if usedChars + 1 > charBudget || usedUTF16 + chUTF16 > utf16Budget {
+        break
+      }
+      out.append(ch)
+      usedChars += 1
+      usedUTF16 += chUTF16
+    }
+    if out.isEmpty, let first = text.first, charBudget > 0 {
+      for scalar in first.unicodeScalars {
+        let w = scalar.utf16.count
+        if usedUTF16 + w > utf16Budget { break }
+        out.unicodeScalars.append(scalar)
+        usedUTF16 += w
+      }
+    }
+    return out + ellipsis
+  }
+
   var wireDictionary: [String: Any] {
     var dict: [String: Any] = [
       "targetId": targetId,
       "from": from,
-      "quote": quote,
+      "quote": Self.clampWireQuote(quote),
     ]
     if let linkedSessionId, !linkedSessionId.isEmpty {
       dict["linkedSessionId"] = linkedSessionId

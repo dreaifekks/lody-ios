@@ -243,8 +243,10 @@ type SessionState = {
       baseVersion: string;
       atomicAncestor: boolean;
       ackUncertain?: boolean;
+      selectionSignature?: string;
     }
   >;
+  inFlightAtomicFramesByEntry?: Map<string, Uint8Array[]>;
   inFlightEntryMutations?: Map<string, Promise<unknown>>;
   inFlightPermissions?: Map<
     string,
@@ -1961,6 +1963,36 @@ function evict(state: SessionState) {
   sessions.delete(state.id);
   retireDoc(state);
 }
+function hasInFlightSessionControlMutation(state: SessionState): boolean {
+  return Boolean(
+    state.inFlightEntryMutations?.size ||
+    state.inFlightPermissions?.size ||
+    state.inFlightNotices?.size,
+  );
+}
+
+function settleBackgroundSessionAfterControlMutation(
+  state: SessionState,
+): void {
+  if (
+    state !== active &&
+    sessions.get(state.id) === state &&
+    !hasInFlightSessionControlMutation(state) &&
+    !state.pendingRoostDispatches?.size
+  ) {
+    if (state.working === undefined && !reserved.has(state.id)) {
+      evict(state);
+      const notify = (active ?? sessions.values().next().value)?.emit;
+      notify?.({
+        type: 'sessionSubscriptions',
+        ids: retainedSessionIds(),
+        reserved: reservedSessionIds(),
+      });
+    }
+    trimSessions();
+  }
+}
+
 function trimSessions() {
   const before = sessions.size;
   const notify = (active ?? sessions.values().next().value)?.emit;
@@ -1969,7 +2001,8 @@ function trimSessions() {
     if (
       state === active ||
       reserved.has(state.id) ||
-      state.pendingRoostDispatches?.size
+      state.pendingRoostDispatches?.size ||
+      hasInFlightSessionControlMutation(state)
     )
       continue;
     if (state.working === false) evict(state);
@@ -1989,7 +2022,8 @@ export function closeSession() {
     active?.working === undefined &&
     active &&
     !reserved.has(active.id) &&
-    !active.pendingRoostDispatches?.size
+    !active.pendingRoostDispatches?.size &&
+    !hasInFlightSessionControlMutation(active)
   )
     evict(active);
   active = undefined;
@@ -2010,7 +2044,8 @@ export function releaseReserve(id: string) {
     state &&
     state !== active &&
     state.working === undefined &&
-    !state.pendingRoostDispatches?.size
+    !state.pendingRoostDispatches?.size &&
+    !hasInFlightSessionControlMutation(state)
   ) {
     evict(state);
     const afterEvict = sessions.size;
@@ -5299,10 +5334,213 @@ function readPlainNoticeMetaRecord(rawMeta: unknown): Record<string, unknown> {
   return {};
 }
 
+const PROPOSAL_TERMINAL_OUTCOMES = new Set([
+  'saved',
+  'created',
+  'applied',
+  'dismissed',
+]);
+
+function isTerminalProposalOutcome(value: unknown): value is string {
+  return typeof value === 'string' && PROPOSAL_TERMINAL_OUTCOMES.has(value);
+}
+
+function recordInFlightAtomicFrame(
+  state: SessionState,
+  entryId: string,
+  frame: Uint8Array,
+): void {
+  state.inFlightAtomicFramesByEntry ??= new Map();
+  let list = state.inFlightAtomicFramesByEntry.get(entryId);
+  if (!list) {
+    list = [];
+    state.inFlightAtomicFramesByEntry.set(entryId, list);
+  }
+  if (!list.includes(frame)) {
+    list.push(frame);
+  }
+}
+
+function clearSupersededInFlightAtomicFrames(
+  state: SessionState,
+  entryId: string,
+  confirmedFrame: Uint8Array,
+  supersededFrames: readonly Uint8Array[],
+): void {
+  const list = state.inFlightAtomicFramesByEntry?.get(entryId);
+  if (!list) return;
+  const drop = new Set<Uint8Array>([confirmedFrame, ...supersededFrames]);
+  const remaining = list.filter((frame) => !drop.has(frame));
+  if (remaining.length === 0) {
+    state.inFlightAtomicFramesByEntry?.delete(entryId);
+  } else {
+    state.inFlightAtomicFramesByEntry?.set(entryId, remaining);
+  }
+}
+
+function findDocEntryIndex(doc: LoroDoc, entryId: string): number {
+  const history = doc.getList('history');
+  const seenEntryIds = new Set<string>();
+  for (let i = 0; i < history.length; i++) {
+    const entry = history.get(i);
+    const fallbackEntryId = entryFallbackIdentity(history, i);
+    const rawEntryIdVal =
+      entry instanceof LoroMap ? scalar(entry.get('id')) : (entry as any)?.id;
+    const resolvedEntryId = uniqueEntryId(
+      seenEntryIds,
+      rawEntryIdVal,
+      fallbackEntryId,
+      i,
+    );
+    if (resolvedEntryId === entryId) return i;
+  }
+  return -1;
+}
+
+/**
+ * Causally supersedes unconfirmed in-flight atomic Loro frames on `entryId` so
+ * that even if an earlier timed-out `append` lands on the server AFTER a remote
+ * sync observed `V0`, its CRDT list/map op is already in `stagedDoc`'s causal
+ * history and tombstoned/overwritten back to `confirmedDoc`'s baseline.
+ */
+function supersedePriorAtomicFramesInStage(
+  confirmedDoc: LoroDoc,
+  stagedDoc: LoroDoc,
+  entryId: string,
+  priorFrames: readonly Uint8Array[],
+): void {
+  if (priorFrames.length === 0) return;
+  const entryIdx = findDocEntryIndex(confirmedDoc, entryId);
+  if (entryIdx < 0) {
+    for (const frame of priorFrames) stagedDoc.import(frame);
+    return;
+  }
+  const confirmedHistory = confirmedDoc.getList('history');
+  const confirmedEntry = confirmedHistory.get(entryIdx);
+  if (!(confirmedEntry instanceof LoroMap)) {
+    if (!confirmedEntry || typeof confirmedEntry !== 'object') return;
+    const confirmedClone = structuredClone(confirmedEntry);
+    const keepHistoryOpIds = new Set<string>();
+    for (let i = 0; i < confirmedHistory.length; i++) {
+      if (i !== entryIdx) {
+        keepHistoryOpIds.add(identityAt(confirmedHistory, i));
+      }
+    }
+    const anchorBeforeOpId =
+      entryIdx > 0 ? identityAt(confirmedHistory, entryIdx - 1) : null;
+    for (const frame of priorFrames) {
+      stagedDoc.import(frame);
+    }
+    const stagedHistory = stagedDoc.getList('history');
+    for (let i = stagedHistory.length - 1; i >= 0; i--) {
+      if (!keepHistoryOpIds.has(identityAt(stagedHistory, i))) {
+        stagedHistory.delete(i, 1);
+      }
+    }
+    let insertIdx = 0;
+    if (anchorBeforeOpId !== null) {
+      let anchorIdx = -1;
+      for (let i = 0; i < stagedHistory.length; i++) {
+        if (identityAt(stagedHistory, i) === anchorBeforeOpId) {
+          anchorIdx = i;
+          break;
+        }
+      }
+      insertIdx =
+        anchorIdx >= 0
+          ? anchorIdx + 1
+          : Math.min(entryIdx, stagedHistory.length);
+    }
+    stagedHistory.insert(insertIdx, confirmedClone);
+    stagedDoc.commit();
+    return;
+  }
+
+  const confirmedEntryMapId = confirmedEntry.id;
+  const confirmedItems = confirmedEntry.get('items');
+  if (Array.isArray(confirmedItems)) {
+    const confirmedItemsClone = structuredClone(confirmedItems);
+    for (const frame of priorFrames) {
+      stagedDoc.import(frame);
+    }
+    const stagedHistory = stagedDoc.getList('history');
+    let stagedEntry: LoroMap | undefined;
+    for (let i = 0; i < stagedHistory.length; i++) {
+      const candidate = stagedHistory.get(i);
+      if (
+        candidate instanceof LoroMap &&
+        candidate.id === confirmedEntryMapId
+      ) {
+        stagedEntry = candidate;
+        break;
+      }
+    }
+    if (!stagedEntry) {
+      const idx = findDocEntryIndex(stagedDoc, entryId);
+      const fallback = idx >= 0 ? stagedHistory.get(idx) : undefined;
+      if (fallback instanceof LoroMap) stagedEntry = fallback;
+    }
+    if (stagedEntry) {
+      stagedEntry.set('items', confirmedItemsClone);
+      stagedDoc.commit();
+    }
+    return;
+  }
+
+  if (confirmedItems instanceof LoroList) {
+    const confirmedSlots: Array<
+      { isMap: true; opId: string } | { isMap: false; plainClone: unknown }
+    > = [];
+    for (let j = 0; j < confirmedItems.length; j++) {
+      const elem = confirmedItems.get(j);
+      if (elem instanceof LoroMap) {
+        confirmedSlots.push({
+          isMap: true,
+          opId: identityAt(confirmedItems, j),
+        });
+      } else {
+        confirmedSlots.push({
+          isMap: false,
+          plainClone: structuredClone(elem),
+        });
+      }
+    }
+    for (const frame of priorFrames) {
+      stagedDoc.import(frame);
+    }
+    const stagedHistory = stagedDoc.getList('history');
+    let stagedEntry: LoroMap | undefined;
+    for (let i = 0; i < stagedHistory.length; i++) {
+      const candidate = stagedHistory.get(i);
+      if (
+        candidate instanceof LoroMap &&
+        candidate.id === confirmedEntryMapId
+      ) {
+        stagedEntry = candidate;
+        break;
+      }
+    }
+    const stagedItems = stagedEntry?.get('items');
+    if (stagedItems instanceof LoroList) {
+      for (let k = stagedItems.length - 1; k >= 0; k--) {
+        if (!(stagedItems.get(k) instanceof LoroMap)) {
+          stagedItems.delete(k, 1);
+        }
+      }
+      for (let j = 0; j < confirmedSlots.length; j++) {
+        const slot = confirmedSlots[j]!;
+        if (!slot.isMap) {
+          stagedItems.insert(Math.min(j, stagedItems.length), slot.plainClone);
+        }
+      }
+      stagedDoc.commit();
+    }
+  }
+}
+
 function reconcileUnsentEntryStateOnDoc(
   state: SessionState,
   entryId: string,
-  options: { markMissingAsNotOnServer: boolean },
 ): boolean {
   let changed = false;
   for (const [k, pending] of [...state.unsent.entries()]) {
@@ -5330,8 +5568,6 @@ function reconcileUnsentEntryStateOnDoc(
       if (!located || !req || req.requestId !== reqId || req.outcome != null) {
         state.unsent.delete(k);
         changed = true;
-      } else if (options.markMissingAsNotOnServer) {
-        pending.ackUncertain = false;
       }
       continue;
     }
@@ -5352,11 +5588,12 @@ function reconcileUnsentEntryStateOnDoc(
       const applied = Object.entries(pending.outcome).every(
         ([field, val]) => currentMeta[field] === val,
       );
-      if (applied) {
+      const terminalSettled =
+        isTerminalProposalOutcome(pending.outcome.outcome) &&
+        isTerminalProposalOutcome(currentMeta.outcome);
+      if (applied || terminalSettled) {
         state.unsent.delete(k);
         changed = true;
-      } else if (options.markMissingAsNotOnServer) {
-        pending.ackUncertain = false;
       }
     }
   }
@@ -5368,24 +5605,47 @@ async function syncAtomicUnsentFromRemoteIfNeeded(
   entryId: string,
   currentKey: string,
   canReuseIdenticalCachedFrame: boolean,
+  options?: { syncSameKeyUncertainNonAtomic?: boolean },
 ): Promise<void> {
-  reconcileUnsentEntryStateOnDoc(state, entryId, {
-    markMissingAsNotOnServer: false,
-  });
+  reconcileUnsentEntryStateOnDoc(state, entryId);
+  const priorFrames = state.inFlightAtomicFramesByEntry?.get(entryId) ?? [];
+  const cachedCurrent = state.unsent.get(currentKey);
   let needsRemoteDisambiguation = false;
-  for (const [k, pending] of state.unsent) {
-    if (
-      !pending.atomicAncestor ||
-      pending.ackUncertain === false ||
-      !unsentKeyTargetsEntry(k, entryId)
-    ) {
-      continue;
+  if (priorFrames.length > 0) {
+    const isSoleIdenticalFrame =
+      canReuseIdenticalCachedFrame &&
+      cachedCurrent !== undefined &&
+      priorFrames.length === 1 &&
+      priorFrames[0] === cachedCurrent.update;
+    if (!isSoleIdenticalFrame) {
+      needsRemoteDisambiguation = true;
     }
-    if (canReuseIdenticalCachedFrame && k === currentKey) {
-      continue;
+  }
+  if (!needsRemoteDisambiguation) {
+    for (const [k, pending] of state.unsent) {
+      if (
+        pending.ackUncertain === false ||
+        !unsentKeyTargetsEntry(k, entryId)
+      ) {
+        continue;
+      }
+      if (!pending.atomicAncestor) {
+        if (
+          options?.syncSameKeyUncertainNonAtomic &&
+          k === currentKey &&
+          !canReuseIdenticalCachedFrame
+        ) {
+          needsRemoteDisambiguation = true;
+          break;
+        }
+        continue;
+      }
+      if (canReuseIdenticalCachedFrame && k === currentKey) {
+        continue;
+      }
+      needsRemoteDisambiguation = true;
+      break;
     }
-    needsRemoteDisambiguation = true;
-    break;
   }
   if (!needsRemoteDisambiguation) return;
 
@@ -5414,9 +5674,7 @@ async function syncAtomicUnsentFromRemoteIfNeeded(
   if (sessions.get(state.id) !== state || !targetIsCurrent(state)) {
     throw new Error('session_not_ready');
   }
-  const pruned = reconcileUnsentEntryStateOnDoc(state, entryId, {
-    markMissingAsNotOnServer: true,
-  });
+  const pruned = reconcileUnsentEntryStateOnDoc(state, entryId);
   if (pruned) {
     persistSessionDocIfManaged(state);
     if (active === state) scheduleEmit(state, 'live');
@@ -5604,9 +5862,13 @@ function locateDocItem(
   }
   return undefined;
 }
-function locateEntryAndItem(entryId: string, itemId: string) {
-  const state = active;
-  if (!state) return undefined;
+function locateEntryAndItem(
+  entryId: string,
+  itemId: string,
+  targetState: SessionState | undefined = active,
+) {
+  const state = targetState;
+  if (!state || state.docFreed) return undefined;
   const history = historyList(state);
   const docHistory = state.doc.getList('history');
   const isRoost = Boolean(state.roostWindow);
@@ -5792,14 +6054,22 @@ function locateEntryAndItem(entryId: string, itemId: string) {
   }
   return undefined;
 }
-function locateItem(entryId: string, itemId: string) {
-  return locateEntryAndItem(entryId, itemId)?.item;
+function locateItem(
+  entryId: string,
+  itemId: string,
+  targetState: SessionState | undefined = active,
+) {
+  return locateEntryAndItem(entryId, itemId, targetState)?.item;
 }
 const DETAIL_LIMIT = 512 * 1024;
-function locateRunItem(entryId: string, itemId: string) {
+function locateRunItem(
+  entryId: string,
+  itemId: string,
+  targetState: SessionState | undefined = active,
+) {
   const path = decodeSubagentChildItemId(itemId);
   if (!path) return;
-  const parent: any = locateItem(entryId, path[0])?.toJSON();
+  const parent: any = locateItem(entryId, path[0], targetState)?.toJSON();
   if (parent?.type !== 'subagent_task' || !Array.isArray(parent.run?.items))
     return;
   const seenChildIds = new Set<string>();
@@ -5891,6 +6161,71 @@ export async function itemDetail(args: {
     nextCursor: truncated ? String(next) : undefined,
   };
 }
+type EvaluatedPermissionSelection =
+  | { status: 'stale' }
+  | { status: 'invalid_option' }
+  | { status: 'invalid_answers' }
+  | {
+      status: 'ok';
+      outcome: Record<string, unknown>;
+      selectionSignature: string;
+    };
+
+function evaluatePermissionSelection(
+  item: { get(key: string): unknown } | undefined,
+  current: any,
+  args: {
+    requestId: string;
+    optionId: string;
+    answers?: unknown;
+  },
+): EvaluatedPermissionSelection {
+  if (!item || !current || current.requestId !== args.requestId) {
+    return { status: 'stale' };
+  }
+  const options: any[] = Array.isArray(current.options) ? current.options : [];
+  const selected = options.find((o) => o?.optionId === args.optionId);
+  if (!selected) {
+    return { status: 'invalid_option' };
+  }
+  const selectedKind =
+    typeof selected.kind === 'string' ? selected.kind : undefined;
+  const isReject = Boolean(selectedKind?.startsWith('reject'));
+  const itemKind = scalar(item.get('kind'));
+  const reqKind = typeof current.kind === 'string' ? current.kind : undefined;
+  const isAskQuestion =
+    reqKind === 'ask_user_question' || itemKind === 'ask_user_question';
+  const meta = parseQuestionMeta(current._meta);
+  if (!meta && isAskQuestion && !isReject) {
+    return { status: 'invalid_answers' };
+  }
+  let outcome: Record<string, unknown> = {
+    outcome: 'selected',
+    optionId: args.optionId,
+  };
+  if (meta && !isReject) {
+    try {
+      outcome = questionOutcome(args.optionId, meta, args.answers);
+    } catch {
+      return { status: 'invalid_answers' };
+    }
+  }
+  const selectionSignature = JSON.stringify([
+    args.requestId,
+    args.optionId,
+    selectedKind ?? null,
+    isReject,
+    isAskQuestion,
+    meta ?? null,
+    outcome,
+  ]);
+  return {
+    status: 'ok',
+    outcome,
+    selectionSignature,
+  };
+}
+
 export async function respondPermission(args: {
   sessionId: string;
   entryId: string;
@@ -5903,34 +6238,23 @@ export async function respondPermission(args: {
   if (!state || state.id !== args.sessionId || !sessionControlsReady(state))
     throw new Error('session_not_ready');
   if (!targetIsCurrent(state)) throw new Error('workspace_changed');
-  const located = locateEntryAndItem(args.entryId, args.itemId);
+  const located = locateEntryAndItem(args.entryId, args.itemId, state);
   const item = located?.item;
   const targetTurnId = located?.rawEntryId ?? args.entryId;
   const request = item?.get('permissionRequest');
   const current: any =
     request instanceof LoroMap ? request.toJSON() : (request ?? undefined);
-  if (!item || !current || current.requestId !== args.requestId)
-    return { state: 'stale' as const };
-  const options: any[] = Array.isArray(current.options) ? current.options : [];
-  if (!options.some((o) => o?.optionId === args.optionId))
+  const initialEval = evaluatePermissionSelection(item, current, args);
+  if (initialEval.status === 'stale') return { state: 'stale' as const };
+  if (initialEval.status === 'invalid_option') {
     throw new Error('invalid_option');
-  const key = pendingPermissionKey(args.entryId, args.itemId, args.requestId);
-  const meta = parseQuestionMeta(current._meta);
-  const selected = options.find((o) => o?.optionId === args.optionId);
-  const isReject = selected?.kind?.startsWith('reject');
-  if (
-    !meta &&
-    (current.kind === 'ask_user_question' ||
-      item.get('kind') === 'ask_user_question') &&
-    !isReject
-  )
+  }
+  if (initialEval.status === 'invalid_answers') {
     throw new Error('invalid_answers');
-  let outcome: Record<string, unknown> = {
-    outcome: 'selected',
-    optionId: args.optionId,
-  };
-  if (meta && !isReject)
-    outcome = questionOutcome(args.optionId, meta, args.answers);
+  }
+  const key = pendingPermissionKey(args.entryId, args.itemId, args.requestId);
+  const outcome = initialEval.outcome;
+  const initialSelectionSignature = initialEval.selectionSignature;
   const isRoost = state.target?.backend === 'roost';
   const roostUnsentOutcome = isRoost
     ? state.roostUnsentPermissions?.get(key)
@@ -5995,7 +6319,9 @@ export async function respondPermission(args: {
         );
         if (!uploaded) throw new Error('upload_failed');
         state.roostUnsentPermissions.delete(key);
-        scheduleEmit(state, state.ready ? 'live' : state.status);
+        if (active === state) {
+          scheduleEmit(state, state.ready ? 'live' : state.status);
+        }
         return { state: 'accepted' as const };
       } catch (error) {
         if (error instanceof RoostCloudHistoryRequestError) {
@@ -6011,6 +6337,7 @@ export async function respondPermission(args: {
       if (state.inFlightPermissions.get(key)?.promise === runRoost) {
         state.inFlightPermissions.delete(key);
       }
+      settleBackgroundSessionAfterControlMutation(state);
     }
   }
   const existingUnsent = state.unsent.get(key);
@@ -6035,6 +6362,7 @@ export async function respondPermission(args: {
         const canReuseInitialFrame = Boolean(
           initialCached &&
           samePermissionOutcome(initialCached.outcome, outcome) &&
+          initialCached.selectionSignature === initialSelectionSignature &&
           (!initialCached.atomicAncestor ||
             initialCached.baseVersion === docVersionKey(state.doc)),
         );
@@ -6043,11 +6371,16 @@ export async function respondPermission(args: {
           args.entryId,
           key,
           canReuseInitialFrame,
+          { syncSameKeyUncertainNonAtomic: true },
         );
         if (sessions.get(state.id) !== state || !targetIsCurrent(state)) {
           throw new Error('session_not_ready');
         }
-        const liveItem = locateEntryAndItem(args.entryId, args.itemId)?.item;
+        const liveItem = locateEntryAndItem(
+          args.entryId,
+          args.itemId,
+          state,
+        )?.item;
         const liveReqRaw = liveItem?.get('permissionRequest');
         const liveReq: any =
           liveReqRaw instanceof LoroMap
@@ -6057,47 +6390,92 @@ export async function respondPermission(args: {
           state.unsent.delete(key);
           return { state: 'stale' as const };
         }
+        const liveEval = evaluatePermissionSelection(liveItem, liveReq, args);
         if (liveReq.outcome != null) {
           if (!samePermissionOutcome(liveReq.outcome, outcome)) {
             return { state: 'conflict' as const };
           }
+          if (
+            liveEval.status !== 'ok' ||
+            liveEval.selectionSignature !== initialSelectionSignature
+          ) {
+            state.unsent.delete(key);
+            return { state: 'stale' as const };
+          }
           state.unsent.delete(key);
           return { state: 'accepted' as const };
+        }
+        if (
+          liveEval.status !== 'ok' ||
+          liveEval.selectionSignature !== initialSelectionSignature
+        ) {
+          state.unsent.delete(key);
+          return { state: 'stale' as const };
         }
 
         let update: Uint8Array;
         let baseVersion: string;
         let atomicAncestor: boolean;
         const currentVersion = docVersionKey(state.doc);
+        const priorAtomicFrames = [
+          ...(state.inFlightAtomicFramesByEntry?.get(args.entryId) ?? []),
+        ];
         const cachedUnsent = state.unsent.get(key);
-        if (
+        const canReuseCachedAfterSync = Boolean(
           cachedUnsent &&
           samePermissionOutcome(cachedUnsent.outcome, outcome) &&
+          cachedUnsent.selectionSignature === initialSelectionSignature &&
           (!cachedUnsent.atomicAncestor ||
-            cachedUnsent.baseVersion === currentVersion)
-        ) {
+            (cachedUnsent.baseVersion === currentVersion &&
+              (priorAtomicFrames.length === 0 ||
+                (priorAtomicFrames.length === 1 &&
+                  priorAtomicFrames[0] === cachedUnsent.update)))),
+        );
+        let supersededFrames: Uint8Array[] = [];
+        if (canReuseCachedAfterSync && cachedUnsent) {
           update = cachedUnsent.update;
           baseVersion = cachedUnsent.baseVersion;
           atomicAncestor = cachedUnsent.atomicAncestor;
+          if (atomicAncestor) {
+            supersededFrames = [update];
+          }
         } else {
           const before = state.doc.version();
           baseVersion = currentVersion;
           const staged = forkStagedSessionDoc(state.doc);
           try {
+            if (priorAtomicFrames.length > 0) {
+              supersedePriorAtomicFramesInStage(
+                state.doc,
+                staged,
+                args.entryId,
+                priorAtomicFrames,
+              );
+              supersededFrames = priorAtomicFrames;
+            }
             const stagedLocated = locateDocItem(
               staged,
               args.entryId,
               args.itemId,
             );
             if (!stagedLocated) return { state: 'stale' as const };
-            atomicAncestor = stagedLocated.atomicAncestor;
+            atomicAncestor =
+              stagedLocated.atomicAncestor || priorAtomicFrames.length > 0;
             const stagedItem = stagedLocated.item;
             const stagedRequest = stagedItem.get('permissionRequest');
             const stagedCurrent: any =
               stagedRequest instanceof LoroMap
                 ? stagedRequest.toJSON()
                 : (stagedRequest ?? undefined);
-            if (!stagedCurrent || stagedCurrent.requestId !== args.requestId) {
+            const stagedEval = evaluatePermissionSelection(
+              stagedItem,
+              stagedCurrent,
+              args,
+            );
+            if (
+              stagedEval.status !== 'ok' ||
+              stagedEval.selectionSignature !== initialSelectionSignature
+            ) {
               return { state: 'stale' as const };
             }
             if (stagedRequest instanceof LoroMap) {
@@ -6121,7 +6499,11 @@ export async function respondPermission(args: {
           baseVersion,
           atomicAncestor,
           ackUncertain: true,
+          selectionSignature: initialSelectionSignature,
         });
+        if (atomicAncestor) {
+          recordInFlightAtomicFrame(state, args.entryId, update);
+        }
         let result: Awaited<ReturnType<typeof state.client.append>>;
         try {
           result = await state.client.append({
@@ -6137,6 +6519,7 @@ export async function respondPermission(args: {
             baseVersion,
             atomicAncestor,
             ackUncertain: true,
+            selectionSignature: initialSelectionSignature,
           });
           throw error;
         }
@@ -6149,11 +6532,34 @@ export async function respondPermission(args: {
             baseVersion,
             atomicAncestor,
             ackUncertain: true,
+            selectionSignature: initialSelectionSignature,
           });
           throw new Error('upload_failed');
         }
+        if (!targetIsCurrent(state)) {
+          throw new Error('workspace_changed');
+        }
+        if (
+          sessions.get(state.id) !== state ||
+          state.controller.signal.aborted ||
+          state.docFreed
+        ) {
+          throw new Error('session_not_ready');
+        }
         state.doc.import(update);
-        const mergedItem = locateEntryAndItem(args.entryId, args.itemId)?.item;
+        if (atomicAncestor) {
+          clearSupersededInFlightAtomicFrames(
+            state,
+            args.entryId,
+            update,
+            supersededFrames,
+          );
+        }
+        const mergedItem = locateEntryAndItem(
+          args.entryId,
+          args.itemId,
+          state,
+        )?.item;
         const mergedReqRaw = mergedItem?.get('permissionRequest');
         const mergedReq: any =
           mergedReqRaw instanceof LoroMap
@@ -6163,6 +6569,18 @@ export async function respondPermission(args: {
           !mergedItem ||
           !mergedReq ||
           mergedReq.requestId !== args.requestId
+        ) {
+          state.unsent.delete(key);
+          return { state: 'stale' as const };
+        }
+        const mergedEval = evaluatePermissionSelection(
+          mergedItem,
+          mergedReq,
+          args,
+        );
+        if (
+          mergedEval.status !== 'ok' ||
+          mergedEval.selectionSignature !== initialSelectionSignature
         ) {
           state.unsent.delete(key);
           return { state: 'stale' as const };
@@ -6187,6 +6605,7 @@ export async function respondPermission(args: {
     if (state.inFlightPermissions.get(key)?.promise === run) {
       state.inFlightPermissions.delete(key);
     }
+    settleBackgroundSessionAfterControlMutation(state);
   }
 }
 
@@ -6200,7 +6619,11 @@ async function readRoostNotice(state: SessionState, args: NoticeTarget) {
   const reader = state.roostReader;
   if (!reader || !targetIsCurrent(state)) throw new Error('session_not_ready');
   const read = await reader.readTurn(args.entryId);
-  if (active !== state || !targetIsCurrent(state))
+  if (
+    sessions.get(state.id) !== state ||
+    state.controller.signal.aborted ||
+    !targetIsCurrent(state)
+  )
     throw new Error('session_not_ready');
   const turn = read.turn;
   if (
@@ -6225,9 +6648,16 @@ async function readRoostNotice(state: SessionState, args: NoticeTarget) {
 
 /** A `system_notice` in the open session, read for an action on it. */
 export async function noticeAt(args: NoticeTarget) {
-  const state = active;
-  if (!state || state.id !== args.sessionId || !state.ready)
+  const state =
+    active?.id === args.sessionId ? active : sessions.get(args.sessionId);
+  if (
+    !state ||
+    state.id !== args.sessionId ||
+    !state.ready ||
+    state.controller.signal.aborted
+  )
     throw new Error('session_not_ready');
+  if (!targetIsCurrent(state)) throw new Error('workspace_changed');
   if (state.target?.backend === 'roost') {
     const notice = await readRoostNotice(state, args);
     if (!notice) return undefined;
@@ -6238,7 +6668,32 @@ export async function noticeAt(args: NoticeTarget) {
     }
     return { name: notice.name, meta: notice.item.meta };
   }
-  const item = locateItem(args.entryId, args.itemId);
+  const noticeKey = pendingNoticeKey(args.entryId, args.itemId);
+  const hasUncertainNoticeOnEntry =
+    state.unsent.has(noticeKey) ||
+    (state.inFlightAtomicFramesByEntry?.get(args.entryId)?.length ?? 0) > 0 ||
+    [...state.unsent.entries()].some(
+      ([k, p]) =>
+        p.ackUncertain !== false && unsentKeyTargetsEntry(k, args.entryId),
+    );
+  if (hasUncertainNoticeOnEntry) {
+    await withEntryMutationLock(state, args.entryId, async () => {
+      if (sessions.get(state.id) !== state || !targetIsCurrent(state)) return;
+      try {
+        await syncAtomicUnsentFromRemoteIfNeeded(
+          state,
+          args.entryId,
+          noticeKey,
+          false,
+          { syncSameKeyUncertainNonAtomic: true },
+        );
+      } catch {
+        // Offline / read failure: keep `state.unsent` intact and return local view;
+        // subsequent `writeNoticeMeta` enforces disambiguation before mutating.
+      }
+    });
+  }
+  const item = locateItem(args.entryId, args.itemId, state);
   if (!item) return undefined;
   const raw: any = item.toJSON();
   if (raw?.type !== 'system_notice' || typeof raw.name !== 'string')
@@ -6257,9 +6712,17 @@ export async function writeNoticeMeta(
     patch: Record<string, unknown>;
   },
 ) {
-  const state = active;
-  if (!state || state.id !== args.sessionId || !state.ready)
+  const state =
+    active?.id === args.sessionId ? active : sessions.get(args.sessionId);
+  if (
+    !state ||
+    state.id !== args.sessionId ||
+    !state.ready ||
+    state.controller.signal.aborted
+  )
     throw new Error('session_not_ready');
+  if (!targetIsCurrent(state)) throw new Error('workspace_changed');
+  const patchHasTerminalOutcome = isTerminalProposalOutcome(args.patch.outcome);
   if (state.target?.backend === 'roost') {
     const turnLockKey = `roost:${args.entryId}`;
     const noticeKey = pendingNoticeKey(args.entryId, args.itemId);
@@ -6269,17 +6732,44 @@ export async function writeNoticeMeta(
     const runNotice = prevNotice
       .catch(() => {})
       .then(async () => {
-        if (active !== state || !targetIsCurrent(state)) {
+        if (
+          sessions.get(state.id) !== state ||
+          state.controller.signal.aborted ||
+          !targetIsCurrent(state)
+        ) {
           throw new Error('session_not_ready');
         }
         const notice = await readRoostNotice(state, args);
         if (!notice || notice.name !== args.name)
           throw new Error('proposal_unavailable');
         const current = record(notice.item.meta) ? notice.item.meta : {};
-        const applied = Object.entries(args.patch).every(
-          ([key, value]) => current[key] === value,
-        );
         state.roostUnsentNotices ??= new Map();
+        const roostPending = state.roostUnsentNotices.get(noticeKey);
+        if (patchHasTerminalOutcome) {
+          if (
+            roostPending &&
+            isTerminalProposalOutcome(roostPending.outcome) &&
+            roostPending.outcome !== args.patch.outcome
+          ) {
+            throw new Error('proposal_conflict');
+          }
+          if (
+            !roostPending &&
+            isTerminalProposalOutcome(current.outcome) &&
+            current.outcome !== args.patch.outcome
+          ) {
+            throw new Error('proposal_conflict');
+          }
+        }
+        const applied =
+          Object.entries(args.patch).every(
+            ([key, value]) => current[key] === value,
+          ) ||
+          Boolean(
+            !roostPending &&
+            patchHasTerminalOutcome &&
+            current.outcome === args.patch.outcome,
+          );
         if (applied) {
           if (!state.roostUnsentNotices.has(noticeKey)) return;
           notice.reader.wake();
@@ -6290,7 +6780,9 @@ export async function writeNoticeMeta(
           );
           if (!acked) throw new Error('proposal_write_unknown');
           state.roostUnsentNotices.delete(noticeKey);
-          scheduleEmit(state, state.ready ? 'live' : state.status);
+          if (active === state) {
+            scheduleEmit(state, state.ready ? 'live' : state.status);
+          }
           return;
         }
         const items = [...notice.items];
@@ -6310,7 +6802,9 @@ export async function writeNoticeMeta(
             noticeStateSuffix(args.itemId, args.patch),
           );
           state.roostUnsentNotices.delete(noticeKey);
-          scheduleEmit(state, state.ready ? 'live' : state.status);
+          if (active === state) {
+            scheduleEmit(state, state.ready ? 'live' : state.status);
+          }
         } catch (error) {
           if (
             error instanceof Error &&
@@ -6328,25 +6822,29 @@ export async function writeNoticeMeta(
       if (state.inFlightNotices.get(turnLockKey) === runNotice) {
         state.inFlightNotices.delete(turnLockKey);
       }
+      settleBackgroundSessionAfterControlMutation(state);
     }
     return;
   }
-  const item = locateItem(args.entryId, args.itemId);
+  const item = locateItem(args.entryId, args.itemId, state);
   if (!item || scalar(item.get('type')) !== 'system_notice')
     throw new Error('proposal_unavailable');
   if (scalar(item.get('name')) !== args.name)
     throw new Error('proposal_unavailable');
   const key = pendingNoticeKey(args.entryId, args.itemId);
-  const meta = item.get('meta');
-  let current: Record<string, unknown> = {};
-  if (meta instanceof LoroMap) {
-    current = meta.toJSON() as Record<string, unknown>;
-  } else if (meta && typeof meta === 'object') {
-    current = meta as Record<string, unknown>;
+  const current = readPlainNoticeMetaRecord(item.get('meta'));
+  if (
+    patchHasTerminalOutcome &&
+    isTerminalProposalOutcome(current.outcome) &&
+    current.outcome !== args.patch.outcome
+  ) {
+    throw new Error('proposal_conflict');
   }
-  const applied = Object.entries(args.patch).every(
-    ([field, value]) => current[field] === value,
-  );
+  const applied =
+    Object.entries(args.patch).every(
+      ([field, value]) => current[field] === value,
+    ) ||
+    Boolean(patchHasTerminalOutcome && current.outcome === args.patch.outcome);
   if (applied && !state.unsent.has(key)) return;
   state.inFlightNotices ??= new Map();
   const prevNotice = state.inFlightNotices.get(key) ?? Promise.resolve();
@@ -6372,11 +6870,12 @@ export async function writeNoticeMeta(
             args.entryId,
             key,
             canReuseInitialFrame,
+            { syncSameKeyUncertainNonAtomic: true },
           );
           if (sessions.get(state.id) !== state || !targetIsCurrent(state)) {
             throw new Error('session_not_ready');
           }
-          const liveItem = locateItem(args.entryId, args.itemId);
+          const liveItem = locateItem(args.entryId, args.itemId, state);
           if (
             !liveItem ||
             scalar(liveItem.get('type')) !== 'system_notice' ||
@@ -6386,6 +6885,26 @@ export async function writeNoticeMeta(
             throw new Error('proposal_unavailable');
           }
           const liveMeta = readPlainNoticeMetaRecord(liveItem.get('meta'));
+          if (patchHasTerminalOutcome) {
+            if (isTerminalProposalOutcome(liveMeta.outcome)) {
+              if (liveMeta.outcome === args.patch.outcome) {
+                state.unsent.delete(key);
+                if (active === state) scheduleEmit(state, 'live');
+                return;
+              }
+              state.unsent.delete(key);
+              if (active === state) scheduleEmit(state, 'live');
+              throw new Error('proposal_conflict');
+            }
+            const pendingSameNotice = state.unsent.get(key);
+            if (
+              pendingSameNotice &&
+              isTerminalProposalOutcome(pendingSameNotice.outcome.outcome) &&
+              pendingSameNotice.outcome.outcome !== args.patch.outcome
+            ) {
+              throw new Error('proposal_conflict');
+            }
+          }
           const alreadyApplied = Object.entries(args.patch).every(
             ([field, value]) => liveMeta[field] === value,
           );
@@ -6399,22 +6918,42 @@ export async function writeNoticeMeta(
           let baseVersion: string;
           let atomicAncestor: boolean;
           const currentVersion = docVersionKey(state.doc);
+          const priorAtomicFrames = [
+            ...(state.inFlightAtomicFramesByEntry?.get(args.entryId) ?? []),
+          ];
           const cachedUnsent = state.unsent.get(key);
-          if (
+          const canReuseCachedAfterSync = Boolean(
             cachedUnsent &&
             JSON.stringify(cachedUnsent.outcome) ===
               JSON.stringify(args.patch) &&
             (!cachedUnsent.atomicAncestor ||
-              cachedUnsent.baseVersion === currentVersion)
-          ) {
+              (cachedUnsent.baseVersion === currentVersion &&
+                (priorAtomicFrames.length === 0 ||
+                  (priorAtomicFrames.length === 1 &&
+                    priorAtomicFrames[0] === cachedUnsent.update)))),
+          );
+          let supersededFrames: Uint8Array[] = [];
+          if (canReuseCachedAfterSync && cachedUnsent) {
             update = cachedUnsent.update;
             baseVersion = cachedUnsent.baseVersion;
             atomicAncestor = cachedUnsent.atomicAncestor;
+            if (atomicAncestor) {
+              supersededFrames = [update];
+            }
           } else {
             const before = state.doc.version();
             baseVersion = currentVersion;
             const staged = forkStagedSessionDoc(state.doc);
             try {
+              if (priorAtomicFrames.length > 0) {
+                supersedePriorAtomicFramesInStage(
+                  state.doc,
+                  staged,
+                  args.entryId,
+                  priorAtomicFrames,
+                );
+                supersededFrames = priorAtomicFrames;
+              }
               const stagedLocated = locateDocItem(
                 staged,
                 args.entryId,
@@ -6427,10 +6966,18 @@ export async function writeNoticeMeta(
               ) {
                 throw new Error('proposal_unavailable');
               }
-              atomicAncestor = stagedLocated.atomicAncestor;
+              atomicAncestor =
+                stagedLocated.atomicAncestor || priorAtomicFrames.length > 0;
               const stagedItem = stagedLocated.item;
               const stagedMeta = stagedItem.get('meta');
               const stagedCurrent = readPlainNoticeMetaRecord(stagedMeta);
+              if (
+                patchHasTerminalOutcome &&
+                isTerminalProposalOutcome(stagedCurrent.outcome) &&
+                stagedCurrent.outcome !== args.patch.outcome
+              ) {
+                throw new Error('proposal_conflict');
+              }
               if (stagedMeta instanceof LoroMap)
                 for (const [field, value] of Object.entries(args.patch))
                   stagedMeta.set(field, value);
@@ -6448,6 +6995,9 @@ export async function writeNoticeMeta(
             atomicAncestor,
             ackUncertain: true,
           });
+          if (atomicAncestor) {
+            recordInFlightAtomicFrame(state, args.entryId, update);
+          }
           let result: Awaited<ReturnType<typeof state.client.append>>;
           try {
             result = await state.client.append({
@@ -6476,8 +7026,26 @@ export async function writeNoticeMeta(
             });
             throw new Error('upload_failed');
           }
+          if (!targetIsCurrent(state)) {
+            throw new Error('workspace_changed');
+          }
+          if (
+            sessions.get(state.id) !== state ||
+            state.controller.signal.aborted ||
+            state.docFreed
+          ) {
+            throw new Error('session_not_ready');
+          }
           state.doc.import(update);
-          const mergedItem = locateItem(args.entryId, args.itemId);
+          if (atomicAncestor) {
+            clearSupersededInFlightAtomicFrames(
+              state,
+              args.entryId,
+              update,
+              supersededFrames,
+            );
+          }
+          const mergedItem = locateItem(args.entryId, args.itemId, state);
           if (
             !mergedItem ||
             scalar(mergedItem.get('type')) !== 'system_notice' ||
@@ -6492,6 +7060,13 @@ export async function writeNoticeMeta(
           );
           if (!mergedApplied) {
             state.unsent.delete(key);
+            if (
+              patchHasTerminalOutcome &&
+              isTerminalProposalOutcome(mergedMeta.outcome) &&
+              mergedMeta.outcome !== args.patch.outcome
+            ) {
+              throw new Error('proposal_conflict');
+            }
             throw new Error('proposal_unavailable');
           }
           persistSessionDocIfManaged(state);
@@ -6511,6 +7086,7 @@ export async function writeNoticeMeta(
     if (state.inFlightNotices.get(key) === runNotice) {
       state.inFlightNotices.delete(key);
     }
+    settleBackgroundSessionAfterControlMutation(state);
   }
 }
 

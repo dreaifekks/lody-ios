@@ -752,7 +752,10 @@ final class PaBubbleCell: UICollectionViewCell, UIGestureRecognizerDelegate, UIC
       .components(separatedBy: .whitespacesAndNewlines)
       .filter { !$0.isEmpty }
       .joined(separator: " ")
-    if collapsed.count <= 140 { return collapsed }
-    return String(collapsed.prefix(139)) + "..."
+    return ChatPaReplyTo.clampWireQuote(
+      collapsed,
+      maxCharacters: ChatPaReplyTo.maxPreviewQuoteCharacters,
+      maxUTF16Units: ChatPaReplyTo.maxWireQuoteUTF16Units
+    )
   }
 }

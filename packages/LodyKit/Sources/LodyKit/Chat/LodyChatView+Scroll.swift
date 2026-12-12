@@ -14,11 +14,15 @@ extension LodyChatView {
     let base = composerInset
     var space: CGFloat = 0
     if let id = anchoredUserID,
-       let entryID = rows[id]?.entryID,
-       let index = dataSource.indexPath(for: id) ?? dataSource.indexPath(for: entryID + ":delivery"),
-       let frame = collection.layoutAttributesForItem(at: index)?.frame {
-      let naturalBottom = collection.contentSize.height - collection.bounds.height + collection.safeAreaInsets.bottom + base
-      space = max(0, frame.minY - collection.adjustedContentInset.top - naturalBottom)
+       let anchorRow = rows[id],
+       anchorRow.kind != "tool_call" {
+      let fallbackDeliveryID = (pendingSend?.id == anchorRow.entryID ? activePendingDeliveryRowID : nil)
+        ?? (rows[anchorRow.entryID + ":delivery"]?.kind == "delivery" ? anchorRow.entryID + ":delivery" : nil)
+      if let index = dataSource.indexPath(for: id) ?? fallbackDeliveryID.flatMap({ dataSource.indexPath(for: $0) }),
+         let frame = collection.layoutAttributesForItem(at: index)?.frame {
+        let naturalBottom = collection.contentSize.height - collection.bounds.height + collection.safeAreaInsets.bottom + base
+        space = max(0, frame.minY - collection.adjustedContentInset.top - naturalBottom)
+      }
     }
     let bottom = base + space
     // Compensate even one pixel of reply growth: at 3x, a 0.5pt deadband
@@ -107,12 +111,20 @@ extension LodyChatView {
       openAttachment(file)
       return
     }
-    if let pendingSend, ["unknown", "uploaded"].contains(pendingSend.phase ?? ""), id == pendingSend.id + ":delivery" {
+    if let pendingSend,
+       row.kind == "delivery",
+       row.entryID == pendingSend.id,
+       ["unknown", "uploaded"].contains(pendingSend.phase ?? ""),
+       id == (activePendingDeliveryRowID ?? (pendingSend.id + ":delivery")) {
       let recoverable = pendingSend.guide != true
       onRetrySend([recoverable ? "pendingActions" : "forget": true, "id": pendingSend.id])
       return
     }
-    if let pendingSend, pendingSend.failed == true, id == pendingSend.id + ":pending" {
+    if let pendingSend,
+       row.kind == "pending",
+       row.entryID == pendingSend.id,
+       pendingSend.failed == true,
+       id == (activePendingFailedRowID ?? (pendingSend.id + ":pending")) {
       onRetrySend(["id": pendingSend.id])
       return
     }

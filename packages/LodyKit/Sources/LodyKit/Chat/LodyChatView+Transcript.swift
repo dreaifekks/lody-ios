@@ -435,7 +435,9 @@ extension LodyChatView {
       }
       return row.withID(candidate)
     }
+    var pendingUserRowID: String?
     var pendingDeliveryRowID: String?
+    var pendingFailedRowID: String?
     if processEntryID.isEmpty, let pendingSend {
       if paConfig.enabled {
         let alreadyInEntries = transcript.entries.contains { $0.id == pendingSend.id }
@@ -448,7 +450,7 @@ extension LodyChatView {
             return ChatMessageAttachment(id: attachment.id, fileName: attachment.name, image: image, localURI: attachment.uri)
           }
           if !media.isEmpty {
-            projected.append(uniqueOverlayRow(ChatRow(
+            let attachmentsRow = uniqueOverlayRow(ChatRow(
               id: pendingSend.id + ":attachments",
               entryID: pendingSend.id,
               kind: "attachments",
@@ -456,7 +458,9 @@ extension LodyChatView {
               running: pendingSend.failed != true && pendingSend.reconnect != true && !["accepted", "uploaded", "unknown"].contains(pendingSend.phase ?? ""),
               attachments: media,
               uploadProgress: pendingSend.uploadProgress ?? [:]
-            )))
+            ))
+            pendingUserRowID = attachmentsRow.id
+            projected.append(attachmentsRow)
           }
           let trimmedText = pendingSend.text.trimmingCharacters(in: .whitespacesAndNewlines)
           let bodyText = (pendingSend.displayText ?? pendingSend.text).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -491,27 +495,31 @@ extension LodyChatView {
               streaming: false,
               interactive: false
             )
-            projected.append(uniqueOverlayRow(ChatRow(
+            let userRow = uniqueOverlayRow(ChatRow(
               id: pendingSend.id + ":user",
               entryID: pendingSend.id,
               kind: "pa_bubble",
               text: pendingSend.displayText ?? pendingSend.text,
               references: pendingSend.references ?? [],
               paBubble: bubble
-            )))
+            ))
+            pendingUserRowID = userRow.id
+            projected.append(userRow)
             PaTranscript.assignBubbleGroupPositions(&projected)
           }
         }
         if pendingSend.failed == true {
           let reason = pendingSend.status.isEmpty ? String(localized: "native.chat.message.retry", bundle: .lody) : pendingSend.status
-          projected.append(uniqueOverlayRow(ChatRow(
+          let failedRow = uniqueOverlayRow(ChatRow(
             id: pendingSend.id + ":pending",
             entryID: pendingSend.id,
             kind: "pending",
             text: reason,
             actionable: true,
             attention: true
-          )))
+          ))
+          pendingFailedRowID = failedRow.id
+          projected.append(failedRow)
         } else if pendingSend.reconnect == true || ["unknown", "uploaded"].contains(pendingSend.phase ?? "") {
           let recoverable = ["unknown", "uploaded"].contains(pendingSend.phase ?? "") && pendingSend.guide != true
           let baseStatus = pendingSend.status.isEmpty
@@ -543,6 +551,10 @@ extension LodyChatView {
           let row = uniqueOverlayRow(rawRow)
           if row.kind == "delivery" {
             pendingDeliveryRowID = row.id
+          } else if row.kind == "pending" {
+            pendingFailedRowID = row.id
+          } else if (row.kind == "user" || row.kind == "attachments") && pendingUserRowID == nil {
+            pendingUserRowID = row.id
           }
           if row.kind == "delivery", let index = projected.lastIndex(where: { $0.entryID == row.entryID }) {
             projected.insert(row, at: index + 1)
@@ -550,6 +562,19 @@ extension LodyChatView {
             projected.append(row)
           }
         }
+      }
+    }
+    activePendingUserRowID = pendingUserRowID
+    activePendingDeliveryRowID = pendingDeliveryRowID
+    activePendingFailedRowID = pendingFailedRowID
+    if let pendingSend, anchoredUserID == pendingSend.id + ":user", let pendingUserRowID {
+      anchoredUserID = pendingUserRowID
+    } else if let currentAnchor = anchoredUserID,
+              currentAnchor.hasSuffix(":user"),
+              !projected.contains(where: { $0.id == currentAnchor && ["user", "pa_bubble", "attachments", "continued"].contains($0.kind) }) {
+      let targetEntryID = String(currentAnchor.dropLast(5))
+      if let rekeyedAnchor = projected.first(where: { $0.entryID == targetEntryID && ["user", "pa_bubble", "attachments", "continued"].contains($0.kind) }) {
+        anchoredUserID = rekeyedAnchor.id
       }
     }
     if processEntryID.isEmpty, let liveStatusLabel, !liveStatusLabel.isEmpty {

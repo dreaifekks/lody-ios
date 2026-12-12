@@ -301,6 +301,8 @@ export type SubagentRunSummary = {
    */
   items: ItemSummary[];
   itemCount?: number;
+  /** Compact `itemId -> rev` map for non-tail steps so an open detail sheet refreshes live. */
+  itemRevs?: Record<string, number>;
 };
 
 export type EntrySummary = TurnMetadata & {
@@ -815,10 +817,10 @@ function collapseBoundedPaSayString(
   if (direct) return JSON.stringify(direct);
   if (allowCodexJsonObjectFallback) {
     const trimmed = rawStr.trim();
-    if (trimmed.startsWith('{')) {
+    if (trimmed.length > 0) {
       try {
-        const parsedObj = JSON.parse(trimmed);
-        const fallback = parseStreamingPaSayInput(parsedObj);
+        const parsed = JSON.parse(trimmed);
+        const fallback = parseStreamingPaSayInput(parsed);
         if (fallback) return JSON.stringify(fallback);
       } catch {
         // Incomplete or invalid JSON string
@@ -989,10 +991,8 @@ function readDelegationBoundedTitleFallback(
   if (typeof raw !== 'string') return undefined;
   const trimmed = sanitizeWellFormedUtf16(raw.trim());
   if (!trimmed) return undefined;
-  if (trimmed.length <= 240) return trimmed;
-  // Append a non-whitespace sentinel past index 120 so downstream `.trim()` + `slice(..., 120)`
-  // preserves internal whitespace at indices < 120 identically to full projection & `@lody/shared`.
-  return `${sliceUtf16PrefixWellFormed(trimmed, 120)}_`;
+  const sliced = sliceUtf16PrefixWellFormed(trimmed, 120).trim();
+  return sliced.length > 0 ? sliced : undefined;
 }
 
 function readBoundedPaDelegationRow(
@@ -1801,15 +1801,22 @@ function resolvePermissionDecision(
   if (outcome?.outcome === 'rejected' || outcome?.outcome === 'denied') {
     return 'rejected';
   }
-  if (
-    outcome?.outcome === 'selected' &&
-    typeof outcome.optionId === 'string' &&
-    Array.isArray(options)
-  ) {
-    const chosen = options.find((opt) => opt?.optionId === outcome.optionId);
-    if (typeof chosen?.kind === 'string' && chosen.kind.startsWith('reject')) {
+  if (outcome?.outcome === 'selected') {
+    if (
+      typeof outcome.optionId !== 'string' ||
+      outcome.optionId.length === 0 ||
+      !Array.isArray(options)
+    ) {
       return 'rejected';
     }
+    const chosen = options.find((opt) => opt?.optionId === outcome.optionId);
+    if (!chosen) {
+      return 'rejected';
+    }
+    if (typeof chosen.kind === 'string' && chosen.kind.startsWith('reject')) {
+      return 'rejected';
+    }
+    return 'allowed';
   }
   return 'allowed';
 }
@@ -2358,6 +2365,9 @@ function summarizeItem(
       usePayloadDetailDigest,
       backingRunItems,
     );
+    const nonTailItemRevs = fullRun
+      ? buildNonTailSubagentRunItemRevs(fullRun.items)
+      : undefined;
     const summary: ItemSummary = {
       itemId,
       rev: 0,
@@ -2381,6 +2391,7 @@ function summarizeItem(
             ...fullRun,
             items: fullRun.items.slice(-1),
             itemCount: fullRun.items.length,
+            ...(nonTailItemRevs ? { itemRevs: nonTailItemRevs } : {}),
           }
         : undefined,
     } as ItemSummary;
@@ -2398,6 +2409,62 @@ function summarizeItem(
 
 const finite = (value: unknown) =>
   typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+
+function buildNonTailSubagentRunItemRevs(
+  items: readonly ItemSummary[],
+): Record<string, number> | undefined {
+  if (items.length <= 1) return undefined;
+  const revs: Record<string, number> = {};
+  for (let i = 0; i < items.length - 1; i += 1) {
+    const child = items[i]!;
+    revs[child.itemId] = child.rev;
+  }
+  return revs;
+}
+
+function buildEntryRevFingerprint(args: {
+  items: readonly ItemSummary[];
+  role: string;
+  status: string;
+  finished: boolean;
+  timestamp: string | undefined;
+  startedAt: number | undefined;
+  endedAt: number | undefined;
+  permissionWaitMs: number | undefined;
+  userTurnId: string | undefined;
+  userId: string | undefined;
+  deliveryKind: string | undefined;
+  paDelivery: string | undefined;
+  paReplyTo: unknown;
+  paReactions: unknown;
+  paWakeup: unknown;
+  fileDiffs: unknown;
+  modelInfo: unknown;
+  metadata: unknown;
+  author: unknown;
+}): string {
+  return JSON.stringify([
+    args.items.map((i) => [i.itemId, i.rev]),
+    args.role,
+    args.status,
+    args.finished,
+    args.timestamp ?? null,
+    args.startedAt ?? null,
+    args.endedAt ?? null,
+    args.permissionWaitMs ?? null,
+    args.userTurnId ?? null,
+    args.userId ?? null,
+    args.deliveryKind ?? null,
+    args.paDelivery ?? null,
+    args.paReplyTo ?? null,
+    args.paReactions ?? null,
+    args.paWakeup ?? null,
+    args.fileDiffs,
+    args.modelInfo,
+    args.metadata,
+    args.author ?? null,
+  ]);
+}
 
 function summarizeRun(
   projection: Projection,
@@ -2651,7 +2718,12 @@ function mergePaDelegationCard(
 ): PaDelegationCardSummary {
   const rank = (status: PaDelegationCardSummary['status']): number =>
     status === 'succeeded' ? 3 : status === 'failed' ? 2 : 1;
-  const preferNext = rank(next.status) >= rank(prev.status);
+  const prevExplicit = hasExplicitDelegationCardStatus(prev);
+  const nextExplicit = hasExplicitDelegationCardStatus(next);
+  const preferNext =
+    nextExplicit !== prevExplicit
+      ? nextExplicit
+      : rank(next.status) >= rank(prev.status);
   const primary = preferNext ? next : prev;
   const secondary = preferNext ? prev : next;
   const operationId = primary.operationId ?? secondary.operationId;
@@ -2665,7 +2737,7 @@ function mergePaDelegationCard(
     status: primary.status,
     ...(detail ? { detail } : {}),
   };
-  if (hasExplicitDelegationCardStatus(primary)) {
+  if (prevExplicit || nextExplicit) {
     markExplicitDelegationCardStatus(merged);
   }
   return merged;
@@ -2743,6 +2815,24 @@ function reconcileAssistantPaSayItems(
     // - Allowed multi-copy groups merge unique `(operationId, sessionId)` cards onto the first copy
     //   using finality priority (`succeeded` > `failed` > `running`) while preserving completed
     //   detail/title, and transition running cards to `failed` if a sibling copy failed without completion.
+    const explicitTargetsByRawId = new Map<string, Set<string>>();
+    for (const item of workingItems) {
+      if (!isToolCallItemSummary(item) || !item.paDelegationCards?.length) {
+        continue;
+      }
+      const rawId = internalItemMeta.get(item)?.rawToolCallId ?? item.itemId;
+      if (blockedRawIds.has(rawId)) continue;
+      for (const rawCard of item.paDelegationCards) {
+        if (!hasExplicitDelegationCardStatus(rawCard)) continue;
+        let set = explicitTargetsByRawId.get(rawId);
+        if (!set) {
+          set = new Set<string>();
+          explicitTargetsByRawId.set(rawId, set);
+        }
+        set.add(`${rawCard.operationId ?? ''}\0${rawCard.sessionId}`);
+      }
+    }
+
     const mergedCardsByRawId = new Map<string, PaDelegationCardSummary[]>();
     const ownerIdxByRawId = new Map<string, number>();
     for (let idx = 0; idx < workingItems.length; idx += 1) {
@@ -2768,14 +2858,16 @@ function reconcileAssistantPaSayItems(
         item.status !== 'failed' &&
         rawIdHasFailedCopy.has(rawId) &&
         !rawIdHasCompletedDelegation.has(rawId);
+      const explicitTargetSet = explicitTargetsByRawId.get(rawId);
       for (const rawCard of item.paDelegationCards) {
+        const key = `${rawCard.operationId ?? ''}\0${rawCard.sessionId}`;
         const card =
           promoteInferredRunningToFailed &&
           rawCard.status === 'running' &&
-          !hasExplicitDelegationCardStatus(rawCard)
+          !hasExplicitDelegationCardStatus(rawCard) &&
+          !explicitTargetSet?.has(key)
             ? { ...rawCard, status: 'failed' as const }
             : rawCard;
-        const key = `${card.operationId ?? ''}\0${card.sessionId}`;
         const prevPos = byKey.get(key);
         if (prevPos === undefined) {
           byKey.set(key, nextCards.length);
@@ -3055,34 +3147,64 @@ function summarizeEntry(
           items: finalSummarizedItems as unknown as Record<string, unknown>[],
         }) ?? undefined)
       : undefined;
+  const entryStatus = String(
+    entry?.status ?? (entry?.read ? 'seen' : 'pending'),
+  );
+  const entryPermissionWaitMs = finiteNumberOrUndefined(
+    entry?.permissionWaitMs,
+  );
+  const entryUserTurnId =
+    typeof entry?.userTurnId === 'string' && entry.userTurnId.length > 0
+      ? entry.userTurnId
+      : undefined;
+  const entryUserId =
+    typeof entry?.userId === 'string' ? entry.userId : undefined;
+  const normalizedModelInfo =
+    modelInfo.name || modelInfo.modelId ? modelInfo : undefined;
   const value = {
     ...metadata,
     id,
     rev: bump(
       projection,
       entryRevKey(id),
-      finalSummarizedItems.map((i) => `${i.itemId}:${i.rev}`).join(',') +
-        `|${entry?.status}|${entryFinished}|${deliveryKind ?? ''}|${paDelivery ?? ''}|${JSON.stringify(paReplyTo)}|${JSON.stringify(paReactions)}|${JSON.stringify(paWakeup)}|${JSON.stringify(fileDiffs)}|${JSON.stringify(modelInfo)}|${JSON.stringify(metadata)}|${JSON.stringify(author)}`,
+      buildEntryRevFingerprint({
+        items: finalSummarizedItems,
+        role: entryRole,
+        status: entryStatus,
+        finished: entryFinished,
+        timestamp: entryTimestamp,
+        startedAt: entryStartedAt,
+        endedAt: entryEndedAt,
+        permissionWaitMs: entryPermissionWaitMs,
+        userTurnId: entryUserTurnId,
+        userId: entryUserId,
+        deliveryKind,
+        paDelivery,
+        paReplyTo,
+        paReactions,
+        paWakeup,
+        fileDiffs,
+        modelInfo: normalizedModelInfo,
+        metadata,
+        author,
+      }),
     ),
     role: entryRole,
-    status: String(entry?.status ?? (entry?.read ? 'seen' : 'pending')),
+    status: entryStatus,
     finished: entryFinished,
     timestamp: entryTimestamp,
     startedAt: entryStartedAt,
     endedAt: entryEndedAt,
-    permissionWaitMs: finiteNumberOrUndefined(entry?.permissionWaitMs),
-    modelInfo: modelInfo.name || modelInfo.modelId ? modelInfo : undefined,
-    userTurnId:
-      typeof entry?.userTurnId === 'string' && entry.userTurnId.length > 0
-        ? entry.userTurnId
-        : undefined,
+    permissionWaitMs: entryPermissionWaitMs,
+    modelInfo: normalizedModelInfo,
+    userTurnId: entryUserTurnId,
     ...(deliveryKind ? { deliveryKind } : {}),
     ...(paDelivery ? { paDelivery } : {}),
     ...(paReplyTo ? { paReplyTo } : {}),
     ...(paReactions ? { paReactions } : {}),
     ...(paWakeup ? { paWakeup } : {}),
     // Who sent a user turn, for its avatar and name.
-    userId: typeof entry?.userId === 'string' ? entry.userId : undefined,
+    userId: entryUserId,
     ...(author ? { author } : {}),
     items: finalSummarizedItems,
     ...(fileDiffs.length ? { fileDiffs } : {}),
@@ -3382,6 +3504,9 @@ function summarizeLoroSubagentTask(
     };
   }
 
+  const nonTailItemRevs = projectedRun
+    ? buildNonTailSubagentRunItemRevs(projectedRun.items)
+    : undefined;
   const summary: ItemSummary = {
     itemId,
     rev: 0,
@@ -3409,6 +3534,7 @@ function summarizeLoroSubagentTask(
           ...projectedRun,
           items: projectedRun.items.slice(-1),
           itemCount: projectedRun.items.length,
+          ...(nonTailItemRevs ? { itemRevs: nonTailItemRevs } : {}),
         }
       : undefined,
   } as ItemSummary;
@@ -3938,14 +4064,35 @@ function summarizeLoroEntry(
         }) ?? undefined)
       : undefined;
 
+  const normalizedModelInfo =
+    modelInfo.name || modelInfo.modelId ? modelInfo : undefined;
   const value: EntrySummary & { userTurnId?: string } = {
     ...metadata,
     id,
     rev: bump(
       projection,
       entryRevKey(id),
-      finalItems.map((i) => `${i.itemId}:${i.rev}`).join(',') +
-        `|${rawStatus}|${finished}|${deliveryKind ?? ''}|${paDelivery ?? ''}|${JSON.stringify(paReplyTo)}|${JSON.stringify(paReactions)}|${JSON.stringify(paWakeup)}|${JSON.stringify(fileDiffs)}|${JSON.stringify(modelInfo)}|${JSON.stringify(metadata)}|${JSON.stringify(author)}`,
+      buildEntryRevFingerprint({
+        items: finalItems,
+        role,
+        status,
+        finished,
+        timestamp,
+        startedAt,
+        endedAt,
+        permissionWaitMs,
+        userTurnId,
+        userId,
+        deliveryKind,
+        paDelivery,
+        paReplyTo,
+        paReactions,
+        paWakeup,
+        fileDiffs,
+        modelInfo: normalizedModelInfo,
+        metadata,
+        author,
+      }),
     ),
     role,
     status,
@@ -3954,7 +4101,7 @@ function summarizeLoroEntry(
     startedAt,
     endedAt,
     permissionWaitMs,
-    modelInfo: modelInfo.name || modelInfo.modelId ? modelInfo : undefined,
+    modelInfo: normalizedModelInfo,
     userTurnId,
     ...(deliveryKind ? { deliveryKind } : {}),
     ...(paDelivery ? { paDelivery } : {}),

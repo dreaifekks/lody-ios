@@ -359,6 +359,9 @@ final class LodyChatView: LodyAppearanceView, UICollectionViewDelegateFlowLayout
   /// Cached first/last row IDs keyed by diffable section ID for O(1) PA group inset lookups.
   var paSectionBounds: [String: (first: String, last: String)] = [:]
   var retiringPaSectionBounds: [String: (first: String, last: String)] = [:]
+  var activePendingUserRowID: String?
+  var activePendingDeliveryRowID: String?
+  var activePendingFailedRowID: String?
   /// Hebi8 PA mode configuration (style, avatar, quick reactions, optimistic reaction overrides).
   var suppressPaConfigApply = false
   var paConfig = ChatPaConfig() {
@@ -717,7 +720,7 @@ final class LodyChatView: LodyAppearanceView, UICollectionViewDelegateFlowLayout
         cell.onPeerReply = { [weak self] peer in self?.onOperationReply(peer.card, peer.text) }
         cell.onToggle = { [weak self] in
           guard let self, row.actionable else { return }
-          let group = row.entryID + ":" + row.itemID
+          let group = row.id
           if !expandedOperations.insert(group).inserted { expandedOperations.remove(group) }
           toggleAnchor = row.id
           followsBottom = false

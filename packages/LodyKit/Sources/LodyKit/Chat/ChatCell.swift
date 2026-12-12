@@ -719,7 +719,7 @@ private func chromeColor(for row: ChatRow) -> UIColor {
 }
 
 private func hint(for row: ChatRow) -> String? {
-  if row.id == row.entryID + ":pending" {
+  if row.kind == "pending" {
     return row.actionable ? String(localized: "native.chat.row.resend", bundle: .lody) : nil
   }
   switch row.kind {

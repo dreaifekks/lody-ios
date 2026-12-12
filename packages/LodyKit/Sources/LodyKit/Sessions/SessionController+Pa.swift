@@ -134,10 +134,11 @@ extension SessionController {
     Task { @MainActor [weak self] in
       guard let self else { return }
       do {
+        let wireQuote = ChatPaReplyTo.clampWireQuote(quote)
         _ = try await self.paService.react(.init(
           turnId: turnId.isEmpty ? nil : turnId,
           targetId: targetId,
-          quote: quote.isEmpty ? nil : quote,
+          quote: wireQuote.isEmpty ? nil : wireQuote,
           emoji: emoji,
           active: active
         ))

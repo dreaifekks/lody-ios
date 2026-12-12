@@ -1,4 +1,5 @@
 import LodyCore
+import UIKit
 import XCTest
 @testable import LodyKit
 
@@ -12,6 +13,32 @@ final class Hebi8PaTests: XCTestCase {
   private func settle(_ chat: LodyChatView) async {
     while chat.applying || chat.needsApply {
       await Task.yield()
+    }
+  }
+
+  private func makeAttachedChatView() -> (UIWindow, LodyChatView) {
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+    let controller = UIViewController()
+    let view = LodyChatView(frame: window.bounds)
+    view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    controller.view.addSubview(view)
+    window.rootViewController = controller
+    window.makeKeyAndVisible()
+    view.layoutIfNeeded()
+    return (window, view)
+  }
+
+  private func waitUntil(
+    timeout: TimeInterval = 5,
+    condition: @escaping @MainActor () -> Bool
+  ) async throws {
+    let deadline = Date().addingTimeInterval(timeout)
+    while !condition() {
+      if Date() >= deadline {
+        XCTFail("Timed out waiting for chat snapshot condition")
+        return
+      }
+      try await Task.sleep(nanoseconds: 20_000_000)
     }
   }
 
@@ -1931,11 +1958,29 @@ final class Hebi8PaTests: XCTestCase {
             "options": [["optionId": "yes", "name": "Allow", "kind": "allow_once"]],
           ],
         ],
+        [
+          "itemId": "id:pending",
+          "type": "tool_call",
+          "toolName": "Bash",
+          "kind": "execute",
+          "title": "Tool failed-pending collision",
+          "status": "pending",
+          "permission": [
+            "requestId": "req-pend-0",
+            "pending": true,
+            "options": [["optionId": "yes", "name": "Allow", "kind": "allow_once"]],
+          ],
+        ],
       ],
     ]
     let pendingCollisionData = try JSONSerialization.data(withJSONObject: [pendingCollisionAssistant])
     let pendingCollisionJSON = try XCTUnwrap(String(data: pendingCollisionData, encoding: .utf8))
-    let overlayChat = LodyChatView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+    let (overlayWindow, overlayChat) = makeAttachedChatView()
+    defer { overlayWindow.isHidden = true }
+    var pressedActivities: [[String: Any]] = []
+    var retriedSends: [[String: Any]] = []
+    overlayChat.onActivityPress = { payload in pressedActivities.append(payload) }
+    overlayChat.onRetrySend = { payload in retriedSends.append(payload) }
     overlayChat.paConfig = config
     overlayChat.pendingSend = ChatPendingSend(
       id: "pending:id",
@@ -1956,26 +2001,87 @@ final class Hebi8PaTests: XCTestCase {
     overlayChat.liveStatusLabel = "Reconnecting pending stream..."
     overlayChat.preparedEntries = try PreparedChatEntries(pendingCollisionJSON)
     overlayChat.setEntries(pendingCollisionJSON, animate: false)
+    let firstTargetEpoch = overlayChat.pendingSnapshotEpoch
     overlayChat.scheduleUpdate()
-    await settle(overlayChat)
+    try await waitUntil {
+      overlayChat.appliedSnapshotEpoch >= firstTargetEpoch
+        && overlayChat.appliedSnapshotEpoch == overlayChat.pendingSnapshotEpoch
+        && !overlayChat.applying
+        && !overlayChat.needsApply
+    }
 
     XCTAssertNil(overlayChat.displayError)
     let overlayIDs = overlayChat.dataSource.snapshot().itemIdentifiers
     XCTAssertEqual(Set(overlayIDs).count, overlayIDs.count)
     let overlayRows = overlayIDs.compactMap { overlayChat.rows[$0] }
-    for expectedToolID in ["id:attachments", "id:user", "id:delivery", "id:delivery#overlay:1"] {
+    for expectedToolID in ["id:attachments", "id:user", "id:delivery", "id:delivery#overlay:1", "id:pending"] {
       let toolRow = try XCTUnwrap(overlayRows.first { $0.entryID == "pending" && $0.itemID == expectedToolID })
       XCTAssertEqual(toolRow.id, "pending:\(expectedToolID)")
       XCTAssertEqual(toolRow.kind, "tool_call")
       XCTAssertTrue(toolRow.attention)
+      XCTAssertTrue(toolRow.actionable)
     }
+    let rekeyedAttachments = try XCTUnwrap(overlayRows.first { $0.kind == "attachments" && $0.entryID == "pending:id" })
+    XCTAssertEqual(rekeyedAttachments.id, "pending:id:attachments#overlay:1")
     let rekeyedDelivery = try XCTUnwrap(overlayRows.first { $0.kind == "delivery" && $0.entryID == "pending:id" })
     XCTAssertEqual(rekeyedDelivery.id, "pending:id:delivery#overlay:2")
     XCTAssertEqual(rekeyedDelivery.text, "Reconnecting pending stream...")
+    XCTAssertEqual(overlayChat.activePendingDeliveryRowID, "pending:id:delivery#overlay:2")
     let rekeyedBubble = try XCTUnwrap(overlayRows.first { $0.kind == "pa_bubble" && $0.entryID == "pending:id" })
     XCTAssertEqual(rekeyedBubble.id, "pending:id:user#overlay:1")
+    XCTAssertEqual(overlayChat.activePendingUserRowID, "pending:id:user#overlay:1")
 
-    // Once authoritative user entry `"pending:id"` lands, optimistic bubble does not duplicate it.
+    // J08: Tapping real permission tools MUST route to `onActivityPress`, NEVER `onRetrySend`,
+    // while tapping the rekeyed `#overlay:2` delivery row MUST route to `onRetrySend(pendingActions: true)`.
+    for expectedToolID in ["id:delivery", "id:delivery#overlay:1", "id:user", "id:attachments", "id:pending"] {
+      pressedActivities.removeAll()
+      retriedSends.removeAll()
+      let toolPath = try XCTUnwrap(overlayChat.dataSource.indexPath(for: "pending:\(expectedToolID)"))
+      overlayChat.collectionView(overlayChat.collection, didSelectItemAt: toolPath)
+      XCTAssertEqual(retriedSends.count, 0, "Real tool pending:\(expectedToolID) must never trigger pendingSend recovery")
+      XCTAssertEqual(pressedActivities.count, 1)
+      XCTAssertEqual(pressedActivities.first?["entryId"] as? String, "pending")
+      XCTAssertEqual(pressedActivities.first?["itemId"] as? String, expectedToolID)
+    }
+    pressedActivities.removeAll()
+    retriedSends.removeAll()
+    let deliveryOverlayPath = try XCTUnwrap(overlayChat.dataSource.indexPath(for: "pending:id:delivery#overlay:2"))
+    overlayChat.collectionView(overlayChat.collection, didSelectItemAt: deliveryOverlayPath)
+    XCTAssertEqual(pressedActivities.count, 0, "Rekeyed delivery overlay must not fall through to openProcess")
+    XCTAssertEqual(retriedSends.count, 1)
+    XCTAssertEqual(retriedSends.first?["id"] as? String, "pending:id")
+    XCTAssertEqual(retriedSends.first?["pendingActions"] as? Bool, true)
+
+    // J08 (failed pending branch): failed `pendingSend` rekeys to `pending:id:pending#overlay:1` and routes cleanly.
+    overlayChat.pendingSend = ChatPendingSend(
+      id: "pending:id",
+      text: "Optimistic pending text",
+      attachments: [],
+      status: "Network lost",
+      startedAt: 1_765_447_205_000.0,
+      failed: true
+    )
+    overlayChat.applyRows()
+    await settle(overlayChat)
+    XCTAssertEqual(overlayChat.activePendingFailedRowID, "pending:id:pending#overlay:1")
+    pressedActivities.removeAll()
+    retriedSends.removeAll()
+    let realPendingToolPath = try XCTUnwrap(overlayChat.dataSource.indexPath(for: "pending:id:pending"))
+    overlayChat.collectionView(overlayChat.collection, didSelectItemAt: realPendingToolPath)
+    XCTAssertEqual(retriedSends.count, 0)
+    XCTAssertEqual(pressedActivities.first?["itemId"] as? String, "id:pending")
+
+    pressedActivities.removeAll()
+    retriedSends.removeAll()
+    let failedOverlayPath = try XCTUnwrap(overlayChat.dataSource.indexPath(for: "pending:id:pending#overlay:1"))
+    overlayChat.collectionView(overlayChat.collection, didSelectItemAt: failedOverlayPath)
+    XCTAssertEqual(pressedActivities.count, 0)
+    XCTAssertEqual(retriedSends.count, 1)
+    XCTAssertEqual(retriedSends.first?["id"] as? String, "pending:id")
+    XCTAssertNil(retriedSends.first?["pendingActions"])
+
+    // S01: Once authoritative user entry `"pending:id"` lands with distinct authoritative text and `pendingSend` clears,
+    // wait for the second snapshot epoch to actually render & apply on the attached window.
     let landedUserEntry: [String: Any] = [
       "id": "pending:id",
       "role": "user",
@@ -1983,19 +2089,37 @@ final class Hebi8PaTests: XCTestCase {
       "finished": true,
       "timestamp": "2025-12-11T10:00:05.000Z",
       "paDelivery": "delivered",
-      "items": [["itemId": "u-txt", "type": "text", "text": "Optimistic pending text"]],
+      "items": [["itemId": "u-txt", "type": "text", "text": "Authoritative landed text"]],
     ]
     let landedData = try JSONSerialization.data(withJSONObject: [pendingCollisionAssistant, landedUserEntry])
     let landedJSON = try XCTUnwrap(String(data: landedData, encoding: .utf8))
+    overlayChat.pendingSend = nil
+    overlayChat.liveStatusLabel = nil
     overlayChat.preparedEntries = try PreparedChatEntries(landedJSON)
     overlayChat.setEntries(landedJSON, animate: false)
+    let secondTargetEpoch = overlayChat.pendingSnapshotEpoch
+    XCTAssertGreaterThan(secondTargetEpoch, firstTargetEpoch)
     overlayChat.scheduleUpdate()
-    await settle(overlayChat)
+    try await waitUntil {
+      overlayChat.renderedSnapshotEpoch >= secondTargetEpoch
+        && overlayChat.appliedSnapshotEpoch >= secondTargetEpoch
+        && overlayChat.appliedSnapshotEpoch == overlayChat.pendingSnapshotEpoch
+        && !overlayChat.applying
+        && !overlayChat.needsApply
+    }
     XCTAssertNil(overlayChat.displayError)
     let landedSnapshotIDs = overlayChat.dataSource.snapshot().itemIdentifiers
     XCTAssertEqual(Set(landedSnapshotIDs).count, landedSnapshotIDs.count)
+    XCTAssertFalse(landedSnapshotIDs.contains("pending:id:user#overlay:1"))
+    XCTAssertFalse(landedSnapshotIDs.contains("pending:id:delivery#overlay:2"))
+    XCTAssertFalse(landedSnapshotIDs.contains("pending:id:pending#overlay:1"))
     let landedRows = landedSnapshotIDs.compactMap { overlayChat.rows[$0] }
-    XCTAssertEqual(landedRows.filter { $0.kind == "pa_bubble" && $0.entryID == "pending:id" }.count, 1)
+    let landedUserBubbles = landedRows.filter { $0.kind == "pa_bubble" && $0.entryID == "pending:id" }
+    XCTAssertEqual(landedUserBubbles.count, 1)
+    XCTAssertEqual(landedUserBubbles.first?.text, "Authoritative landed text")
+    XCTAssertEqual(landedUserBubbles.first?.paBubble?.interactive, true)
+    XCTAssertEqual(landedUserBubbles.first?.paBubble?.delivery, "delivered")
+    XCTAssertNotNil(landedRows.first { $0.id == "pending:id:user" && $0.kind == "tool_call" })
 
     // 5. S02: Full 55-field `ChatRow.withID` round-trip invariance via synthesized `Equatable`
     var fullRow = ChatRow(id: "orig-id", entryID: "entry-55", kind: "pa_bubble", text: "Non-default text")
@@ -2123,5 +2247,169 @@ final class Hebi8PaTests: XCTestCase {
     XCTAssertEqual(rekeyed.id, "rekeyed-id")
     XCTAssertNotEqual(rekeyed, fullRow)
     XCTAssertEqual(rekeyed.withID("orig-id"), fullRow)
+  }
+
+  func testQuoteWireClampingAndNonTailSubagentDetailRefresh() async throws {
+    // 1. J09: `PaBubbleCell.quoteExcerpt` & `ChatPaReplyTo.clampWireQuote` obey both 140-Character preview
+    // and 1,000-UTF16-unit wire limits without splitting ZWJ grapheme clusters or surrogate pairs.
+    let ascii140 = String(repeating: "a", count: 140)
+    XCTAssertEqual(PaBubbleCell.quoteExcerpt(from: ascii140), ascii140)
+
+    let ascii141 = String(repeating: "a", count: 141)
+    let asciiExcerpt = PaBubbleCell.quoteExcerpt(from: ascii141)
+    XCTAssertEqual(asciiExcerpt, String(repeating: "a", count: 139) + "...")
+    XCTAssertLessThanOrEqual(asciiExcerpt.utf16.count, 1_000)
+
+    let emoji140 = String(repeating: "\u{1F642}", count: 140)
+    let emoji140Excerpt = PaBubbleCell.quoteExcerpt(from: emoji140)
+    XCTAssertEqual(emoji140Excerpt, emoji140)
+    XCTAssertEqual(emoji140Excerpt.count, 140)
+    XCTAssertEqual(emoji140Excerpt.utf16.count, 280)
+
+    let zwjCluster = "\u{1F469}\u{200D}\u{2764}\u{FE0F}\u{200D}\u{1F48B}\u{200D}\u{1F468}"
+    let zwj130 = String(repeating: zwjCluster, count: 130)
+    XCTAssertEqual(zwj130.count, 130)
+    XCTAssertGreaterThan(zwj130.utf16.count, 1_000)
+    let zwjExcerpt = PaBubbleCell.quoteExcerpt(from: zwj130)
+    XCTAssertLessThanOrEqual(zwjExcerpt.count, 140)
+    XCTAssertLessThanOrEqual(zwjExcerpt.unicodeScalars.count, 1_000)
+    XCTAssertLessThanOrEqual(zwjExcerpt.utf16.count, 1_000)
+    XCTAssertTrue(zwjExcerpt.hasSuffix("..."))
+    let zwjBody = String(zwjExcerpt.dropLast(3))
+    XCTAssertEqual(zwjBody.count, 90)
+    XCTAssertTrue(zwjBody.allSatisfy { String($0) == zwjCluster })
+
+    // Single pathological combining-mark Character (> 1,000 UTF-16 units) falls back to whole scalars <= 1,000 UTF-16.
+    let megaCombining = "e" + String(repeating: "\u{0301}", count: 1_500)
+    XCTAssertEqual(megaCombining.count, 1)
+    let megaExcerpt = PaBubbleCell.quoteExcerpt(from: megaCombining)
+    XCTAssertEqual(megaExcerpt.utf16.count, 1_000)
+    XCTAssertEqual(megaExcerpt.unicodeScalars.count, 1_000)
+    XCTAssertTrue(megaExcerpt.hasSuffix("..."))
+
+    // Wire dictionary also enforces the 1,000-UTF16 ceiling even if constructed directly.
+    let directReply = ChatPaReplyTo(targetId: "say_1", from: "pa", linkedSessionId: nil, quote: zwj130)
+    let wireQuote = try XCTUnwrap(directReply.wireDictionary["quote"] as? String)
+    XCTAssertLessThanOrEqual(wireQuote.utf16.count, 1_000)
+    XCTAssertTrue(wireQuote.hasSuffix("..."))
+
+    // 2. J10: Open non-tail subagent child `ItemDetailStore` observes `run.itemRevs`, refreshes across
+    // multiple edits without spurious loads when unchanged, and resets pagination cursor on revision bump.
+    let olderID = "[\"task-1\",\"older\"]"
+    let tailID = "[\"task-1\",\"tail\"]"
+    var serverRev = 1
+    var requestedCursors: [String?] = []
+    var observerCallback: (@MainActor (Int, String?) -> Void)?
+
+    let service = ItemDetailService(
+      load: { params in
+        XCTAssertEqual(params.itemId, olderID)
+        requestedCursors.append(params.cursor)
+        if serverRev == 1 {
+          if params.cursor == nil {
+            return RuntimeContract.ItemDetail(
+              itemId: olderID,
+              rev: 1,
+              blocks: [.string("v1-page1")],
+              truncated: true,
+              nextCursor: "1"
+            )
+          }
+          return RuntimeContract.ItemDetail(
+            itemId: olderID,
+            rev: 1,
+            blocks: [.string("v1-page2")],
+            truncated: false
+          )
+        }
+        return RuntimeContract.ItemDetail(
+          itemId: olderID,
+          rev: serverRev,
+          blocks: [.string("v\(serverRev)-full")],
+          truncated: false
+        )
+      },
+      observe: { callback in
+        observerCallback = callback
+        return {}
+      }
+    )
+
+    func makeEnvelopeJSON(revision: Int, parentRev: Int, olderRev: Int, tailRev: Int) throws -> String {
+      let envelope: [String: Any] = [
+        "v": 1,
+        "revision": revision,
+        "status": "live",
+        "entries": [
+          [
+            "id": "a1",
+            "items": [
+              [
+                "itemId": "task-1",
+                "rev": parentRev,
+                "type": "subagent_task",
+                "run": [
+                  "items": [["itemId": tailID, "rev": tailRev]],
+                  "itemCount": 2,
+                  "itemRevs": [olderID: olderRev],
+                ],
+              ],
+            ],
+          ],
+        ],
+      ]
+      let data = try JSONSerialization.data(withJSONObject: envelope)
+      return try XCTUnwrap(String(data: data, encoding: .utf8))
+    }
+
+    let store = ItemDetailStore(sessionId: "s1", entryId: "a1", itemIds: [olderID], generation: 1, service: service)
+    store.start()
+    defer { store.finish() }
+    try await waitUntil { store.items[olderID]?.loading == false && store.items[olderID]?.detail?.rev == 1 }
+    XCTAssertEqual(requestedCursors, [nil])
+
+    observerCallback?(1, try makeEnvelopeJSON(revision: 1, parentRev: 1, olderRev: 1, tailRev: 1))
+    store.loadMore(olderID)
+    try await waitUntil { store.items[olderID]?.loading == false && store.items[olderID]?.detail?.blocks.count == 2 }
+    XCTAssertEqual(requestedCursors, [nil, "1"])
+
+    // Edit 1 & Edit 2 & Edit 3 on non-tail `older` while `tail` stays at rev 1: each reloads from cursor `nil`.
+    for nextRev in [2, 3, 4] {
+      serverRev = nextRev
+      observerCallback?(1, try makeEnvelopeJSON(revision: nextRev, parentRev: nextRev, olderRev: nextRev, tailRev: 1))
+      try await waitUntil {
+        store.items[olderID]?.loading == false && store.items[olderID]?.detail?.rev == nextRev
+      }
+      XCTAssertEqual(store.items[olderID]?.detail?.blocks, [.string("v\(nextRev)-full")])
+    }
+    XCTAssertEqual(requestedCursors, [nil, "1", nil, nil, nil])
+
+    // Unrelated update where only `tail` advances (`tailRev: 2`, `olderRev: 4`) triggers zero extra loads.
+    let loadCountBeforeUnrelated = requestedCursors.count
+    observerCallback?(1, try makeEnvelopeJSON(revision: 5, parentRev: 5, olderRev: 4, tailRev: 2))
+    try await Task.sleep(nanoseconds: 40_000_000)
+    XCTAssertEqual(requestedCursors.count, loadCountBeforeUnrelated)
+
+    // 3. S04: Independent expand state per `created` segment in mixed operation batch.
+    let seg1Cards = (1...6).map { idx in
+      ChatOperationCard(kind: "created", sessionId: "seg1-\(idx)", label: "Seg1 \(idx)", body: "", truncated: false, failed: false)
+    }
+    let midReply = ChatOperationCard(kind: "reply", sessionId: "mid-reply", label: "Mid", body: "Done", truncated: false, failed: false)
+    let seg2Cards = (1...6).map { idx in
+      ChatOperationCard(kind: "created", sessionId: "seg2-\(idx)", label: "Seg2 \(idx)", body: "", truncated: false, failed: false)
+    }
+    let multiSegBatch = ChatOperationPresentation(cards: seg1Cards + [midReply] + seg2Cards, notices: [])
+    let rawMultiSeg = multiSegBatch.rows(entryID: "op-seg", itemID: "b-seg")
+    let collapsedMultiSeg = ChatOperationPresentation.visible(rawMultiSeg, expanded: [], titles: [:])
+    let headers = collapsedMultiSeg.filter { $0.kind == "operationHeader" }
+    XCTAssertEqual(headers.count, 2)
+    XCTAssertNotEqual(headers[0].id, headers[1].id)
+
+    let firstOnlyExpanded = ChatOperationPresentation.visible(rawMultiSeg, expanded: [headers[0].id], titles: [:])
+    let expandedHeaders = firstOnlyExpanded.filter { $0.kind == "operationHeader" }
+    XCTAssertEqual(expandedHeaders[0].disclosed, true)
+    XCTAssertEqual(expandedHeaders[1].disclosed, false)
+    XCTAssertEqual(firstOnlyExpanded.filter { $0.operation?.sessionId.hasPrefix("seg1-") == true }.count, 6)
+    XCTAssertEqual(firstOnlyExpanded.filter { $0.operation?.sessionId.hasPrefix("seg2-") == true }.count, 5)
   }
 }

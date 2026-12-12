@@ -130,12 +130,23 @@ final class ItemDetailStore {
       let resuming = waiting
       waiting = false
       let entry = envelope.entries.first { $0.id == entryId }
-      let projected = (entry?.items ?? []).flatMap { [$0] + ($0.run?.items ?? []) }
+      var projectedRevs: [String: Int] = [:]
+      for top in entry?.items ?? [] {
+        projectedRevs[top.itemId] = top.rev
+        if let nonTailRevs = top.run?.itemRevs {
+          for (childId, childRev) in nonTailRevs {
+            projectedRevs[childId] = childRev
+          }
+        }
+        for child in top.run?.items ?? [] {
+          projectedRevs[child.itemId] = child.rev
+        }
+      }
       for id in itemIds {
-        if let item = projected.first(where: { $0.itemId == id }) {
+        if let currentRev = projectedRevs[id] {
           let previous = expected[id] ?? items[id]?.detail?.rev
-          expected[id] = item.rev
-          if !resuming, item.rev > (previous ?? -1) { load(id) }
+          expected[id] = currentRev
+          if !resuming, currentRev > (previous ?? -1) { load(id) }
         }
         if resuming { load(id) }
       }
@@ -155,7 +166,10 @@ final class ItemDetailStore {
       var itemId: String
       var rev: Int
       var run: Run?
-      struct Run: Decodable { var items: [ProjectedItem]? }
+      struct Run: Decodable {
+        var items: [ProjectedItem]?
+        var itemRevs: [String: Int]?
+      }
     }
   }
 

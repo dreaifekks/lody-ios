@@ -656,120 +656,193 @@ export function registerProposals(ctx: RuntimeContext) {
     }
   });
 
-  channel.handle('decideProposal', async (args) => {
-    const decision: Decision = args.decision;
-    try {
-      const { meta, userId, check, scopedGrant } = scope(args.workspaceId);
-      const notice = await noticeAt(args);
-      check();
-      if (!notice) throw new Error('proposal_unavailable');
-      const target = {
-        sessionId: args.sessionId,
-        entryId: args.entryId,
-        itemId: args.itemId,
-        name: notice.name,
-      };
-      if (notice.name === 'agent_role_proposal') {
-        const proposal = roleProposal(notice.meta);
-        if (!proposal) throw new Error('proposal_unavailable');
-        if (proposal.requesterUserId !== userId)
-          throw new Error('proposal_not_requester');
-        if (proposal.outcome) return { outcome: proposal.outcome };
-        if (decision === 'accept')
-          await saveRole(
+  const inFlightProposalDecisions = new Map<string, Promise<unknown>>();
+  function withProposalDecisionLock<T>(
+    args: {
+      workspaceId: string;
+      sessionId: string;
+      entryId: string;
+      itemId: string;
+    },
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const key = JSON.stringify([
+      args.workspaceId,
+      args.sessionId,
+      args.entryId,
+      args.itemId,
+    ]);
+    const prev = inFlightProposalDecisions.get(key) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(fn);
+    inFlightProposalDecisions.set(key, next);
+    return next.finally(() => {
+      if (inFlightProposalDecisions.get(key) === next) {
+        inFlightProposalDecisions.delete(key);
+      }
+    });
+  }
+
+  async function readSettledProposalOutcome(args: {
+    sessionId: string;
+    entryId: string;
+    itemId: string;
+  }) {
+    const latest = await noticeAt(args);
+    if (!latest) return undefined;
+    if (latest.name === 'agent_role_proposal') {
+      const p = roleProposal(latest.meta);
+      return p?.outcome ? { outcome: p.outcome } : undefined;
+    }
+    if (latest.name === 'schedule_proposal') {
+      const p = scheduleProposal(latest.meta);
+      return p?.outcome
+        ? {
+            outcome: p.outcome,
+            ...(p.scheduleId ? { scheduleId: p.scheduleId } : {}),
+          }
+        : undefined;
+    }
+    if (latest.name === 'schedule_edit_proposal') {
+      const p = scheduleEditProposal(latest.meta);
+      return p?.outcome
+        ? {
+            outcome: p.outcome,
+            ...(p.outcome === 'applied' ? { scheduleId: p.scheduleId } : {}),
+          }
+        : undefined;
+    }
+    return undefined;
+  }
+
+  channel.handle('decideProposal', async (args) =>
+    withProposalDecisionLock(args, async () => {
+      const decision: Decision = args.decision;
+      try {
+        const { meta, userId, check, scopedGrant } = scope(args.workspaceId);
+        const notice = await noticeAt(args);
+        check();
+        if (!notice) throw new Error('proposal_unavailable');
+        const target = {
+          sessionId: args.sessionId,
+          entryId: args.entryId,
+          itemId: args.itemId,
+          name: notice.name,
+        };
+        if (notice.name === 'agent_role_proposal') {
+          const proposal = roleProposal(notice.meta);
+          if (!proposal) throw new Error('proposal_unavailable');
+          if (proposal.requesterUserId !== userId)
+            throw new Error('proposal_not_requester');
+          if (proposal.outcome) return { outcome: proposal.outcome };
+          if (decision === 'accept')
+            await saveRole(
+              proposal,
+              args.workspaceId,
+              userId,
+              meta,
+              scopedGrant,
+              check,
+            );
+          check();
+          const outcome = decision === 'accept' ? 'saved' : 'dismissed';
+          await writeNoticeMeta({ ...target, patch: { outcome } });
+          return { outcome };
+        }
+        if (notice.name === 'schedule_proposal') {
+          const proposal = scheduleProposal(notice.meta);
+          if (!proposal || !record(notice.meta))
+            throw new Error('proposal_unavailable');
+          if (proposal.outcome)
+            return {
+              outcome: proposal.outcome,
+              ...(proposal.scheduleId
+                ? { scheduleId: proposal.scheduleId }
+                : {}),
+            };
+          if (decision === 'dismiss') {
+            await writeNoticeMeta({
+              ...target,
+              patch: { outcome: 'dismissed' },
+            });
+            return { outcome: 'dismissed' };
+          }
+          const scheduleId = await createSchedule(
             proposal,
+            notice.meta,
+            args.sessionId,
             args.workspaceId,
             userId,
             meta,
             scopedGrant,
             check,
           );
-        check();
-        const outcome = decision === 'accept' ? 'saved' : 'dismissed';
-        await writeNoticeMeta({ ...target, patch: { outcome } });
-        return { outcome };
-      }
-      if (notice.name === 'schedule_proposal') {
-        const proposal = scheduleProposal(notice.meta);
-        if (!proposal || !record(notice.meta))
-          throw new Error('proposal_unavailable');
-        if (proposal.outcome)
-          return {
-            outcome: proposal.outcome,
-            ...(proposal.scheduleId ? { scheduleId: proposal.scheduleId } : {}),
-          };
-        if (decision === 'dismiss') {
-          await writeNoticeMeta({ ...target, patch: { outcome: 'dismissed' } });
-          return { outcome: 'dismissed' };
+          check();
+          await writeNoticeMeta({
+            ...target,
+            patch: { outcome: 'created', scheduleId },
+          });
+          return { outcome: 'created', scheduleId };
         }
-        const scheduleId = await createSchedule(
-          proposal,
-          notice.meta,
-          args.sessionId,
-          args.workspaceId,
-          userId,
-          meta,
-          scopedGrant,
-          check,
-        );
-        check();
-        await writeNoticeMeta({
-          ...target,
-          patch: { outcome: 'created', scheduleId },
-        });
-        return { outcome: 'created', scheduleId };
-      }
-      if (notice.name === 'schedule_edit_proposal') {
-        const proposal = scheduleEditProposal(notice.meta);
-        if (!proposal) throw new Error('proposal_unavailable');
-        if (proposal.outcome)
+        if (notice.name === 'schedule_edit_proposal') {
+          const proposal = scheduleEditProposal(notice.meta);
+          if (!proposal) throw new Error('proposal_unavailable');
+          if (proposal.outcome)
+            return {
+              outcome: proposal.outcome,
+              ...(proposal.outcome === 'applied'
+                ? { scheduleId: proposal.scheduleId }
+                : {}),
+            };
+          if (decision === 'accept')
+            await applyScheduleEdit(
+              proposal,
+              args.sessionId,
+              args.workspaceId,
+              userId,
+              meta,
+              scopedGrant,
+              check,
+            );
+          else {
+            // Web: only the schedule owner may ignore it; a deleted schedule may be ignored.
+            const live = await editTarget(
+              proposal,
+              args.sessionId,
+              args.workspaceId,
+              userId,
+              meta,
+              scopedGrant,
+              check,
+            );
+            if (live.state !== 'unavailable' && !live.isOwner)
+              throw new Error('schedule_not_owner');
+          }
+          check();
+          const outcome = decision === 'accept' ? 'applied' : 'dismissed';
+          await writeNoticeMeta({ ...target, patch: { outcome } });
           return {
-            outcome: proposal.outcome,
-            ...(proposal.outcome === 'applied'
+            outcome,
+            ...(outcome === 'applied'
               ? { scheduleId: proposal.scheduleId }
               : {}),
           };
-        if (decision === 'accept')
-          await applyScheduleEdit(
-            proposal,
-            args.sessionId,
-            args.workspaceId,
-            userId,
-            meta,
-            scopedGrant,
-            check,
-          );
-        else {
-          // Web: only the schedule owner may ignore it; a deleted schedule may be ignored.
-          const live = await editTarget(
-            proposal,
-            args.sessionId,
-            args.workspaceId,
-            userId,
-            meta,
-            scopedGrant,
-            check,
-          );
-          if (live.state !== 'unavailable' && !live.isOwner)
-            throw new Error('schedule_not_owner');
         }
-        check();
-        const outcome = decision === 'accept' ? 'applied' : 'dismissed';
-        await writeNoticeMeta({ ...target, patch: { outcome } });
-        return {
-          outcome,
-          ...(outcome === 'applied' ? { scheduleId: proposal.scheduleId } : {}),
-        };
+        throw new Error('proposal_unavailable');
+      } catch (error) {
+        const code = error instanceof Error ? error.message : '';
+        if (code === 'proposal_conflict') {
+          const settled = await readSettledProposalOutcome(args).catch(
+            () => undefined,
+          );
+          if (settled) return settled;
+        }
+        if (KNOWN.has(code)) throw error;
+        // The write may have landed; the card offers an explicit retry, never a replay.
+        if (code.startsWith('schedule_'))
+          throw new Error('schedule_write_unknown');
+        if (code.startsWith('role_')) throw new Error('role_write_unknown');
+        throw new Error('proposal_write_unknown');
       }
-      throw new Error('proposal_unavailable');
-    } catch (error) {
-      const code = error instanceof Error ? error.message : '';
-      if (KNOWN.has(code)) throw error;
-      // The write may have landed; the card offers an explicit retry, never a replay.
-      if (code.startsWith('schedule_'))
-        throw new Error('schedule_write_unknown');
-      if (code.startsWith('role_')) throw new Error('role_write_unknown');
-      throw new Error('proposal_write_unknown');
-    }
-  });
+    }),
+  );
 }
