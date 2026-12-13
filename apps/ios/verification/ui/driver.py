@@ -233,9 +233,13 @@ class UI:
     def type_into(self, identifier, text):
         """Batch input under the runner's shared English keyboard baseline."""
         self.axe('type', text)
-        got = self.element(identifier).get('AXValue') or ''
+        node = self.element(identifier)
+        got = node.get('AXValue') or ''
         if got.casefold() != text.casefold():
-            self.axe('tap', '--id', identifier, '--post-delay', '.4')
+            if 'frame' in node:
+                self.tap_frame(node['frame'], post_delay='.4')
+            else:
+                self.axe('tap', '--id', identifier, '--post-delay', '.4')
             self.axe('key-combo', '--modifiers', '227', '--key', '4')
             self.axe('type', text)
             got = self.element(identifier).get('AXValue') or ''

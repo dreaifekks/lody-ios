@@ -5,7 +5,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from driver import UI, allow_custom_scheme
+from driver import BUNDLE_ID, UI, allow_custom_scheme
 import catalog
 
 udid = sys.argv[1]
@@ -95,9 +95,9 @@ home('initial-home')
 # Recreate the process with the same offline launch contract to cover startup
 # ordering between native header configuration and the workspace props.
 for index in range(2 if embedded else 3):
-    subprocess.run(['xcrun', 'simctl', 'terminate', udid, 'ai.lody.mobile'], check=True, timeout=30)
+    subprocess.run(['xcrun', 'simctl', 'terminate', udid, BUNDLE_ID], check=True, timeout=30)
     ui.invalidate_axe()
-    launch = ['xcrun', 'simctl', 'launch', udid, 'ai.lody.mobile', '--ui-verify', '--ui-verify-home', '--ui-verify-session-tabs',
+    launch = ['xcrun', 'simctl', 'launch', udid, BUNDLE_ID, '--ui-verify', '--ui-verify-home', '--ui-verify-session-tabs',
               '-AppleLanguages', f'({catalog.LANGUAGE})',
               '-AppleLocale', 'en_US' if catalog.LANGUAGE == 'en' else 'zh_CN']
     launch.append('--ui-verify-tab-unread')
@@ -144,7 +144,7 @@ def conversation_header_geometry(items=None):
     return (title['x'] - back['x'], title['y'] - back['y'], title['width'], back['width'])
 
 def held_pop():
-    container = Path(subprocess.check_output(['xcrun', 'simctl', 'get_app_container', udid, 'ai.lody.mobile', 'data'], text=True).strip())
+    container = Path(subprocess.check_output(['xcrun', 'simctl', 'get_app_container', udid, BUNDLE_ID, 'data'], text=True).strip())
     signal = container / 'tmp/lody-header-mid.json'
     evidence = container / 'tmp/lody-header-transition.json'
     signal.unlink(missing_ok=True)

@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-from driver import UI
+from driver import BUNDLE_ID, UI
 
 ui = UI(sys.argv[1], sys.argv[2])
 cases = [
@@ -47,7 +47,7 @@ cases = [
 
 def open_case(name):
     subprocess.run(['xcrun', 'simctl', 'launch', '--terminate-running-process', ui.udid,
-                    'ai.lody.mobile', '--ui-verify', '--ui-review-bar=' + name,
+                    BUNDLE_ID, '--ui-verify', '--ui-review-bar=' + name,
                     '-AppleLanguages', '(zh-Hans)', '-AppleLocale', 'zh_CN'], check=True, capture_output=True)
     ui.invalidate_axe()
     time.sleep(1)

@@ -132,6 +132,19 @@ class RunnerTest(unittest.TestCase):
                 ui.type_into('field', 'draft')
             self.assertEqual(value, 'draft')
 
+    def test_batch_typing_retry_taps_resolved_frame_coordinates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ui = UI('owned-simulator', directory)
+            calls = []
+            values = iter([
+                {'AXValue': '', 'frame': {'x': 12, 'y': 784, 'width': 378, 'height': 48}},
+                {'AXValue': 'draft', 'frame': {'x': 12, 'y': 784, 'width': 378, 'height': 48}},
+            ])
+            with patch.object(ui, 'axe', side_effect=lambda *args: calls.append(args)), patch.object(ui, 'element', side_effect=lambda _: next(values)), patch.object(ui, 'restore_software_keyboard'):
+                ui.type_into('session-input', 'draft')
+            self.assertIn(('tap', '-x', '201.0', '-y', '808.0', '--post-delay', '.4'), calls)
+            self.assertNotIn(('tap', '--id', 'session-input', '--post-delay', '.4'), calls)
+
     def test_batch_typing_fails_when_retry_does_not_commit(self):
         with tempfile.TemporaryDirectory() as directory:
             ui = UI('owned-simulator', directory)

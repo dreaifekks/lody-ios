@@ -1,13 +1,13 @@
 """PR/diff tap must offer destinations; tasks remain in the transcript only."""
 import subprocess
 import sys
-from driver import UI
+from driver import BUNDLE_ID, UI
 
 ui = UI(sys.argv[1], sys.argv[2])
 
 def open_case(name):
     subprocess.run(['xcrun', 'simctl', 'launch', '--terminate-running-process', ui.udid,
-                    'ai.lody.mobile', '--ui-verify', '--ui-review-bar=' + name,
+                    BUNDLE_ID, '--ui-verify', '--ui-review-bar=' + name,
                     '-AppleLanguages', '(en)', '-AppleLocale', 'en_US'], check=True, capture_output=True)
     ui.invalidate_axe()
     ui.element('session-input')

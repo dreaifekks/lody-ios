@@ -2392,11 +2392,35 @@ final class Hebi8PaTests: XCTestCase {
 
     // 3. S04: Independent expand state per `created` segment in mixed operation batch.
     let seg1Cards = (1...6).map { idx in
-      ChatOperationCard(kind: "created", sessionId: "seg1-\(idx)", label: "Seg1 \(idx)", body: "", truncated: false, failed: false)
+      ChatOperationCard(
+        id: "seg1-card-\(idx)",
+        kind: "created",
+        sessionId: "seg1-\(idx)",
+        label: "Seg1 \(idx)",
+        status: "running",
+        detail: nil,
+        reply: nil
+      )
     }
-    let midReply = ChatOperationCard(kind: "reply", sessionId: "mid-reply", label: "Mid", body: "Done", truncated: false, failed: false)
+    let midReply = ChatOperationCard(
+      id: "mid-reply-card",
+      kind: "reply",
+      sessionId: "mid-reply",
+      label: "Mid",
+      status: "succeeded",
+      detail: nil,
+      reply: "Done"
+    )
     let seg2Cards = (1...6).map { idx in
-      ChatOperationCard(kind: "created", sessionId: "seg2-\(idx)", label: "Seg2 \(idx)", body: "", truncated: false, failed: false)
+      ChatOperationCard(
+        id: "seg2-card-\(idx)",
+        kind: "created",
+        sessionId: "seg2-\(idx)",
+        label: "Seg2 \(idx)",
+        status: "running",
+        detail: nil,
+        reply: nil
+      )
     }
     let multiSegBatch = ChatOperationPresentation(cards: seg1Cards + [midReply] + seg2Cards, notices: [])
     let rawMultiSeg = multiSegBatch.rows(entryID: "op-seg", itemID: "b-seg")
