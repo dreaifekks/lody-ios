@@ -6,6 +6,16 @@ enum AuthKeychain {
   static func read() throws -> String? { token.withLock { $0 } }
 }
 
+struct LanInvite: Equatable, Sendable {
+  let workspaceId: String
+  static func isWorkspace(_ id: String) -> Bool { id.hasPrefix("lw_") }
+}
+
+@MainActor enum LanHub {
+  static func credential(for workspace: String) -> LanInvite? { nil }
+  static func githubToken(_ invite: LanInvite) async throws -> String? { nil }
+}
+
 final class GitHubProtocol: URLProtocol {
   static let urls = OSAllocatedUnfairLock(initialState: [String]())
   override class func canInit(with request: URLRequest) -> Bool { true }

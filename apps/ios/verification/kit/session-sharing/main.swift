@@ -2,6 +2,9 @@ import Foundation
 import os
 
 enum AuthKeychain { static func read() throws -> String? { "synthetic-app-credential" } }
+enum LanInvite {
+  static func isWorkspace(_ id: String) -> Bool { id.hasPrefix("lw_") }
+}
 enum SessionAttachments {
   static func imageDownloadURL(workspace: String, session: String, imageId: String) -> URL {
     URL(string: "https://api.lody.ai/api/workspaces/\(workspace)/session-images/\(session)/\(imageId)")!

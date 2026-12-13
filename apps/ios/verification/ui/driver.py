@@ -33,10 +33,20 @@ def axe_session_dead(error):
     if isinstance(output, bytes):
         output = output.decode('utf-8', errors='replace')
     message = f'{output}\n{error}'.casefold()
-    if 'no accessibility element matched' in message:
+    if any(
+        non_retryable in message
+        for non_retryable in (
+            'no accessibility element matched',
+            'unknown option',
+            'unrecognized',
+            'invalid argument',
+            'missing expected',
+        )
+    ):
         return False
     return (
-        'remote automation session' in message
+        isinstance(error, subprocess.CalledProcessError)
+        or 'remote automation session' in message
         or 'accessibility automation' in message
         or 'timed out' in message
         or 'testmanagerd' in message

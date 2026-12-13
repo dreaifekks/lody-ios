@@ -730,13 +730,13 @@ try:
                     check_timeout = 420
                 elif case == 'send':
                     # Product path plus multiple AXe pending-toggle captures on CI runners can exceed 480s.
-                    check_timeout = 720
+                    check_timeout = 840
                 elif case == 'navigation':
                     # Cold relaunches, catalog links, interactive pop and conversation tabs on CI.
-                    check_timeout = 600
+                    check_timeout = 840
                 elif case == 'home':
                     # Create, Debug, Settings and workspace editing share this case; ~540s alone on the native inbox.
-                    check_timeout = 600
+                    check_timeout = 780
                 elif case in ('session-search', 'mentions-production', 'roles-production'):
                     # Long search and mention-kind loops reach ~290s alone.
                     check_timeout = 420

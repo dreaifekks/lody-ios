@@ -468,6 +468,28 @@ class CaptureTest(unittest.TestCase):
             self.assertEqual(calls['count'], 2)
             restart.assert_called_once_with('UDID')
 
+    def test_axe_retries_transient_simulator_tap_called_process_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ui = UI('UDID', directory)
+            ui._axe_ready = True
+            calls = {'count': 0}
+
+            def check_output(*_args, **_kwargs):
+                calls['count'] += 1
+                if calls['count'] == 1:
+                    raise subprocess.CalledProcessError(1, 'axe', output='Failed to send simulator tap event\n')
+                return 'ok'
+
+            with (
+                patch('subprocess.check_output', check_output),
+                patch('driver.time.sleep'),
+                patch('driver.restart_accessibility') as restart,
+            ):
+                ui.tap_frame({'x': 270, 'y': 140, 'width': 36, 'height': 24}, tap_style='simulator')
+            self.assertEqual(calls['count'], 2)
+            restart.assert_called_once_with('UDID')
+            self.assertTrue(ui._axe_ready)
+
     def test_capture_reuse_state_avoids_duplicate_describe_until_action(self):
         with tempfile.TemporaryDirectory() as directory:
             ui = UI('UDID', directory)
