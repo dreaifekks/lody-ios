@@ -48,16 +48,20 @@ def axe_session_dead(error):
 def restart_accessibility(udid):
     """A hung describe-ui keeps the simulator accessibility session until that client dies.
     AXe restarts testmanagerd only after a channel disconnect, so a client timeout does it here."""
-    try:
-        subprocess.run(
-            ['xcrun', 'simctl', 'spawn', udid, 'launchctl', 'kickstart', '-k',
-             'user/foreground/com.apple.testmanagerd'],
-            check=False,
-            timeout=8,
-            capture_output=True,
-        )
-    except (subprocess.TimeoutExpired, OSError):
-        return
+    for command in (
+        ['killall', '-9', 'testmanagerd'],
+        ['launchctl', 'kickstart', '-k', 'system/com.apple.testmanagerd'],
+        ['launchctl', 'kickstart', '-k', 'user/foreground/com.apple.testmanagerd'],
+    ):
+        try:
+            subprocess.run(
+                ['xcrun', 'simctl', 'spawn', udid, *command],
+                check=False,
+                timeout=8,
+                capture_output=True,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return
 
 
 def launch_covered(items, app_pid):

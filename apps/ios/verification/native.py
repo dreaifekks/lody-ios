@@ -207,7 +207,7 @@ for files in checks.values():
     if 'Cloud/BackendEnvironment.swift' not in files:
         files.append('Cloud/BackendEnvironment.swift')
 if 'markdown-repair' in checks:
-    subprocess.run(['node', str(root / 'apps/ios/scripts/build-decoder.mjs')], cwd=root, check=True, timeout=120)
+    subprocess.run(['node', str(root / 'apps/ios/scripts/build-decoder.mjs')], cwd=root, check=True, timeout=300)
 with tempfile.TemporaryDirectory(prefix='lody-native-verify-') as output:
     shader_bundle = Path(output) / 'LodyKitShaders.bundle'
     shader_bundle.mkdir()

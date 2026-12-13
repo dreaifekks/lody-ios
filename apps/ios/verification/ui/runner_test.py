@@ -417,10 +417,16 @@ class CaptureTest(unittest.TestCase):
     def test_restart_accessibility_kickstarts_testmanagerd(self):
         with patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0)) as run:
             restart_accessibility('UDID')
-        command = run.call_args.args[0]
-        self.assertEqual(command[:4], ['xcrun', 'simctl', 'spawn', 'UDID'])
-        self.assertEqual(command[-2:], ['-k', 'user/foreground/com.apple.testmanagerd'])
-        self.assertFalse(run.call_args.kwargs['check'])
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(
+            commands,
+            [
+                ['xcrun', 'simctl', 'spawn', 'UDID', 'killall', '-9', 'testmanagerd'],
+                ['xcrun', 'simctl', 'spawn', 'UDID', 'launchctl', 'kickstart', '-k', 'system/com.apple.testmanagerd'],
+                ['xcrun', 'simctl', 'spawn', 'UDID', 'launchctl', 'kickstart', '-k', 'user/foreground/com.apple.testmanagerd'],
+            ],
+        )
+        self.assertTrue(all(not call.kwargs['check'] for call in run.call_args_list))
 
     def test_axe_retries_when_restoring_accessibility_times_out(self):
         with tempfile.TemporaryDirectory() as directory:
