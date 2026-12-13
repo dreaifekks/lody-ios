@@ -805,7 +805,8 @@ final class SessionComposerModelTests: XCTestCase {
     )
     XCTAssertEqual(model.activeRole?.role.id, "agy-yolo")
     XCTAssertEqual(model.sendRole, .string("agy-yolo"))
-    XCTAssertEqual(model.sendChoice["modelId"], .string("gemini-4-neon"))
+    XCTAssertTrue(model.sendChoice.isEmpty)
+    XCTAssertEqual(model.explicitSendChoice["modelId"], .string("gemini-4-neon"))
     XCTAssertEqual(model.runConfig.first { $0.id == "permission" }?.title, "YOLO")
 
     // Changing permission in the panel writes `permission_mode` = `ask` and detaches the Role cleanly.
@@ -897,8 +898,9 @@ final class SessionComposerModelTests: XCTestCase {
     )
     XCTAssertEqual(model.activeRole?.role.id, "agy-xhigh")
     XCTAssertEqual(model.sendRole, .string("agy-xhigh"))
-    XCTAssertEqual(model.sendChoice["effort"], .string("xhigh"))
-    XCTAssertEqual(model.sendChoice["reasoningEffortConfigId"], .string("thought_level"))
+    XCTAssertTrue(model.sendChoice.isEmpty)
+    XCTAssertEqual(model.explicitSendChoice["effort"], .string("xhigh"))
+    XCTAssertEqual(model.explicitSendChoice["reasoningEffortConfigId"], .string("thought_level"))
     XCTAssertEqual(model.runConfig.first { $0.id == "effort" }?.title, "xhigh")
     XCTAssertEqual(model.runConfig.first { $0.id == "permission" }?.title, "YOLO")
 

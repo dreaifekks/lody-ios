@@ -729,9 +729,8 @@ try:
                     # Held/cancelled/committed zoom gestures plus hide, stop and reopen flows.
                     check_timeout = 420
                 elif case == 'send':
-                    # Product path can finish, then AXe restore during pending
-                    # toggles eats the rest of a 300s budget.
-                    check_timeout = 480
+                    # Product path plus multiple AXe pending-toggle captures on CI runners can exceed 480s.
+                    check_timeout = 720
                 elif case == 'navigation':
                     # Cold relaunches, catalog links, interactive pop and conversation tabs on CI.
                     check_timeout = 600

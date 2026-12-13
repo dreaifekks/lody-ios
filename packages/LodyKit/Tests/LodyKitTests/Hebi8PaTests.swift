@@ -2100,12 +2100,13 @@ final class Hebi8PaTests: XCTestCase {
     let secondTargetEpoch = overlayChat.pendingSnapshotEpoch
     XCTAssertGreaterThan(secondTargetEpoch, firstTargetEpoch)
     overlayChat.scheduleUpdate()
-    try await waitUntil {
+    try await waitUntil(timeout: 3.0) {
       overlayChat.renderedSnapshotEpoch >= secondTargetEpoch
         && overlayChat.appliedSnapshotEpoch >= secondTargetEpoch
         && overlayChat.appliedSnapshotEpoch == overlayChat.pendingSnapshotEpoch
         && !overlayChat.applying
         && !overlayChat.needsApply
+        && !overlayChat.dataSource.snapshot().itemIdentifiers.contains("pending:id:delivery#overlay:2")
     }
     XCTAssertNil(overlayChat.displayError)
     let landedSnapshotIDs = overlayChat.dataSource.snapshot().itemIdentifiers
@@ -2116,10 +2117,15 @@ final class Hebi8PaTests: XCTestCase {
     let landedRows = landedSnapshotIDs.compactMap { overlayChat.rows[$0] }
     let landedUserBubbles = landedRows.filter { $0.kind == "pa_bubble" && $0.entryID == "pending:id" }
     XCTAssertEqual(landedUserBubbles.count, 1)
+    XCTAssertEqual(landedUserBubbles.first?.id, "pending:id:user")
     XCTAssertEqual(landedUserBubbles.first?.text, "Authoritative landed text")
     XCTAssertEqual(landedUserBubbles.first?.paBubble?.interactive, true)
     XCTAssertEqual(landedUserBubbles.first?.paBubble?.delivery, "delivered")
-    XCTAssertNotNil(landedRows.first { $0.id == "pending:id:user" && $0.kind == "tool_call" })
+    let isolatedAssistantTool = landedRows.first {
+      $0.entryID == "pending" && $0.itemID == "id:user" && $0.kind == "tool_call"
+    }
+    XCTAssertNotNil(isolatedAssistantTool)
+    XCTAssertEqual(isolatedAssistantTool?.id, "__pa__:7:pending:item:7:id:user:pending:id:user")
 
     // 5. S02: Full 55-field `ChatRow.withID` round-trip invariance via synthesized `Equatable`
     var fullRow = ChatRow(id: "orig-id", entryID: "entry-55", kind: "pa_bubble", text: "Non-default text")

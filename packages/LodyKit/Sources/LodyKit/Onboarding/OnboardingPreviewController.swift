@@ -40,7 +40,7 @@ private final class OnboardingFixture {
     move(next)
     guard next == .waiting else { return }
     Task { [self] in
-      try? await Task.sleep(for: .seconds(1.5))
+      try? await Task.sleep(for: .seconds(5))
       if phase == .waiting { move(.error) }
     }
   }

@@ -648,10 +648,42 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
     updateSideRail()
   }
 
+  private func syncPaButtonsInBar(show: Bool) {
+    paTreeButton.isHidden = !show
+    paSettingsButton.isHidden = !show
+    if !show {
+      for button in [paTreeButton, paSettingsButton] {
+        pageHeader.removeArrangedSubview(button)
+        sideRail.removeArrangedSubview(button)
+        button.removeFromSuperview()
+      }
+      return
+    }
+    let activeStack = usingSideRail ? sideRail : pageHeader
+    let inactiveStack = usingSideRail ? pageHeader : sideRail
+    for button in [paTreeButton, paSettingsButton] where inactiveStack.arrangedSubviews.contains(button) {
+      inactiveStack.removeArrangedSubview(button)
+      button.removeFromSuperview()
+    }
+    if !activeStack.arrangedSubviews.contains(paTreeButton) {
+      if let idx = activeStack.arrangedSubviews.firstIndex(of: moreButton) {
+        activeStack.insertArrangedSubview(paTreeButton, at: idx)
+      } else {
+        activeStack.addArrangedSubview(paTreeButton)
+      }
+    }
+    if !activeStack.arrangedSubviews.contains(paSettingsButton) {
+      if let idx = activeStack.arrangedSubviews.firstIndex(of: moreButton) {
+        activeStack.insertArrangedSubview(paSettingsButton, at: idx)
+      } else {
+        activeStack.addArrangedSubview(paSettingsButton)
+      }
+    }
+  }
+
   private func updateHeaderButtons() {
     let showPaButtons = isPaSession && !isDraftTab
-    paTreeButton.isHidden = !showPaButtons
-    paSettingsButton.isHidden = !showPaButtons
+    syncPaButtonsInBar(show: showPaButtons)
     moreButton.isHidden = isDraftTab && closedDirectoryTabs.isEmpty
     tabsButton.isHidden = directoryTabs.count <= 1
     tabsButton.largeContentTitle = tabsButton.accessibilityLabel
@@ -752,9 +784,17 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
 
   func applySideRail(placement: LodyVerticalBarRail.Placement?) {
     let shouldUseRail = placement != nil
+    let showPaButtons = isPaSession && !isDraftTab
     if shouldUseRail != usingSideRail {
       usingSideRail = shouldUseRail
-      let railControls: [UIButton] = [backButton, tabsButton, paTreeButton, paSettingsButton, moreButton]
+      for button in [paTreeButton, paSettingsButton] {
+        pageHeader.removeArrangedSubview(button)
+        sideRail.removeArrangedSubview(button)
+        button.removeFromSuperview()
+      }
+      let railControls: [UIButton] = showPaButtons
+        ? [backButton, tabsButton, paTreeButton, paSettingsButton, moreButton]
+        : [backButton, tabsButton, moreButton]
       if shouldUseRail {
         for button in railControls {
           pageHeader.removeArrangedSubview(button)
@@ -762,12 +802,14 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
           sideRail.addArrangedSubview(button)
         }
       } else {
-        for button in railControls {
+        for button in [backButton, tabsButton, paTreeButton, paSettingsButton, moreButton] {
           sideRail.removeArrangedSubview(button)
           button.removeFromSuperview()
         }
-        // Restore canonical header order: sidebar, back, title, tabs, paTree, paSettings, more.
-        let ordered: [UIView] = [sidebarButton, backButton, chat.titleButton, tabsButton, paTreeButton, paSettingsButton, moreButton]
+        // Restore canonical header order; mount PA buttons only on PA conversations.
+        let ordered: [UIView] = showPaButtons
+          ? [sidebarButton, backButton, chat.titleButton, tabsButton, paTreeButton, paSettingsButton, moreButton]
+          : [sidebarButton, backButton, chat.titleButton, tabsButton, moreButton]
         for control in pageHeader.arrangedSubviews {
           pageHeader.removeArrangedSubview(control)
           control.removeFromSuperview()
@@ -777,6 +819,8 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
         }
       }
       UIAccessibility.post(notification: .layoutChanged, argument: nil)
+    } else {
+      syncPaButtonsInBar(show: showPaButtons)
     }
     if let placement {
       sideRail.isHidden = false
@@ -951,7 +995,7 @@ class SessionController: UIViewController, LodyPageOwnedHeader, UIPopoverPresent
     tabsButton.largeContentImage = tabsConfiguration.image
     sidebarButton.isHidden = sidebarAction == nil
     NSLayoutConstraint.activate([sidebarButton.widthAnchor.constraint(equalToConstant: 44), sidebarButton.heightAnchor.constraint(equalToConstant: 44)])
-    for control in [sidebarButton, backButton, chat.titleButton, tabsButton, paTreeButton, paSettingsButton, moreButton] { pageHeader.addArrangedSubview(control) }
+    for control in [sidebarButton, backButton, chat.titleButton, tabsButton, moreButton] { pageHeader.addArrangedSubview(control) }
     sideRail.axis = .vertical
     sideRail.alignment = .center
     sideRail.spacing = LodyVerticalBarRail.spacing
