@@ -259,13 +259,15 @@ with tempfile.TemporaryDirectory(prefix='lody-native-verify-') as output:
             print(f'Native LodyKit suites: {", ".join(kit_cases)}', flush=True)
             subprocess.run(['xcodebuild', 'test', '-scheme', 'LodyKit', '-destination', f'id={args.udid}',
                 '-derivedDataPath', str(root / '.artifacts/native-lody-kit'), '-collect-test-diagnostics', 'never',
+                '-skipPackagePluginValidation',
                 *(f'-only-testing:LodyKitTests/{LODY_KIT_SUITES[case]}' for case in kit_cases)],
                 cwd=kit, check=True, timeout=1800)
             continue
         print(f'Native case: {name}', flush=True)
         if name == 'lexical-swift':
             subprocess.run(['xcodebuild', 'test', '-scheme', 'Lexical-Package', '-destination', f'id={args.udid}',
-                '-derivedDataPath', str(root / '.artifacts/native-lexical-swift'), '-collect-test-diagnostics', 'never'],
+                '-derivedDataPath', str(root / '.artifacts/native-lexical-swift'), '-collect-test-diagnostics', 'never',
+                '-skipPackagePluginValidation'],
                 cwd=root / 'packages/lexical-swift', check=True, timeout=1800)
             continue
         if name == 'local-store':

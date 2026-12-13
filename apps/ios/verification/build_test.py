@@ -173,6 +173,33 @@ class NativeBuildTests(unittest.TestCase):
             text=True,
         )
 
+    def test_run_build_skips_package_plugin_validation_for_headless_ci(self):
+        build = load('build')
+        with tempfile.TemporaryDirectory() as directory:
+            log_path = Path(directory) / 'build.log'
+            fake_stdout = iter(['Build Succeeded\n'])
+
+            class FakeProcess:
+                def __init__(self):
+                    self.stdout = self
+
+                def __iter__(self):
+                    return fake_stdout
+
+                def close(self):
+                    pass
+
+                def wait(self):
+                    return 0
+
+            with patch.object(build.subprocess, 'Popen', return_value=FakeProcess()) as popen_mock:
+                code = build.run_build(['xcodebuild', '-scheme', 'Lody'], log_path)
+            self.assertEqual(code, 0)
+            self.assertEqual(
+                popen_mock.call_args.args[0],
+                ['xcodebuild', '-scheme', 'Lody', '-skipPackagePluginValidation', 'build'],
+            )
+
 
 if __name__ == '__main__':
     unittest.main()

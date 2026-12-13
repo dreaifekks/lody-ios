@@ -118,7 +118,12 @@ def generate_assets():
 def run_build(command, log_path):
     log_path.parent.mkdir(parents=True, exist_ok=True)
     process = subprocess.Popen(
-        [*command, 'build'], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
+        [*command, '-skipPackagePluginValidation', 'build'],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
     )
     with log_path.open('w') as log:
         for line in process.stdout:
