@@ -289,8 +289,13 @@ renamed = (title_field.get('AXValue') or '') + ' revised'
 ui.axe('type', ' revised')
 ui.wait(lambda items: any(i.get('type') == 'TextField' and (i.get('AXValue') or '').casefold() == renamed.casefold()
                           for i in items), 'The new title did not reach the rename field')
-buttons = [i for i in ui.state() if i.get('type') == 'Button' and i.get('AXLabel') == catalog.text('session.action.rename')]
-frame = max(buttons, key=lambda i: i['frame']['y'])['frame']
+state_items = ui.state()
+save_button = find_id(state_items, 'rename-session-save')
+if save_button is not None:
+    frame = save_button['frame']
+else:
+    buttons = [i for i in state_items if i.get('type') == 'Button' and i.get('AXLabel') == catalog.text('session.action.rename')]
+    frame = max(buttons, key=lambda i: i['frame']['y'])['frame']
 ui.axe('tap', '-x', str(frame['x'] + frame['width'] / 2), '-y', str(frame['y'] + frame['height'] / 2), '--post-delay', '.5')
 wait_probe('rename', 'Rename did not reach the session service')
 ui.wait(lambda items: any(i.get('AXUniqueId') == 'chat-navigation-title' and renamed.casefold() in spoken(i).casefold()

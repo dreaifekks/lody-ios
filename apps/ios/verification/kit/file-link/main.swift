@@ -126,7 +126,6 @@ import UIKit
   }
 }
 extension Notification.Name { static let lodyAppearanceDidChange = Notification.Name("testAppearance") }
-@MainActor final class LodyPageStackHost: UIViewController { func closePages() {} }
 @MainActor enum LodyScrollEdges { static let ownerChanged = Notification.Name("testScrollOwner") }
 extension UIColor { static var lodyGroupedBackground: UIColor { .systemGroupedBackground } }
 @MainActor final class LodyShell {
